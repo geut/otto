@@ -1,0 +1,19 @@
+{
+  "name": "otto-spike-access-websocket",
+  "private": true,
+  "description": "PROTOTYPE, throwaway: a WebSocket through Cloudflare Access, with a service token for the bridge and a login for the owner.",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --port 8792 --inspector-port 9292",
+    "wizard": "bash wizard.sh",
+    "probe": "node client.mjs",
+    "hold": "node client.mjs --hold 25",
+    "cleanup": "bash cleanup.sh"
+  },
+  "dependencies": {
+    "jose": "6.2.18"
+  },
+  "devDependencies": {
+    "wrangler": "4.170.0"
+  }
+}

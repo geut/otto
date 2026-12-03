@@ -1,0 +1,5 @@
+node_modules/
+.wrangler/
+.env
+results.log
+.env.removed-*

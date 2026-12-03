@@ -1,0 +1,10 @@
+// PROTOTYPE, throwaway: local only (`wrangler dev`), never deployed.
+{
+	"name": "otto-spike-parked-tool",
+	"main": "./src/worker.ts",
+	"compatibility_date": "2026-10-01",
+	"compatibility_flags": ["nodejs_compat"],
+	"durable_objects": { "bindings": [{ "name": "OTTO", "class_name": "Otto" }] },
+	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["Otto"] }],
+	"vars": { "DEADLINE_MS": "15000" }
+}

@@ -1,0 +1,19 @@
+# Spikes
+
+> **PROTOTYPES, throwaway.** This branch (`spikes`) holds the spikes that check [ADR-0001](../docs/adr/0001-otto-lives-in-a-durable-object.md) before Otto is built. Nothing here is merged to `main`; `main` gets only the decisions they settle.
+
+Each spike is self-contained, with its own `package.json` (exact versions pinned) and a README. Each README gives the question, how to run it, and the verdict.
+
+| Spike | Question | How it runs | Verdict |
+|---|---|---|---|
+| [parked-tool](./parked-tool) | Can a pi-durable tool in a Durable Object call the laptop through the bridge? It has to park until the result comes back, and survive an offline bridge, a dropped link, eviction, hibernation and a missed deadline | Locally: `npm run spike` | **Works**: all six scenarios pass |
+| [access-websocket](./access-websocket) | Do the bridge (service token) and the owner (browser login) both get a WebSocket through Cloudflare Access? | On your account: `npm run wizard` | **Pending your run**. Already shown locally: Node's WebSocket sends the token headers, and the object hibernates with the socket open |
+| [chord-link](./chord-link) | Can Chord's link run through a Durable Object, with the bridge serving the TUI? | Locally | See its README |
+
+The pinned versions are `@earendil-works/pi-durable`, `pi-ai` and `chord` at 1.8.0 (released 2026-12-03), and `wrangler` 4.170.0.
+
+**Upstream news that bears on ADR-0001.** pi-env 1.8.0 adds:
+- a `transport` option on `Connection`, which runs over any byte stream (much of what pi #10846 asked for);
+- `pi-env agent`, a daemon that dials out through Radius.
+
+The ADR's "revisit" trigger was #10846. That makes `RemoteExecutionEnv` over the bridge's WebSocket worth a spike of its own. Its other objections still need checking: calls held in memory, and pings that keep the object awake.

@@ -1,0 +1,20 @@
+{
+  "name": "otto-spike-parked-tool",
+  "private": true,
+  "description": "PROTOTYPE, throwaway: a pi-durable tool in a Durable Object parks until the factory bridge answers over a WebSocket.",
+  "type": "module",
+  "scripts": {
+    "spike": "node run.mjs",
+    "dev": "wrangler dev --port 8791 --inspector-port 9291 --persist-to .wrangler/spike-state",
+    "bridge": "node bridge.mjs"
+  },
+  "dependencies": {
+    "@earendil-works/chord": "1.8.0",
+    "@earendil-works/pi-ai": "1.8.0",
+    "@earendil-works/pi-durable": "1.8.0",
+    "@earendil-works/pi-schema": "1.8.0"
+  },
+  "devDependencies": {
+    "wrangler": "4.170.0"
+  }
+}

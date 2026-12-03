@@ -1,0 +1,11 @@
+// PROTOTYPE, throwaway. The wizard deploys it with `--domain <your host>` and the Access values as `--var`s.
+{
+	"name": "otto-spike-access",
+	"main": "./src/worker.ts",
+	"compatibility_date": "2026-10-01",
+	"durable_objects": { "bindings": [{ "name": "PROBE", "class_name": "Probe" }] },
+	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["Probe"] }],
+	// Only the Access-protected hostname: a workers.dev or preview URL would skip Access.
+	"workers_dev": false,
+	"preview_urls": false
+}
