@@ -1,0 +1,21 @@
+{
+  "name": "otto-spike-remote-env",
+  "private": true,
+  "description": "PROTOTYPE, throwaway: pi-env's RemoteExecutionEnv in a Durable Object, over the factory bridge's WebSocket.",
+  "type": "module",
+  "scripts": {
+    "spike": "node run.mjs",
+    "dev": "wrangler dev --port 8797 --inspector-port 9297 --persist-to .wrangler/spike-state",
+    "bridge": "node bridge.mjs"
+  },
+  "dependencies": {
+    "@earendil-works/chord": "1.8.0",
+    "@earendil-works/pi-ai": "1.8.0",
+    "@earendil-works/pi-durable": "1.8.0",
+    "@earendil-works/pi-env": "1.8.0",
+    "@earendil-works/pi-schema": "1.8.0"
+  },
+  "devDependencies": {
+    "wrangler": "4.170.0"
+  }
+}
