@@ -1,0 +1,22 @@
+{
+	"name": "otto-spike-chord-link",
+	"private": true,
+	"description": "PROTOTYPE, throwaway: can Chord's link run through a Cloudflare Durable Object, with a local bridge serving Chord's TUI?",
+	"type": "module",
+	"scripts": {
+		"spike": "node run.ts",
+		"dev": "wrangler dev --port 8795 --inspector-port 9295",
+		"bridge": "node bridge/main.ts"
+	},
+	"dependencies": {
+		"@earendil-works/chord": "1.8.0",
+		"@earendil-works/pi-ai": "1.8.0",
+		"@earendil-works/pi-durable": "1.8.0",
+		"@earendil-works/pi-schema": "1.8.0",
+		"esbuild": "0.28.2",
+		"ws": "8.23.1"
+	},
+	"devDependencies": {
+		"wrangler": "4.170.0"
+	}
+}

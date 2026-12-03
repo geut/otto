@@ -8,7 +8,7 @@ Each spike is self-contained, with its own `package.json` (exact versions pinned
 |---|---|---|---|
 | [parked-tool](./parked-tool) | Can a pi-durable tool in a Durable Object call the laptop through the bridge? It has to park until the result comes back, and survive an offline bridge, a dropped link, eviction, hibernation and a missed deadline | Locally: `npm run spike` | **Works**: all six scenarios pass |
 | [access-websocket](./access-websocket) | Do the bridge (service token) and the owner (browser login) both get a WebSocket through Cloudflare Access? | On your account: `npm run wizard` | **Pending your run**. Already shown locally: Node's WebSocket sends the token headers, and the object hibernates with the socket open |
-| [chord-link](./chord-link) | Can Chord's link run through a Durable Object, with the bridge serving the TUI? | Locally | See its README |
+| [chord-link](./chord-link) | Can Chord's link run through a Durable Object, with the bridge serving the TUI? | Locally: `npm run spike` | **Works, but an open Chord link keeps the object awake.** The Chord host runs a heartbeat `setInterval` whenever it has a link. The bridge serves the TUI (the launcher needs Node 26.5.1+). Calls reject on a drop and are never resent |
 
 The pinned versions are `@earendil-works/pi-durable`, `pi-ai` and `chord` at 1.8.0 (released 2026-12-03), and `wrangler` 4.170.0.
 

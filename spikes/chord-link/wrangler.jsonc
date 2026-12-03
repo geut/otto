@@ -1,0 +1,12 @@
+// PROTOTYPE, throwaway: Otto's Durable Object for the chord-link spike. `wrangler dev` runs it locally (no account).
+{
+	"name": "otto-spike-chord-link",
+	"main": "./src/worker.ts",
+	"compatibility_date": "2026-10-01",
+	"compatibility_flags": ["nodejs_compat"],
+	"durable_objects": {
+		"bindings": [{ "name": "OTTO", "class_name": "OttoObject" }]
+	},
+	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["OttoObject"] }],
+	"dev": { "port": 8795, "inspector_port": 9295 }
+}
