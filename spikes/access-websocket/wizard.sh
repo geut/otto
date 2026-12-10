@@ -223,6 +223,17 @@ cf() {
   printf '%s' "$out"
 }
 
+# token_ok succeeds when Cloudflare says $CF_API_TOKEN is active, as a user token (made under My Profile)
+# or as an account token.
+token_ok() {
+  local p out
+  for p in /user/tokens/verify "/accounts/$CF_ACCOUNT_ID/tokens/verify"; do
+    out=$(curl -sS "https://api.cloudflare.com/client/v4$p" -H "Authorization: Bearer $CF_API_TOKEN") || continue
+    [[ "$(printf '%s' "$out" | jget 'j.result && j.result.status' 2>/dev/null)" == active ]] && return 0
+  done
+  return 1
+}
+
 run_wizard() {
 
 TOTAL_STAGES=9
@@ -249,9 +260,20 @@ pause
 # ── 2 ─────────────────────────────────────────────────────────────────────
 stage "Hostname and owner"
 say "Pick a new hostname on your domain. It must have no DNS record yet: the deploy creates it."
-ask OTTO_SPIKE_HOST "Hostname (e.g. otto-spike.example.com):"
+host_re='^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$'
+while :; do
+  ask OTTO_SPIKE_HOST "Hostname (e.g. otto-spike.example.com):"
+  OTTO_SPIKE_HOST="${OTTO_SPIKE_HOST#http://}"; OTTO_SPIKE_HOST="${OTTO_SPIKE_HOST#https://}"; OTTO_SPIKE_HOST="${OTTO_SPIKE_HOST%%/*}"
+  [[ "$OTTO_SPIKE_HOST" =~ $host_re ]] && break
+  warn "Type a hostname like otto-spike.example.com: no https://, no path."
+done
 say "Access lets one person in by email, after a one-time PIN."
-ask OTTO_SPIKE_OWNER_EMAIL "Your email:"
+email_re='^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$'
+while :; do
+  ask OTTO_SPIKE_OWNER_EMAIL "Your email:"
+  [[ "$OTTO_SPIKE_OWNER_EMAIL" =~ $email_re ]] && break
+  warn "Type the email you'll log in with."
+done
 write_env OTTO_SPIKE_HOST "$OTTO_SPIKE_HOST"
 write_env OTTO_SPIKE_OWNER_EMAIL "$OTTO_SPIKE_OWNER_EMAIL"
 pause
@@ -279,16 +301,28 @@ open_url "https://dash.cloudflare.com/profile/api-tokens"
 step "Create Token → Custom token → Get started."
 step "Token name: otto-spike-access."
 step "Permissions: Account · Zero Trust · Edit."
-step "Account Resources: Include · your account. Continue to summary → Create Token → copy it."
+step "Account Resources: Include · your account. Continue to summary → Create Token."
+step "Copy the token itself (the Copy button next to it), not the curl test command below it."
 note "It is used during this run only and never written to .env. Delete it when you're done."
-ask_secret CF_API_TOKEN "Paste the API token:"
-org=$(cf GET "/accounts/$CF_ACCOUNT_ID/access/organizations") || { warn "Is Zero Trust set up? Open https://one.dash.cloudflare.com and pick a team name, then run again."; exit 1; }
+while :; do
+  ask_secret CF_API_TOKEN "Paste the API token:"
+  CF_API_TOKEN="${CF_API_TOKEN#Bearer }"
+  if [[ -z "$CF_API_TOKEN" || "$CF_API_TOKEN" =~ [[:space:]] ]]; then
+    warn "That isn't a bare token: it's empty or has spaces in it. Paste only the token. (Ctrl-C stops.)"
+  elif token_ok; then
+    say "Cloudflare accepts the token."
+    break
+  else
+    warn "Cloudflare doesn't accept that token. Copy it again, or roll it on the API tokens page. (Ctrl-C stops.)"
+  fi
+done
+org=$(cf GET "/accounts/$CF_ACCOUNT_ID/access/organizations") || { warn "The token works but can't read Access settings. Check that it has Account · Zero Trust · Edit on account $CF_ACCOUNT_ID, and that Zero Trust is set up (https://one.dash.cloudflare.com, pick a team name). Then run again."; exit 1; }
 ACCESS_TEAM_DOMAIN=$(printf '%s' "$org" | jget 'j.result.auth_domain')
 [[ -n "$ACCESS_TEAM_DOMAIN" ]] || { warn "No Zero Trust team domain found. Set up Zero Trust first, then run again."; exit 1; }
 write_env ACCESS_TEAM_DOMAIN "$ACCESS_TEAM_DOMAIN"
 strict=$(printf '%s' "$org" | jget 'j.result.strict_service_token_auth')
 say "Team domain: $ACCESS_TEAM_DOMAIN   strict service-token mode: ${strict:-false}"
-note "Strict mode answers a bad token with 401/403 instead of a login redirect, and sets no cookie. Orgs made since 2026-10-05 always have it."
+note "Strict mode answers a wrong service token with 401 instead of a login redirect, and sets no cookie. A request with no credentials still gets the redirect. Orgs made since 2026-10-05 always have it."
 printf '[wizard] team %s, strict_service_token_auth=%s\n' "$ACCESS_TEAM_DOMAIN" "${strict:-false}" >> results.log
 pause
 
@@ -349,7 +383,7 @@ pause
 # ── 8 ─────────────────────────────────────────────────────────────────────
 stage "The bridge's view: the service token"
 say "Probing from here, as the bridge would (also written to results.log). Expect:"
-step "1, 3 and 4 refused: a redirect to the login page, or 401/403 in strict mode;"
+step "1 and 3 redirected to the login page (302); 4 refused (401 in strict mode, a redirect without it);"
 step "2 → 200 and 5 → 101 (the upgrade went through);"
 step "6 → an identity of kind 'service token'."
 printf '\n'

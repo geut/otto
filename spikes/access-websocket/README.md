@@ -27,7 +27,7 @@ Then paste `results.log` back into the chat, or commit it to this branch. `npm r
 | 1 | What you need | Confirm you have a domain on Cloudflare, Zero Trust, and Node 22+ | — |
 | 2 | Hostname and owner | Type a new subdomain (no DNS record yet) and your email | `.env`: `OTTO_SPIKE_HOST`, `OTTO_SPIKE_OWNER_EMAIL` |
 | 3 | Wrangler login | `wrangler login` if needed, then copy the Account ID | `.env`: `CF_ACCOUNT_ID` |
-| 4 | API token | Create a custom token with **Account · Zero Trust · Edit** and paste it | Nothing: the token stays in memory. It reads your team domain and whether strict service-token mode is on |
+| 4 | API token | Create a custom token with **Account · Zero Trust · Edit** and paste the token itself, not the curl test command. The wizard checks it with Cloudflare and asks again if it's refused | Nothing: the token stays in memory. It reads your team domain and whether strict service-token mode is on |
 | 5 | Service token | Confirm | Creates `otto-spike-bridge`. `.env`: its ID, `CF_ACCESS_CLIENT_ID`, `CF_ACCESS_CLIENT_SECRET` |
 | 6 | Access app | Confirm | Creates `otto-spike` for the hostname, **before** any deploy. It has a 15-minute session and two policies: Service Auth for the token, Allow for your email. `.env`: `ACCESS_APP_ID`, `ACCESS_AUD` |
 | 7 | Deploy | Confirm | `wrangler deploy --domain <host>` with the AUD and team domain as vars. There's no `workers.dev` or preview URL, since either would skip Access |
@@ -41,10 +41,10 @@ Files:
 
 ## What the probe checks (`npm run probe`)
 
-1. `GET /whoami` without credentials: refused. Either a redirect to the login page, or 401/403 under strict service-token mode.
+1. `GET /whoami` without credentials: a redirect (302) to the login page, even under strict service-token mode.
 2. `GET /whoami` with the service token: 200, and the Worker sees `kind: "service token"`.
 3. WebSocket upgrade without credentials: refused, as in 1.
-4. Upgrade with a wrong secret: refused.
+4. Upgrade with a wrong secret: 401 under strict service-token mode, a redirect without it.
 5. Upgrade with the service token: **101**.
 6. A WebSocket session: `whoami` returns the verified identity and the object's instance.
 
@@ -53,16 +53,24 @@ Files:
 - It sends `whoami` every 2 min and reports any close.
 - A new object instance on an unchanged socket means the object hibernated and woke.
 
-## Verdict: **pending your run**
+## Verdict: **works**
 
-The deployed half needs your account. Here is what's already known, and what only your run can show.
+Run by the owner on 2026-12-09 against a real Access app, with strict service-token mode on.
 
-**Already known (local `wrangler dev`, no Access):**
-- **Node's built-in WebSocket (undici, Node 24) sends custom headers.** `new WebSocket(url, { headers })` delivered `CF-Access-Client-Id` to the Worker: `sawServiceTokenHeaders: true` on the socket. The bridge needs no extra WebSocket library to present its service token. Browsers can't do this, which is why the owner's side relies on the Access cookie instead.
-- **The object hibernates with the socket open.** It ran the 1-minute hold locally with pings every 30 s, and saw no close. The object instance changed from `dbf89719` to `fab6a241` while the socket stayed open. The runtime answers pings, so they don't wake the object.
+| Probe | Result |
+|---|---|
+| 1. `GET /whoami`, no credentials | 302 to the Access login page |
+| 2. `GET /whoami`, service token | 200, `kind: "service token"`, `type: "app"` |
+| 3. Upgrade, no credentials | 302 to the login page |
+| 4. Upgrade, wrong secret | 401 |
+| 5. Upgrade, service token | **101** |
+| 6. `whoami` over the socket | the service token's identity, verified by the Worker |
+| Browser, after the PIN login | the socket opened; `whoami` returned `kind: "person"` with the owner's email |
+| 25-minute hold | 0 closes; 14 object instances |
 
-**Only your run can show:**
-- whether Access passes the upgrade (**101**) for a service token on a hostname app. ADR-0001 rests on this. Earlier research found the Worker-level Access toggle rejects WebSockets, which is why this spike uses a hostname app;
-- what a refused upgrade looks like under your org's strict mode (the wizard logs the setting);
-- whether an open socket outlives the 15-minute Access session, or gets cut when the session ends;
-- whether the deployed object hibernates the same way.
+What it settled:
+- **Access passes a WebSocket upgrade for a service token on a hostname app.** The bridge's link in ADR-0001 works as designed. The Worker verifies the Access JWT on the upgrade and sees the token's client ID as its `common_name`.
+- **Strict mode only changes failed service tokens.** A request with no credentials still gets a 302 to the login page. One that presents a wrong token gets 401. So the bridge can tell a bad token (401) from a missing one (302).
+- **Access checks a socket only when it opens.** One socket stayed open for 25 minutes with no close, although its Access token expired after 15 (898 s left at connect). Neither an ended session nor a revoked service token cuts an open socket. To cut off a bridge or a phone, the object must close their sockets itself.
+- **The deployed object hibernates with the socket open.** Every `whoami`, 2 minutes apart, met a new object instance, and the socket never closed. The pings every 30 s were answered by the runtime without waking the object. It matches the local run: there the instance changed from `dbf89719` to `fab6a241` within a minute.
+- **Node's built-in WebSocket (undici, Node 24) sends custom headers.** `new WebSocket(url, { headers })` carries `CF-Access-Client-Id` and `CF-Access-Client-Secret`, so the bridge needs no WebSocket library. Browsers can't set headers, which is why the owner's side relies on the Access cookie.
