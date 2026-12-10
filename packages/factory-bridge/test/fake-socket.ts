@@ -1,0 +1,64 @@
+import { parseBridgeMessage } from "@otto/core/protocol";
+import type { LinkSocket, SocketFactory } from "../src/link.ts";
+
+/** A socket the test plays Otto on. */
+export class FakeSocket implements LinkSocket {
+	onopen: (() => void) | null = null;
+	onmessage: ((event: { data: unknown }) => void) | null = null;
+	onclose: ((event: { code: number; reason: string }) => void) | null = null;
+	onerror: (() => void) | null = null;
+	readonly sent: string[] = [];
+	closedWith: number | undefined;
+	/** Otto answers the close handshake. */
+	answersClose = true;
+
+	readonly headers: Record<string, string>;
+
+	constructor(headers: Record<string, string>) {
+		this.headers = headers;
+	}
+
+	send(data: string): void {
+		this.sent.push(data);
+	}
+
+	close(code = 1000): void {
+		this.closedWith = code;
+		if (this.answersClose) queueMicrotask(() => this.onclose?.({ code, reason: "" }));
+	}
+
+	/** Bridge messages sent so far, pings left out. */
+	messages() {
+		return this.sent.filter((data) => data !== "ping").map((data) => parseBridgeMessage(data));
+	}
+
+	open(): void {
+		this.onopen?.();
+	}
+
+	receive(message: object | string): void {
+		this.onmessage?.({ data: typeof message === "string" ? message : JSON.stringify(message) });
+	}
+
+	drop(code = 1006): void {
+		this.onclose?.({ code, reason: "" });
+	}
+}
+
+export function fakeSockets() {
+	const sockets: FakeSocket[] = [];
+	const factory: SocketFactory = (_url, headers) => {
+		const socket = new FakeSocket(headers);
+		sockets.push(socket);
+		return socket;
+	};
+	return {
+		sockets,
+		factory,
+		get last(): FakeSocket {
+			const socket = sockets.at(-1);
+			if (socket === undefined) throw new Error("no socket yet");
+			return socket;
+		},
+	};
+}
