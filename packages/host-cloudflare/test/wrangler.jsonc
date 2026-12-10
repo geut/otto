@@ -1,0 +1,10 @@
+// The end-to-end test's host: never deployed.
+{
+	"name": "otto-test",
+	"main": "./worker.ts",
+	"compatibility_date": "2026-10-01",
+	"compatibility_flags": ["nodejs_compat"],
+	"durable_objects": { "bindings": [{ "name": "OTTO", "class_name": "TestOtto" }] },
+	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["TestOtto"] }],
+	"vars": { "OTTO_MODEL": "faux/faux-1" }
+}

@@ -1,0 +1,19 @@
+{
+	"name": "@otto/factory-bridge",
+	"version": "0.0.0",
+	"private": true,
+	"description": "The factory bridge: runs next to a factory and links it to Otto.",
+	"type": "module",
+	"bin": {
+		"otto": "./src/cli.ts"
+	},
+	"engines": {
+		"node": ">=24"
+	},
+	"scripts": {
+		"typecheck": "tsc -p ."
+	},
+	"dependencies": {
+		"@otto/core": "0.0.0"
+	}
+}

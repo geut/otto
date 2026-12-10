@@ -1,0 +1,12 @@
+{
+	"$schema": "../../node_modules/wrangler/config-schema.json",
+	"name": "otto",
+	"main": "./src/worker.ts",
+	"compatibility_date": "2026-10-01",
+	"compatibility_flags": ["nodejs_compat"],
+	"durable_objects": { "bindings": [{ "name": "OTTO", "class_name": "OttoObject" }] },
+	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["OttoObject"] }],
+	// The model Otto talks with, as "provider/model-id". Its key is the secret ANTHROPIC_API_KEY
+	// (`wrangler secret put ANTHROPIC_API_KEY`, or `.dev.vars` for `wrangler dev`).
+	"vars": { "OTTO_MODEL": "anthropic/claude-sonnet-5-5" }
+}
