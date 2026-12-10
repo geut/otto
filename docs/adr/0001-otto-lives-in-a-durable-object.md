@@ -19,8 +19,12 @@ We decided:
 - **Clients:** the TUI and the phone reach the Conversation over Chord links. A link is open only while someone is watching: the TUI is running, or the phone app is in the foreground.
   - The phone links to the object directly.
   - The TUI links through the bridge, which serves it locally.
+- **The object closes a socket once the Access login that opened it has expired.** Access checks a socket only when it opens, so an open socket outlives its login and even a revoked token. Before the object sends or handles a message on an expired socket, it closes the socket instead, and the client reconnects through Access.
+  - On the bridge's socket, a remote-environment session in progress runs to its end first, because closing would fail its call.
+  - Nothing is lost: a parked request is resent when the bridge reconnects, and opening a remote environment waits briefly for the bridge to come back.
 
 The spikes on the `spikes` branch checked this:
+- `spikes/access-websocket`: the link through Access, for the bridge's service token and the owner's login;
 - `spikes/remote-env`: the remote environment;
 - `spikes/parked-tool`: the parked calls;
 - `spikes/chord-link`: the Chord links.
@@ -45,6 +49,7 @@ The spikes on the `spikes` branch checked this:
 ## Consequences
 
 - **The factory's `act` token never leaves the laptop.** The bridge holds it and proxies the API; the object never does.
+- **Revoking a client takes up to one Access session.** A revoked service token, or an owner who logged out, keeps its open socket until its login expires. The Access app's session length sets that bound, and how often a busy bridge reconnects.
 - **The remote environment must close when Otto is idle.** pi-env pings every 5 seconds on a timer, and any pending timer keeps a Durable Object awake, even an unreferenced one. While a run is going, the object is awake anyway.
 - **A remote-environment call ends with its link.** A drop or eviction fails it, and the laptop kills its command, which may have partly run. The exception is a daemon that dies hard: then the command runs on, unseen.
 - **A parked call's outcome is unknown only if it was sent and no result came back.** If it was never sent before its deadline, it certainly did not run. Parked calls don't stream their output.
