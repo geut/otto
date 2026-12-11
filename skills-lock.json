@@ -1,5 +1,19 @@
 {
   "skills": {
+    "principle-boundary-discipline": {
+      "commit": "8b41f6814e682e6c9614ab8537724a0dc72bdc3a",
+      "computedHash": "a71373be3a3262d674bc2072f04163be9e1c2c87771068bfd027f757266facee",
+      "skillPath": "harness/pstack/claude-code/skills/principle-boundary-discipline/SKILL.md",
+      "source": "cursor/plugins",
+      "sourceType": "github"
+    },
+    "principle-type-system-discipline": {
+      "commit": "8b41f6814e682e6c9614ab8537724a0dc72bdc3a",
+      "computedHash": "f8182ea7c103809db288517b608c868dc304dd5ccc63c0bfb5fb9f7fd9632751",
+      "skillPath": "harness/pstack/claude-code/skills/principle-type-system-discipline/SKILL.md",
+      "source": "cursor/plugins",
+      "sourceType": "github"
+    },
     "typescript-best-practices": {
       "commit": "5d582810920fd044295af667442dd02d56c49444",
       "computedHash": "fb35e49d1b6a48fa42d81fff0e4e9834b8f98e0ebcf188203680f1f4265df690",
