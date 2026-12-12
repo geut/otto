@@ -52,10 +52,14 @@ async function link(): Promise<void> {
 }
 
 async function say(text: string): Promise<number> {
-	const outcome = await sayThroughLink(socketPath, text, (event) => {
-		if (event.type === "said" && event.status !== "online") {
-			process.stderr.write("(Otto can't be reached right now; your line waits in the bridge until it can.)\n");
-		}
+	const outcome = await sayThroughLink({
+		socketPath,
+		text,
+		onEvent: (event) => {
+			if (event.type === "said" && event.status !== "online") {
+				process.stderr.write("(Otto can't be reached right now; your line waits in the bridge until it can.)\n");
+			}
+		},
 	});
 	if (outcome.kind === "answer") {
 		process.stdout.write(`${outcome.text}\n`);

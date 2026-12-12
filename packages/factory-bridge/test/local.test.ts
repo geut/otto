@@ -39,11 +39,12 @@ describe("otto say through the running link", () => {
 		fake.last.receive({ type: "welcome", protocol: 1 });
 
 		const events: SayEvent[] = [];
-		const outcome = sayThroughLink(socketPath, "hello", (event) => events.push(event));
+		const outcome = sayThroughLink({ socketPath, text: "hello", onEvent: (event) => events.push(event) });
 		await vi.waitFor(() => expect(fake.last.messages()).toHaveLength(2));
 		const say = fake.last.messages()[1];
-		expect(say).toMatchObject({ type: "say", text: "hello" });
-		fake.last.receive({ type: "answer", sayId: (say as { sayId: string }).sayId, text: "hi there" });
+		if (say?.type !== "say") throw new Error(`expected a say, got ${JSON.stringify(say)}`);
+		expect(say.text).toBe("hello");
+		fake.last.receive({ type: "answer", sayId: say.sayId, text: "hi there" });
 
 		await expect(outcome).resolves.toEqual({ kind: "answer", text: "hi there" });
 		expect(events[0]).toMatchObject({ type: "said", status: "online" });
@@ -52,7 +53,7 @@ describe("otto say through the running link", () => {
 	it("tells the caller when Otto can't be reached", async () => {
 		const { link, socketPath } = await serve();
 		const events: SayEvent[] = [];
-		void sayThroughLink(socketPath, "hello", (event) => events.push(event)).catch(() => {});
+		void sayThroughLink({ socketPath, text: "hello", onEvent: (event) => events.push(event) }).catch(() => {});
 		await vi.waitFor(() => expect(events).toHaveLength(1));
 		expect(events[0]).toMatchObject({ type: "said", status: "connecting" });
 		expect(link.pending).toBe(1);
@@ -71,6 +72,8 @@ describe("otto say through the running link", () => {
 
 	it("says so when no link is running", async () => {
 		const socketPath = join(mkdtempSync(join(tmpdir(), "otto-local-")), "link.sock");
-		await expect(sayThroughLink(socketPath, "hello", () => {})).rejects.toBeInstanceOf(LinkNotRunning);
+		await expect(sayThroughLink({ socketPath, text: "hello", onEvent: () => {} })).rejects.toBeInstanceOf(
+			LinkNotRunning,
+		);
 	});
 });

@@ -10,7 +10,7 @@ export default {
 		try {
 			parseModelRef(env.OTTO_MODEL);
 		} catch (error) {
-			return new Response(`OTTO_MODEL: ${(error as Error).message}\n`, { status: 500 });
+			return new Response(`OTTO_MODEL: ${error instanceof Error ? error.message : String(error)}\n`, { status: 500 });
 		}
 		// Each owner hosts their own Otto: one object per deployment.
 		return env.OTTO.get(env.OTTO.idFromName("otto")).fetch(request);

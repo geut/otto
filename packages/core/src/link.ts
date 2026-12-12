@@ -1,5 +1,12 @@
 import type { Otto } from "./otto.ts";
-import { type BridgeMessage, type OttoMessage, PROTOCOL_VERSION, parseBridgeMessage } from "./protocol.ts";
+import {
+	type BridgeMessage,
+	type OttoMessage,
+	outcomeMessage,
+	PROTOCOL_VERSION,
+	parseBridgeMessage,
+	type SayId,
+} from "./protocol.ts";
 
 /**
  * Otto's half of the factory bridge's link, for any host: it reads the bridge's messages and answers them. `send` goes
@@ -9,7 +16,7 @@ export class BridgeLink {
 	readonly #otto: Otto;
 	readonly #send: (message: OttoMessage) => void;
 	/** Says this process already waits on: a say sent again meanwhile needs no second wait. */
-	readonly #waiting = new Set<string>();
+	readonly #waiting = new Set<SayId>();
 
 	constructor(otto: Otto, send: (message: OttoMessage) => void) {
 		this.#otto = otto;
@@ -38,17 +45,9 @@ export class BridgeLink {
 				if (this.#waiting.has(sayId)) return;
 				this.#waiting.add(sayId);
 				void this.#otto
-					.say(sayId, text)
+					.say({ sayId, text })
 					.then(
-						(outcome): OttoMessage =>
-							outcome.kind === "answer"
-								? { type: "answer", sayId, text: outcome.text }
-								: {
-										type: "unanswered",
-										sayId,
-										reason: outcome.reason,
-										...(outcome.detail ? { detail: outcome.detail } : {}),
-									},
+						(outcome) => outcomeMessage({ sayId, outcome }),
 						// Not an outcome: Otto failed (its storage, say). The bridge keeps the say and sends it again.
 						() => undefined,
 					)
@@ -57,6 +56,9 @@ export class BridgeLink {
 						if (reply !== undefined) this.#send(reply);
 					});
 				return;
+			}
+			default: {
+				const _exhaustive: never = message;
 			}
 		}
 	}

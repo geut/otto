@@ -1,11 +1,14 @@
-import { randomUUID } from "node:crypto";
-import { encode, type OttoMessage, PROTOCOL_VERSION, parseOttoMessage } from "@otto/core/protocol";
+import {
+	encode,
+	messageOutcome,
+	newSayId,
+	type OttoMessage,
+	PROTOCOL_VERSION,
+	parseOttoMessage,
+	type SayId,
+	type SayOutcome,
+} from "@otto/core/protocol";
 import type { Journal } from "./journal.ts";
-
-/** How a say ended. */
-export type SayOutcome =
-	| { readonly kind: "answer"; readonly text: string }
-	| { readonly kind: "unanswered"; readonly reason: string; readonly detail?: string };
 
 /** `online` once Otto has welcomed this connection. */
 export type LinkStatus = "connecting" | "online" | "offline" | "stopped";
@@ -22,9 +25,25 @@ export interface LinkSocket {
 
 export type SocketFactory = (url: string, headers: Record<string, string>) => LinkSocket;
 
-// Node's WebSocket (undici) takes headers, unlike a browser's: the bridge presents its Access token with them (#5).
-const nodeSocket: SocketFactory = (url, headers) =>
-	new WebSocket(url, { headers } as unknown as string[]) as unknown as LinkSocket;
+/** Node's WebSocket (undici), behind the link's interface. It takes headers, unlike a browser's: the bridge presents its
+ * Access token with them (#5). */
+const nodeSocket: SocketFactory = (url, headers) => {
+	const ws = new WebSocket(url, { headers });
+	ws.binaryType = "arraybuffer";
+	const socket: LinkSocket = {
+		onopen: null,
+		onmessage: null,
+		onclose: null,
+		onerror: null,
+		send: (data) => ws.send(data),
+		close: (code, reason) => ws.close(code, reason),
+	};
+	ws.onopen = () => socket.onopen?.();
+	ws.onmessage = (event) => socket.onmessage?.({ data: event.data });
+	ws.onclose = (event) => socket.onclose?.({ code: event.code, reason: event.reason });
+	ws.onerror = () => socket.onerror?.();
+	return socket;
+};
 
 export type LinkOptions = {
 	readonly url: string;
@@ -51,7 +70,7 @@ export type LinkOptions = {
 export class Link {
 	readonly #options: Required<Omit<LinkOptions, "headers" | "onStatus">> & Pick<LinkOptions, "onStatus">;
 	readonly #headers: Record<string, string>;
-	readonly #waiters = new Map<string, Set<(outcome: SayOutcome) => void>>();
+	readonly #waiters = new Map<SayId, Set<(outcome: SayOutcome) => void>>();
 	readonly #timers = new Set<ReturnType<typeof setTimeout>>();
 	#socket: LinkSocket | undefined;
 	#status: LinkStatus = "stopped";
@@ -110,8 +129,8 @@ export class Link {
 	 * Say a line to Otto. It is kept in the journal until Otto answers, through drops and restarts. `forget` stops
 	 * waiting here; the say itself stays, and Otto still answers it.
 	 */
-	say(text: string): { sayId: string; outcome: Promise<SayOutcome>; forget: () => void } {
-		const sayId = randomUUID();
+	say(text: string): { sayId: SayId; outcome: Promise<SayOutcome>; forget: () => void } {
+		const sayId = newSayId();
 		this.#options.journal.add({ sayId, text, at: Date.now() });
 		let resolve!: (outcome: SayOutcome) => void;
 		const outcome = new Promise<SayOutcome>((done) => (resolve = done));
@@ -128,7 +147,9 @@ export class Link {
 		try {
 			socket = this.#options.socket(this.#options.url, this.#headers);
 		} catch (error) {
-			this.#options.log(`can't connect to ${this.#options.url}: ${(error as Error).message}`);
+			this.#options.log(
+				`can't connect to ${this.#options.url}: ${error instanceof Error ? error.message : String(error)}`,
+			);
 			this.#retry();
 			return;
 		}
@@ -146,7 +167,12 @@ export class Link {
 
 	#receive(socket: LinkSocket, data: unknown): void {
 		if (socket !== this.#socket) return;
-		const raw = typeof data === "string" ? data : Buffer.from(data as ArrayBuffer).toString("utf8");
+		const raw =
+			typeof data === "string" ? data : data instanceof ArrayBuffer ? new TextDecoder().decode(data) : undefined;
+		if (raw === undefined) {
+			this.#options.log("ignored a message that is neither text nor bytes");
+			return;
+		}
 		if (raw === "pong") {
 			clearTimeout(this.#pong);
 			this.#pong = undefined;
@@ -168,22 +194,19 @@ export class Link {
 				return;
 			}
 			case "answer":
-				this.#settle(message.sayId, { kind: "answer", text: message.text });
-				return;
 			case "unanswered":
-				this.#settle(message.sayId, {
-					kind: "unanswered",
-					reason: message.reason,
-					...(message.detail === undefined ? {} : { detail: message.detail }),
-				});
+				this.#settle(message.sayId, messageOutcome(message));
 				return;
 			case "refused":
 				this.#options.log(`Otto refused a message: ${message.reason}`);
 				return;
+			default: {
+				const _exhaustive: never = message;
+			}
 		}
 	}
 
-	#settle(sayId: string, outcome: SayOutcome): void {
+	#settle(sayId: SayId, outcome: SayOutcome): void {
 		// An answer to a say already answered (it was sent twice) finds nothing.
 		this.#options.journal.remove(sayId);
 		const waiters = this.#waiters.get(sayId);

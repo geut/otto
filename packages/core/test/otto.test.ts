@@ -6,6 +6,7 @@ import { MemoryStorage } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { afterEach, describe, expect, it } from "vitest";
 import { Otto } from "../src/otto.ts";
+import { toSayId } from "../src/protocol.ts";
 import { ECHO_MODEL, echoModels } from "../src/testing.ts";
 
 const open: Otto[] = [];
@@ -29,13 +30,16 @@ async function openOtto(options: Partial<Parameters<typeof Otto.open>[0]> = {}) 
 describe("Otto", () => {
 	it("answers a line", async () => {
 		const { otto } = await openOtto();
-		expect(await otto.say("s1", "hello")).toEqual({ kind: "answer", text: 'heard "hello" (line 1)' });
+		expect(await otto.say({ sayId: toSayId("s1"), text: "hello" })).toEqual({
+			kind: "answer",
+			text: 'heard "hello" (line 1)',
+		});
 	});
 
 	it("arms the host before it works, and lets it sleep after", async () => {
 		const { otto, wakes } = await openOtto();
 		wakes.length = 0;
-		await otto.say("s1", "hello");
+		await otto.say({ sayId: toSayId("s1"), text: "hello" });
 		expect(wakes[0]?.active).toBe(true);
 		expect(otto.wake()).toEqual({ active: false });
 	});
@@ -43,10 +47,13 @@ describe("Otto", () => {
 	it("says each sayId once", async () => {
 		const calls = { count: 0 };
 		const { otto } = await openOtto({ models: echoModels({ calls }) });
-		const first = await otto.say("s1", "hello");
-		expect(await otto.say("s1", "hello")).toEqual(first);
+		const first = await otto.say({ sayId: toSayId("s1"), text: "hello" });
+		expect(await otto.say({ sayId: toSayId("s1"), text: "hello" })).toEqual(first);
 		expect(calls.count).toBe(1);
-		expect(await otto.say("s2", "again")).toEqual({ kind: "answer", text: 'heard "again" (line 2)' });
+		expect(await otto.say({ sayId: toSayId("s2"), text: "again" })).toEqual({
+			kind: "answer",
+			text: 'heard "again" (line 2)',
+		});
 	});
 
 	it("carries the Conversation on after a restart", async () => {
@@ -57,13 +64,19 @@ describe("Otto", () => {
 			model: ECHO_MODEL,
 			wakeHost: async () => {},
 		});
-		await first.say("s1", "one");
+		await first.say({ sayId: toSayId("s1"), text: "one" });
 		await first.close();
 
 		const { otto } = await openOtto({ storage: await openNodeSqliteStorage(file) });
-		expect(await otto.say("s2", "two")).toEqual({ kind: "answer", text: 'heard "two" (line 2)' });
+		expect(await otto.say({ sayId: toSayId("s2"), text: "two" })).toEqual({
+			kind: "answer",
+			text: 'heard "two" (line 2)',
+		});
 		// The line said before the restart is still answered, not said again.
-		expect(await otto.say("s1", "one")).toEqual({ kind: "answer", text: 'heard "one" (line 1)' });
+		expect(await otto.say({ sayId: toSayId("s1"), text: "one" })).toEqual({
+			kind: "answer",
+			text: 'heard "one" (line 1)',
+		});
 	});
 
 	it("moves to a newly configured model", async () => {
@@ -75,10 +88,13 @@ describe("Otto", () => {
 			model: { provider: "faux", modelId: "gone" },
 			wakeHost: async () => {},
 		});
-		expect(await first.say("s1", "hello")).toMatchObject({ kind: "unanswered", reason: "no_model" });
+		expect(await first.say({ sayId: toSayId("s1"), text: "hello" })).toMatchObject({
+			kind: "unanswered",
+			reason: "no_model",
+		});
 		await first.close();
 
 		const { otto } = await openOtto({ storage: await openNodeSqliteStorage(file) });
-		expect(await otto.say("s2", "hello")).toMatchObject({ kind: "answer" });
+		expect(await otto.say({ sayId: toSayId("s2"), text: "hello" })).toMatchObject({ kind: "answer" });
 	});
 });

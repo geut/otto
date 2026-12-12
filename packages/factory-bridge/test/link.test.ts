@@ -1,6 +1,7 @@
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { toSayId } from "@otto/core/protocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Journal } from "../src/journal.ts";
 import { Link, type LinkStatus } from "../src/link.ts";
@@ -77,7 +78,7 @@ describe("Link", () => {
 
 	it("sends says left by an earlier bridge process", () => {
 		const journal = new Journal(journalFile());
-		journal.add({ sayId: "old", text: "from before", at: 1 });
+		journal.add({ sayId: toSayId("old"), text: "from before", at: 1 });
 		const { fake } = start({ journal });
 		fake.last.open();
 		fake.last.receive(welcome);

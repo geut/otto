@@ -10,6 +10,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { ottoExtension } from "./extension.ts";
 import type { ModelRef } from "./model.ts";
+import type { SayId, SayOutcome } from "./protocol.ts";
 
 const context = BACKGROUND_CONTEXT;
 
@@ -25,11 +26,6 @@ export type OttoOptions = {
 	readonly wakeHost: (wake: Wake) => Promise<void>;
 	readonly onReport?: (report: Report) => void;
 };
-
-/** How one line said to Otto ended. */
-export type SayOutcome =
-	| { readonly kind: "answer"; readonly text: string }
-	| { readonly kind: "unanswered"; readonly reason: string; readonly detail?: string };
 
 /** Otto over one Harness: the Conversation with its owner. */
 export class Otto {
@@ -86,7 +82,7 @@ export class Otto {
 	 * Say a line to Otto and wait for how it ends. `sayId` makes it idempotent: the same ID again, also after a restart,
 	 * finds the same line and its answer instead of saying it twice.
 	 */
-	async say(sayId: string, text: string): Promise<SayOutcome> {
+	async say({ sayId, text }: { sayId: SayId; text: string }): Promise<SayOutcome> {
 		await this.#wakeHost({ ...this.#harness.wake(), active: true });
 		const submission = await this.#root.submit({ type: "input", content: text, requestId: `say:${sayId}` }, context);
 		const settled = await submission.wait(context);
