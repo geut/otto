@@ -1,0 +1,15 @@
+version: 2
+updates:
+  # Keeps the actions' pinned commits current. A release waits a week before Dependabot proposes it, so a compromised
+  # one has time to be caught first.
+  - package-ecosystem: github-actions
+    directories: ["/", "/.github/actions/*"]
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: "CI"

@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFailed } from "vitest";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const wranglerBin = join(root, "node_modules/wrangler/bin/wrangler.js");
@@ -24,13 +24,14 @@ const freePort = () =>
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** A child in its own process group, so killing it takes workerd down too. */
-function start(args: string[], env: Record<string, string>) {
+/** A child in its own process group, so killing it takes workerd down too. `name` labels its output. */
+function start({ name, args, env }: { name: string; args: string[]; env: Record<string, string> }) {
 	const child = spawn(process.execPath, args, { cwd: root, env: { ...process.env, ...env }, detached: true });
 	let output = "";
 	child.stdout?.on("data", (chunk) => (output += chunk));
 	child.stderr?.on("data", (chunk) => (output += chunk));
 	return {
+		name,
 		child,
 		output: () => output,
 		async until(text: string, timeoutMs = 60_000) {
@@ -61,8 +62,9 @@ describe("Otto in its Durable Object, through the factory bridge", () => {
 
 	const startHost = async () => {
 		const inspector = await freePort();
-		host = start(
-			[
+		host = start({
+			name: "wrangler dev",
+			args: [
 				wranglerBin,
 				"dev",
 				"-c",
@@ -74,8 +76,8 @@ describe("Otto in its Durable Object, through the factory bridge", () => {
 				"--inspector-port",
 				String(inspector),
 			].concat(["--persist-to", state, "--show-interactive-dev-session=false"]),
-			{},
-		);
+			env: {},
+		});
 		children.push(host);
 		await host.until("Ready on");
 	};
@@ -98,6 +100,15 @@ describe("Otto in its Durable Object, through the factory bridge", () => {
 		await startHost();
 	});
 
+	// A failed test shows what workerd and the bridge said, so a CI run can be read without rerunning it.
+	beforeEach(() =>
+		onTestFailed(() => {
+			for (const child of children) {
+				process.stderr.write(`\n----- ${child.name} -----\n${child.output()}\n----- end of ${child.name} -----\n`);
+			}
+		}),
+	);
+
 	afterAll(() => {
 		for (const child of children) child.kill();
 		for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
@@ -117,7 +128,7 @@ describe("Otto in its Durable Object, through the factory bridge", () => {
 	});
 
 	it("links, and answers `otto say` through the bridge", async () => {
-		bridge = start([cli, "link"], env);
+		bridge = start({ name: "otto link", args: [cli, "link"], env });
 		children.push(bridge);
 		await bridge.until("linked to Otto");
 		const { stdout } = await otto("say", "hello");
