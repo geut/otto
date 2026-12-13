@@ -1,0 +1,21 @@
+{
+	"name": "@otto/core",
+	"version": "0.0.0",
+	"private": true,
+	"description": "Otto itself: pi-durable extensions and the bridge protocol. Never imports a host.",
+	"type": "module",
+	"exports": {
+		".": "./src/index.ts",
+		"./protocol": "./src/protocol.ts",
+		"./testing": "./src/testing.ts"
+	},
+	"scripts": {
+		"typecheck": "tsc -p ."
+	},
+	"dependencies": {
+		"@earendil-works/chord": "1.8.0",
+		"@earendil-works/pi-ai": "1.8.0",
+		"@earendil-works/pi-durable": "1.8.0",
+		"@earendil-works/pi-schema": "1.8.0"
+	}
+}
