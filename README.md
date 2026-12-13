@@ -41,3 +41,5 @@ npm run check   # typecheck, lint, unit tests, and the end-to-end test
 ```
 
 The end-to-end test (`npm run test:e2e`, about 30 seconds) runs Otto on a real workerd with a scripted model. It kills workerd in the middle of an answer, and waits for Otto to hibernate.
+
+CI ([`.github/workflows/ci.yml`](./.github/workflows/ci.yml)) runs the same four checks, typecheck, lint, unit and e2e, on every pull request and every push to `main`, and a pull request merges once they pass. It installs with npm 12 and `npm ci --strict-allow-scripts`, so a new dependency with install scripts fails CI until `allowScripts` in `package.json` allows or denies it (`npm install-scripts approve` or `deny`).

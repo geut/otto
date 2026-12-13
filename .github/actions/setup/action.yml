@@ -1,0 +1,35 @@
+name: Set up
+description: Node from .nvmrc, the npm that enforces allowScripts, and the locked dependencies.
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version-file: .nvmrc
+        cache: npm
+
+    # Node 24 ships npm 11, which ignores `allowScripts` and would run every dependency's install scripts; npm 12 runs
+    # only those package.json allows. Its tarball bundles every dependency, so checking it against the registry's
+    # published integrity pins all of it. Installed from that file, without running scripts.
+    - name: Install npm 12
+      shell: bash
+      env:
+        NPM_VERSION: 12.2.3
+        NPM_INTEGRITY: sha512-ovmNRRe76Jvcp1E6iOePQ6H9Zr4XMOrqgfaeGNhtRvP3XSl2Lo/a9C1N5/jRlLLrsqCem/omgGdZHpZ5a6yn1Q==
+      run: | # zizmor: ignore[adhoc-packages] the tarball is checked against NPM_INTEGRITY first
+        tarball="$RUNNER_TEMP/npm-$NPM_VERSION.tgz"
+        curl --fail --silent --show-error --location --proto '=https' --output "$tarball" \
+          "https://registry.npmjs.org/npm/-/npm-$NPM_VERSION.tgz"
+        actual="sha512-$(openssl dgst -sha512 -binary "$tarball" | base64 --wrap=0)"
+        if [ "$actual" != "$NPM_INTEGRITY" ]; then
+          echo "::error::npm $NPM_VERSION's tarball is not the one pinned here (got $actual)"
+          exit 1
+        fi
+        npm install --global --ignore-scripts "$tarball"
+        npm --version
+
+    # A dependency with install scripts that package.json neither allows nor denies fails the install.
+    - name: Install dependencies
+      shell: bash
+      run: npm ci --strict-allow-scripts --no-audit --no-fund
