@@ -2,9 +2,11 @@
 // otto: the factory bridge's command line.
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { CREDENTIALS_FILE, resolveConfig } from "./config.ts";
 import { Journal } from "./journal.ts";
 import { Link } from "./link.ts";
 import { checkSocketPath, LinkNotRunning, linkStatus, sayThroughLink, serveLocal } from "./local.ts";
+import { redact } from "./redact.ts";
 
 const USAGE = `Usage:
   otto link          Link this factory to Otto and keep it linked. Serves \`otto say\` on this machine.
@@ -12,20 +14,28 @@ const USAGE = `Usage:
   otto status        Show whether the link is up.
 
 Environment:
-  OTTO_URL           Otto's bridge endpoint (default ws://localhost:8787/bridge, for \`wrangler dev\`)
-  OTTO_HOME          Where the bridge keeps its journal and socket (default ~/.otto)
+  OTTO_URL                   Otto's bridge endpoint (default ws://localhost:8787/bridge, for \`wrangler dev\`)
+  OTTO_ACCESS_CLIENT_ID      The bridge's Cloudflare Access service token: its client ID...
+  OTTO_ACCESS_CLIENT_SECRET  ...and its secret. Set both or neither; sent on every connection, over wss:// (or ws:// to 127.0.0.1 or [::1]).
+  OTTO_HOME                  Where the bridge keeps its journal, socket and credentials (default ~/.otto)
+
+\`otto link\` reads Otto's URL and the service token from $OTTO_HOME/${CREDENTIALS_FILE} (owner-only, mode 0600),
+as setup writes it; the environment variables above override it. With no token, it dials without one.
 `;
 
 const home = process.env.OTTO_HOME || join(homedir(), ".otto");
 const socketPath = join(home, "link.sock");
-const url = process.env.OTTO_URL || "ws://localhost:8787/bridge";
 
-const log = (line: string) => process.stderr.write(`${new Date().toISOString().slice(11, 19)} ${line}\n`);
+const logLine = (line: string) => process.stderr.write(`${new Date().toISOString().slice(11, 19)} ${line}\n`);
 
 async function link(): Promise<void> {
+	const { url: dial, headers, clientId } = resolveConfig(home);
+	const secret = headers["CF-Access-Client-Secret"];
+	const log = (line: string) => logLine(secret ? redact(line, [secret]) : line);
 	let reachable = true;
 	const link = new Link({
-		url,
+		url: dial,
+		headers,
 		journal: new Journal(join(home, "journal.json")),
 		log,
 		onStatus: (status) => {
@@ -39,9 +49,11 @@ async function link(): Promise<void> {
 			}
 		},
 	});
+	// Otto's URL as it may be shown: no credentials in it.
+	const url = link.url;
 	const server = await serveLocal(link, socketPath);
 	link.start();
-	log(`connecting to ${url}`);
+	log(`connecting to ${url}${clientId ? ` with Access service token ${clientId}` : ""}`);
 	const stop = () => {
 		link.stop();
 		server.close();

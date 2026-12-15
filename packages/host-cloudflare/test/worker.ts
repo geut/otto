@@ -1,15 +1,44 @@
-// Otto's host for the end-to-end test: the real object and Worker, with a scripted model and one debug route.
+// Otto's host for the end-to-end tests: the real object and Worker, with a scripted model, a debug route, and a
+// test-only route for the owner.
 import type { Models } from "@earendil-works/pi-ai";
 import { echoModels } from "@otto/core/testing";
+import { authorize, withCaller } from "../src/access.ts";
 import { type Env, OttoObject } from "../src/object.ts";
 import worker from "../src/worker.ts";
+
+const FETCHES = "test:fetches";
+const HOLD_ALARM = "test:hold-alarm";
 
 export class TestOtto extends OttoObject {
 	/** Changes whenever the object starts again: after eviction, or after hibernating. */
 	readonly instance = crypto.randomUUID().slice(0, 8);
+	/** The scripted model's requests since this instance started. */
+	readonly #modelCalls = { count: 0 };
 
 	protected override async models(): Promise<Models> {
-		return echoModels({ slowMs: 4_000 });
+		return echoModels({ slowMs: 4_000, calls: this.#modelCalls });
+	}
+
+	/**
+	 * Counts every request that reaches the object (kept in storage, so across hibernation), then serves it.
+	 * `?acceptAfterMs=` waits before the real object takes the upgrade, so a login can end in between.
+	 */
+	override async fetch(request: Request): Promise<Response> {
+		await this.ctx.storage.put(FETCHES, ((await this.ctx.storage.get<number>(FETCHES)) ?? 0) + 1);
+		const wait = Number(new URL(request.url).searchParams.get("acceptAfterMs") ?? 0);
+		if (wait > 0) await scheduler.wait(wait);
+		return super.fetch(request);
+	}
+
+	/** While held, a firing alarm does nothing, so a test sees what the other guards do alone. Kept across hibernation. */
+	override async alarm(): Promise<void> {
+		if (await this.ctx.storage.get<boolean>(HOLD_ALARM)) return;
+		return super.alarm();
+	}
+
+	/** Hold the alarm back, or let it go (it runs again from the next time it is armed). */
+	async holdAlarm(hold: boolean): Promise<void> {
+		await this.ctx.storage.put(HOLD_ALARM, hold);
 	}
 
 	/** What the test checks. Asking wakes the object, so a test asks only once it has waited. */
@@ -18,15 +47,35 @@ export class TestOtto extends OttoObject {
 			instance: this.instance,
 			alarm: await this.ctx.storage.getAlarm(),
 			bridges: this.ctx.getWebSockets("bridge").length,
+			/** How many times the model has started answering, since this instance started. */
+			modelCalls: this.#modelCalls.count,
+			/** How many requests have reached the object's `fetch`. */
+			fetches: (await this.ctx.storage.get<number>(FETCHES)) ?? 0,
+			/** Each open socket's tags and caller, read back from the runtime (so after hibernation too). */
+			sockets: this.ctx
+				.getWebSockets()
+				.map((ws) => ({ tags: this.ctx.getTags(ws), caller: this.callerOf(ws) ?? null })),
 		};
 	}
 }
 
 export default {
 	async fetch(request, env) {
-		if (new URL(request.url).pathname === "/debug") {
-			const otto = env.OTTO.get(env.OTTO.idFromName("otto")) as unknown as DurableObjectStub<TestOtto>;
-			return Response.json(await otto.debug());
+		const url = new URL(request.url);
+		const { pathname } = url;
+		const otto = () => env.OTTO.get(env.OTTO.idFromName("otto")) as unknown as DurableObjectStub<TestOtto>;
+		if (pathname === "/debug") return Response.json(await otto().debug());
+		if (pathname === "/debug/hold-alarm") {
+			await otto().holdAlarm(url.searchParams.get("hold") === "true");
+			return new Response(null, { status: 204 });
+		}
+		// The owner has no route yet (TUI #4, phone #15 add them): this one verifies an owner's Access login the way the
+		// Worker does and hands the upgrade to the real object, so a test can hold an owner socket next to the bridge's.
+		if (pathname === "/test/owner") {
+			const who = await authorize(request, env);
+			if (!who.ok) return new Response(`${who.message}\n`, { status: who.status });
+			if (who.caller.role !== "owner") return new Response("owner only\n", { status: 403 });
+			return env.OTTO.get(env.OTTO.idFromName("otto")).fetch(withCaller(request, who.caller));
 		}
 		return worker.fetch(request, env);
 	},

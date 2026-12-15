@@ -1,55 +1,12 @@
 // End to end on a real workerd: `wrangler dev` hosts Otto (with a scripted model), `otto link` dials it, `otto say`
 // talks through the link. Stops workerd hard midway, and waits for Otto to hibernate.
-import { type ChildProcess, execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFailed } from "vitest";
-
-const root = fileURLToPath(new URL("../../../", import.meta.url));
-const wranglerBin = join(root, "node_modules/wrangler/bin/wrangler.js");
-const cli = join(root, "packages/factory-bridge/src/cli.ts");
-const config = join(root, "packages/host-cloudflare/test/wrangler.jsonc");
-
-const freePort = () =>
-	new Promise<number>((resolve) => {
-		const server = createServer().listen(0, "127.0.0.1", () => {
-			const { port } = server.address() as { port: number };
-			server.close(() => resolve(port));
-		});
-	});
-
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
-/** A child in its own process group, so killing it takes workerd down too. `name` labels its output. */
-function start({ name, args, env }: { name: string; args: string[]; env: Record<string, string> }) {
-	const child = spawn(process.execPath, args, { cwd: root, env: { ...process.env, ...env }, detached: true });
-	let output = "";
-	child.stdout?.on("data", (chunk) => (output += chunk));
-	child.stderr?.on("data", (chunk) => (output += chunk));
-	return {
-		name,
-		child,
-		output: () => output,
-		async until(text: string, timeoutMs = 60_000) {
-			const deadline = Date.now() + timeoutMs;
-			while (!output.includes(text)) {
-				if (Date.now() > deadline || child.exitCode !== null) {
-					throw new Error(`never saw ${JSON.stringify(text)} in:\n${output}`);
-				}
-				await sleep(100);
-			}
-		},
-		kill(signal: NodeJS.Signals = "SIGKILL") {
-			try {
-				process.kill(-(child as ChildProcess & { pid: number }).pid, signal);
-			} catch {}
-		},
-	};
-}
+import { cli, config, freePort, root, sleep, start, wranglerBin } from "./processes.ts";
 
 describe("Otto in its Durable Object, through the factory bridge", () => {
 	const dirs: string[] = [];

@@ -13,6 +13,7 @@ Start with:
 packages/core/             # Otto: pi-durable extensions and the bridge protocol, host-agnostic
 packages/factory-bridge/   # runs next to a factory: `otto link`, `otto say`
 packages/host-cloudflare/  # the Durable Object host
+packages/deploy/           # `npm run setup` / `npm run teardown`: your own Otto behind Cloudflare Access
 apps/mobile/               # the phone client (planned)
 ```
 
@@ -32,7 +33,67 @@ npm run otto -- say "hi"     # in a third: say a line to Otto and print its answ
 
 `otto link` keeps the link up and reconnects after any drop. A line said while Otto can't be reached waits in the bridge's journal (`~/.otto`, or `OTTO_HOME`) and is sent once the link is back. Point the bridge somewhere else with `OTTO_URL`.
 
+Behind Cloudflare Access, the bridge presents its Access service token (`CF-Access-Client-Id` and `CF-Access-Client-Secret`) on every connection, reconnects included. `otto link` reads Otto's URL and the token from `$OTTO_HOME/credentials.json`, owner-only (mode 0600; it refuses a file others can read):
+
+```json
+{ "url": "wss://otto.example.com/bridge", "accessClientId": "….access", "accessClientSecret": "…" }
+```
+
+`OTTO_URL`, `OTTO_ACCESS_CLIENT_ID` and `OTTO_ACCESS_CLIENT_SECRET` override the file; set both halves of the token or neither. The token is sent only over `wss://` (or `https://`), or in the clear to a loopback address (`ws://127.0.0.1` or `ws://[::1]`; not `localhost`, a name that could resolve elsewhere). With no token, the bridge dials without one, as for local `wrangler dev`. The secret never appears in the bridge's output.
+
 Otto talks with `anthropic/claude-sonnet-5-5` unless `OTTO_MODEL` in `packages/host-cloudflare/wrangler.jsonc` says otherwise. Deployed, its key is a secret: `npx wrangler secret put ANTHROPIC_API_KEY`.
+
+## Deploy your own
+
+Your Otto runs on a hostname of yours, behind a [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/policies/access/) app: you get in by email, after a GitHub or one-time-PIN login, and your factory bridge gets in with its Access service token. Nothing else does: the Worker has no `workers.dev` or preview URL, and it checks Access's JWT on every request.
+
+You need:
+
+- a domain whose DNS is on Cloudflare, and a new hostname on it for Otto (no DNS record yet: the deploy makes it);
+- Cloudflare Zero Trust set up on that account (the free plan is fine), with the one-time PIN login (Zero Trust → Settings → Authentication), and a GitHub login too if you want one;
+- your account ID, and an API token (My Profile → API Tokens → Create Token → Custom token) with:
+  - Account · Access: Apps and Policies · Edit
+  - Account · Access: Service Tokens · Edit
+  - Account · Access: Organizations, Identity Providers, and Groups · Read
+  - Account · Workers Scripts · Edit
+  - Zone · Workers Routes · Edit and Zone · DNS · Edit, on the hostname's zone (for the custom domain)
+
+Then:
+
+```bash
+npm install
+npm run setup -- --hostname otto.example.com --email you@example.com --account-id <account id>
+npx wrangler secret put ANTHROPIC_API_KEY -c packages/host-cloudflare/wrangler.jsonc
+npm run otto -- link
+```
+
+Setup asks for anything you leave out, and for the API token (hidden; or set `CLOUDFLARE_API_TOKEN`). The token is used in memory only, never written to disk. In order, setup:
+
+1. reads your Zero Trust org: its team domain, and whether strict service-token mode is on (it says which);
+2. creates the bridge's service token, valid for a year;
+3. creates an Access app for exactly your hostname, with a Service Auth policy for the bridge's token (which strict mode requires) and an Allow policy for your email, offering your org's GitHub and one-time-PIN logins and no others (it says which you'll get; with neither, it stops before making anything);
+4. only then deploys the Worker to your hostname alone (`wrangler deploy --domain`), with the Access issuer, audience, your email, the bridge's client ID and a deploy ID (which teardown checks) as its configuration, and waits for the hostname's DNS and certificate.
+
+If anything before the deploy fails, nothing is deployed. Running setup again reuses the token and app it made. Each is named for the hostname with a random tag (`otto-bridge <hostname> <tag>`, `otto <hostname> <tag>`), recorded before it is created, so a run that stopped before Cloudflare's answer finds what it made by that name. Setup never takes over a token or app it didn't make, and stops if another Access app already covers the hostname. It writes two files under `~/.otto` (or `OTTO_HOME`), both owner-only (0600): `credentials.json`, the bridge's URL and service token (the only place the token's secret goes), which `otto link` reads with no further configuration; and `cloudflare.json`, the IDs of what it made, for teardown.
+
+An Access login lasts 24 hours (the app's session duration). The bridge reconnects through Access once a day, and a revoked service token's open socket closes within that time.
+
+To remove it all:
+
+```bash
+npm run teardown
+```
+
+Teardown reads `cloudflare.json`, lists what it will remove, asks before going ahead (`--yes` skips the question), and asks for the API token (hidden; or set `CLOUDFLARE_API_TOKEN`; memory only, as for setup). In order, it deletes:
+
+1. the Worker (`wrangler delete`), first, so your hostname stops serving before Access goes;
+2. the Worker's custom domain on your hostname, if `wrangler delete` left it behind;
+3. the Access app;
+4. the bridge's service token, and then the bridge's `credentials.json`.
+
+It says of each whether it was deleted, already gone (which counts as removed), or failed, with Cloudflare's error. If the Worker or its domain can't be removed, it leaves the Access app and token in place, so the hostname is never served without Access. On any failure it exits non-zero, and keeps in `cloudflare.json` only what is left: run it again to finish the job. Once everything is gone it removes `cloudflare.json` too. It only deletes what `cloudflare.json` says setup made: the Worker only while it carries the deploy ID setup gave it (an `OTTO_DEPLOY_ID` var, recorded just before deploying; setup stops rather than deploy over a Worker of that name without it), so never one that took Otto's name after a failed deploy, nor a second time on a run again for a leftover domain. The custom-domain records it removes are the ones that served setup's Worker, noted before it deleted the Worker, so a run again removes them even if another Worker has taken the name since; a record serving that other Worker stays, and Access with it, and nothing when more than one app or token has the name setup gave one it never recorded (it says so, and you delete the extras). It never deletes the API token or your Zero Trust org.
+
+`OTTO_CLOUDFLARE_API_URL` and `OTTO_WRANGLER` point setup and teardown at another Cloudflare API and `wrangler`; the tests use them to run both against fakes.
 
 ## Check
 

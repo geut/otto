@@ -6,5 +6,7 @@
 	"compatibility_flags": ["nodejs_compat"],
 	"durable_objects": { "bindings": [{ "name": "OTTO", "class_name": "TestOtto" }] },
 	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["TestOtto"] }],
-	"vars": { "OTTO_MODEL": "faux/faux-1" }
+	// No Access in front of this test: every caller is taken for the bridge. A test that sets the Access vars
+	// (`--var ACCESS_ISSUER:...` and the rest) gets the real check instead.
+	"vars": { "OTTO_MODEL": "faux/faux-1", "OTTO_LOCAL_DEV": "true" }
 }

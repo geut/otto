@@ -17,7 +17,9 @@
 		"test": "vitest run --project unit",
 		"test:e2e": "vitest run --project e2e",
 		"dev": "npm run dev -w @otto/host-cloudflare",
-		"otto": "node packages/factory-bridge/src/cli.ts"
+		"otto": "node packages/factory-bridge/src/cli.ts",
+		"setup": "node packages/deploy/src/setup-cli.ts",
+		"teardown": "node packages/deploy/src/teardown-cli.ts"
 	},
 	"devDependencies": {
 		"@biomejs/biome": "2.6.10",
