@@ -10,6 +10,8 @@ export type EchoModelOptions = {
 	readonly slowMs?: number;
 	/** Counts the model's requests. */
 	readonly calls?: { count: number };
+	/** Stream each answer at about this many tokens (a token is 4 characters) per second; at once by default. */
+	readonly tokensPerSecond?: number;
 };
 
 /**
@@ -17,7 +19,9 @@ export type EchoModelOptions = {
  * Conversation that carries on shows a growing n.
  */
 export function echoModels(options: EchoModelOptions = {}): Models {
-	const faux = fauxProvider();
+	const faux = fauxProvider(
+		options.tokensPerSecond ? { tokensPerSecond: options.tokensPerSecond, tokenSize: { min: 1, max: 1 } } : {},
+	);
 	faux.setResponses(
 		Array.from({ length: 1000 }, () => async (context: { messages: Array<{ role: string; content: unknown }> }) => {
 			if (options.calls) options.calls.count += 1;

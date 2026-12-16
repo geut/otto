@@ -4,6 +4,10 @@
 	"private": true,
 	"description": "The factory bridge: runs next to a factory and links it to Otto.",
 	"type": "module",
+	"exports": {
+		"./v1": "./src/tui/v1.ts",
+		"./v1/server": "./src/tui/v1-server.ts"
+	},
 	"bin": {
 		"otto": "./src/cli.ts"
 	},
@@ -14,8 +18,12 @@
 		"typecheck": "tsc -p ."
 	},
 	"dependencies": {
+		"@earendil-works/chord": "1.8.0",
 		"@earendil-works/pi-schema": "1.8.0",
 		"@otto/core": "0.0.0",
-		"undici": "7.30.2"
+		"esbuild": "0.28.2",
+		"string-width": "9.0.0",
+		"undici": "7.30.2",
+		"ws": "8.21.0"
 	}
 }

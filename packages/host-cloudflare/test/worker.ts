@@ -3,7 +3,7 @@
 import type { Models } from "@earendil-works/pi-ai";
 import { echoModels } from "@otto/core/testing";
 import { authorize, withCaller } from "../src/access.ts";
-import { type Env, OttoObject } from "../src/object.ts";
+import { CHORD, type Env, OttoObject } from "../src/object.ts";
 import worker from "../src/worker.ts";
 
 const FETCHES = "test:fetches";
@@ -16,7 +16,7 @@ export class TestOtto extends OttoObject {
 	readonly #modelCalls = { count: 0 };
 
 	protected override async models(): Promise<Models> {
-		return echoModels({ slowMs: 4_000, calls: this.#modelCalls });
+		return echoModels({ slowMs: 4_000, tokensPerSecond: 10, calls: this.#modelCalls });
 	}
 
 	/**
@@ -55,6 +55,8 @@ export class TestOtto extends OttoObject {
 			sockets: this.ctx
 				.getWebSockets()
 				.map((ws) => ({ tags: this.ctx.getTags(ws), caller: this.callerOf(ws) ?? null })),
+			/** How many Chord links (`otto tui`) are open. */
+			chords: this.ctx.getWebSockets(CHORD).length,
 		};
 	}
 }
@@ -69,7 +71,7 @@ export default {
 			await otto().holdAlarm(url.searchParams.get("hold") === "true");
 			return new Response(null, { status: 204 });
 		}
-		// The owner has no route yet (TUI #4, phone #15 add them): this one verifies an owner's Access login the way the
+		// The owner has no route yet (the phone, #15, adds one): this one verifies an owner's Access login the way the
 		// Worker does and hands the upgrade to the real object, so a test can hold an owner socket next to the bridge's.
 		if (pathname === "/test/owner") {
 			const who = await authorize(request, env);

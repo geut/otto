@@ -1,4 +1,5 @@
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { type Host, PluginError } from "@earendil-works/chord";
+import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { Models } from "@earendil-works/pi-ai";
 import {
 	type Conversation,
@@ -8,9 +9,11 @@ import {
 	type Storage,
 	type Wake,
 } from "@earendil-works/pi-durable";
+import type { OttoPrincipal } from "./conversation.ts";
 import { ottoExtension } from "./extension.ts";
 import type { ModelRef } from "./model.ts";
 import type { SayId, SayOutcome } from "./protocol.ts";
+import { type ServeOptions, serveConversation } from "./serve.ts";
 
 const context = BACKGROUND_CONTEXT;
 
@@ -101,6 +104,32 @@ export class Otto {
 			.map((part) => (part.type === "text" ? part.text : ""))
 			.join("");
 		return { kind: "answer", text: answer };
+	}
+
+	/**
+	 * A Chord host serving Otto's Conversation (`Conversation` in `./conversation.ts`): the host accepts Chord links. Its
+	 * says go to the same root Conversation as `say`, behind a running answer.
+	 */
+	serveConversation(options: Pick<ServeOptions, "onError">): Promise<Host<OttoPrincipal>> {
+		return serveConversation(
+			{
+				harness: this.#harness,
+				say: (text, waitForAnswer, ctx) => this.#sayOverChord(text, waitForAnswer, ctx),
+				onError: options.onError,
+			},
+			context,
+		);
+	}
+
+	async #sayOverChord(text: string, waitForAnswer: boolean, ctx: Context): Promise<void> {
+		await this.#wakeHost({ ...this.#harness.wake(), active: true });
+		// No requestId: a Chord call is not resent, so each one is a new line (and never collides with `say:<sayId>`).
+		const submission = await this.#root.submit({ type: "input", content: text }, ctx);
+		if (!waitForAnswer) return;
+		const settled = await submission.wait(ctx);
+		if (settled.status === "unanswered") {
+			throw new PluginError("unanswered", `Otto did not answer: ${settled.reason}`);
+		}
 	}
 
 	async close(): Promise<void> {
