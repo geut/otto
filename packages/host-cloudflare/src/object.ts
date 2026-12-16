@@ -5,12 +5,14 @@ import type { Report, Wake } from "@earendil-works/pi-durable";
 import { openDurableObjectSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import { BridgeLink, Otto, parseModelRef } from "@otto/core";
 import { encode, type OttoMessage } from "@otto/core/protocol";
+import { type AccessEnv, type Caller, callerFrom } from "./access.ts";
+import { alarmTime, EXPIRED, isExpired, socketDue } from "./expiry.ts";
 
 /** While the Harness has work, the alarm comes back this often, so work a lost instance left is picked up. */
 const HEARTBEAT_MS = 60_000;
 const BRIDGE = "bridge";
 
-export type Env = {
+export type Env = AccessEnv & {
 	readonly OTTO: DurableObjectNamespace<OttoObject>;
 	/** `provider/model-id`; default Sonnet 5.5. */
 	readonly OTTO_MODEL?: string;
@@ -20,11 +22,14 @@ export type Env = {
 
 /**
  * Otto, hosted in a Durable Object. The factory bridge holds a hibernatable WebSocket to it; the runtime answers the
- * bridge's pings, so an idle Otto hibernates with the socket open. Its alarm wakes it when the Harness has work.
+ * bridge's pings, so an idle Otto hibernates with the socket open. Its alarm wakes it when the Harness has work, and
+ * when an open socket's Access login ends: Access checks a socket only when it opens, so the object closes it (ADR-0001).
  */
 export class OttoObject extends DurableObject<Env> {
 	#otto!: Otto;
 	#link!: BridgeLink;
+	/** When the Harness last asked to be woken (its sleeps and heartbeat); `undefined` when it needs nothing. */
+	#harnessAt: number | undefined;
 
 	constructor(ctx: DurableObjectState, env: Env) {
 		super(ctx, env);
@@ -65,14 +70,35 @@ export class OttoObject extends DurableObject<Env> {
 		if (request.headers.get("Upgrade") !== "websocket") {
 			return new Response("Expected a WebSocket upgrade", { status: 426 });
 		}
+		// The Worker says who is calling, after verifying their Access login. Nobody else reaches the object.
+		const caller = callerFrom(request);
+		if (!caller) return new Response("No verified caller", { status: 403 });
 		const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
-		// One bridge per Otto: a new connection means the old one is stale.
-		for (const old of this.ctx.getWebSockets(BRIDGE)) old.close(4000, "replaced by a newer bridge connection");
-		this.ctx.acceptWebSocket(server, [BRIDGE]);
+		const older = this.ctx.getWebSockets(BRIDGE);
+		// The role as a tag and the caller as the attachment: both survive hibernation.
+		this.ctx.acceptWebSocket(server, [caller.role]);
+		server.serializeAttachment(caller);
+		// A login can end between the Worker's check and here: such a socket closes at once, and replaces nothing.
+		const expired = this.#closeIfExpired(server);
+		// One bridge per Otto: a new connection means the old one is stale. The owner's sockets stay.
+		if (caller.role === BRIDGE && !expired) {
+			for (const old of older) old.close(4000, "replaced by a newer bridge connection");
+		}
+		// The alarm comes back when this login ends, so the socket closes then even if it stays idle.
+		await this.#setAlarm();
 		return new Response(null, { status: 101, webSocket: client });
 	}
 
-	override async webSocketMessage(_ws: WebSocket, raw: string | ArrayBuffer): Promise<void> {
+	/** Who holds a socket and when their Access login ends, as the Worker verified it on connect. */
+	protected callerOf(ws: WebSocket): Caller | undefined {
+		return (ws.deserializeAttachment() as Caller | null) ?? undefined;
+	}
+
+	override async webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer): Promise<void> {
+		// A login that has ended may have been revoked: its message is not handled.
+		if (this.#closeIfExpired(ws)) return;
+		// Only the bridge speaks the link's protocol; the owner's clients (TUI, phone) bring their own later.
+		if (this.callerOf(ws)?.role !== BRIDGE) return;
 		await this.#link.receive(raw);
 	}
 
@@ -87,12 +113,43 @@ export class OttoObject extends DurableObject<Env> {
 	override async webSocketError(): Promise<void> {}
 
 	override async alarm(): Promise<void> {
-		await this.#otto.resume();
+		for (const ws of this.ctx.getWebSockets()) this.#closeIfExpired(ws);
+		// The Harness's own wake-up runs it, and it arms the alarm again. One only for sockets doesn't wake the Harness:
+		// `resume()` arms its heartbeat, which would keep an idle object coming back.
+		if (this.#harnessAt !== undefined && this.#harnessAt <= Date.now()) await this.#otto.resume();
+		else await this.#setAlarm();
+	}
+
+	/**
+	 * Whether the bridge's socket, whose login has expired, may close now. The one place this is decided. Always yes
+	 * until the remote environment (#6) exists: then a remote-environment session in progress runs to its end first
+	 * (ADR-0001), and the alarm checks a socket kept open this way again later.
+	 */
+	protected bridgeMayClose(_ws: WebSocket): boolean {
+		return true;
+	}
+
+	/** Whether this socket, whose login has expired, may close now: an owner's always, the bridge's as it decides. */
+	#mayClose(ws: WebSocket): boolean {
+		return this.callerOf(ws)?.role !== BRIDGE || this.bridgeMayClose(ws);
+	}
+
+	/** Close the socket if its Access login has expired and it may close now. Says whether it did. */
+	#closeIfExpired(ws: WebSocket): boolean {
+		if (!isExpired(this.callerOf(ws), Date.now()) || !this.#mayClose(ws)) return false;
+		try {
+			ws.close(EXPIRED.code, EXPIRED.reason);
+		} catch {
+			// Closing already.
+		}
+		return true;
 	}
 
 	#sendToBridge(message: OttoMessage): void {
 		const text = encode(message);
 		for (const ws of this.ctx.getWebSockets(BRIDGE)) {
+			// Never on an expired login: the bridge sends the say again once it has reconnected, and gets this answer.
+			if (this.#closeIfExpired(ws)) continue;
 			try {
 				ws.send(text);
 			} catch {
@@ -109,7 +166,24 @@ export class OttoObject extends DurableObject<Env> {
 
 	async #arm(wake: Wake): Promise<void> {
 		const heartbeat = wake.active ? Date.now() + HEARTBEAT_MS : undefined;
-		const at = heartbeat === undefined || wake.at === undefined ? (heartbeat ?? wake.at) : Math.min(heartbeat, wake.at);
+		this.#harnessAt =
+			heartbeat === undefined || wake.at === undefined ? (heartbeat ?? wake.at) : Math.min(heartbeat, wake.at);
+		await this.#setAlarm();
+	}
+
+	/**
+	 * The alarm at the earliest of the Harness's wake-up and the open sockets' login ends. An open socket whose login
+	 * has already ended keeps it: the alarm comes back at once to close it, or, if the bridge keeps it open for now, a
+	 * heartbeat later to ask again. Never postponed to the Harness's wake-up.
+	 */
+	async #setAlarm(): Promise<void> {
+		const now = Date.now();
+		// A socket closing already (by us or by the other side) is done with.
+		const open = this.ctx.getWebSockets().filter((ws) => ws.readyState === WebSocket.OPEN);
+		const at = alarmTime(
+			this.#harnessAt,
+			open.map((ws) => socketDue(this.callerOf(ws), now, () => this.#mayClose(ws), HEARTBEAT_MS)),
+		);
 		if (at === undefined) await this.ctx.storage.deleteAlarm();
 		else await this.ctx.storage.setAlarm(at);
 	}

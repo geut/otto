@@ -76,6 +76,86 @@ describe("Link", () => {
 		await expect(outcome).resolves.toEqual({ kind: "unanswered", reason: "model_error", detail: "no key" });
 	});
 
+	it("presents its headers on every connection: after a drop, a failed attempt, and a dead link", async () => {
+		const headers = { "CF-Access-Client-Id": "bridge.access", "CF-Access-Client-Secret": "secret" };
+		const { fake } = start({ headers });
+		fake.last.open();
+		fake.last.receive(welcome);
+		// Otto drops the link.
+		fake.last.drop();
+		await vi.advanceTimersByTimeAsync(1_000);
+		// The attempt fails before it opens (as a 401 from Access does).
+		fake.last.drop(1006);
+		await vi.advanceTimersByTimeAsync(2_000);
+		fake.last.open();
+		fake.last.receive(welcome);
+		// No pong: the link drops it and dials again.
+		fake.last.answersClose = false;
+		await vi.advanceTimersByTimeAsync(30_000 + 10_000 + 3_000 + 1_000);
+		expect(fake.sockets.length).toBeGreaterThanOrEqual(4);
+		for (const socket of fake.sockets) expect(socket.headers).toEqual(headers);
+	});
+
+	it("never logs a header value from a connection error", () => {
+		const lines: string[] = [];
+		link = new Link({
+			url: "ws://otto.test/bridge",
+			journal: new Journal(journalFile()),
+			headers: { "CF-Access-Client-Id": "bridge.access", "CF-Access-Client-Secret": "the-secret" },
+			log: (line) => lines.push(line),
+			socket: (_url, headers) => {
+				throw new TypeError(`invalid header value: ${headers["CF-Access-Client-Secret"]}`);
+			},
+		});
+		link.start();
+		expect(lines).toEqual(["can't connect to ws://otto.test/bridge: invalid header value: [redacted]"]);
+	});
+
+	it("never logs a header value a peer echoes back, nor shows one in its URL", async () => {
+		const lines: string[] = [];
+		const fake = fakeSockets();
+		link = new Link({
+			url: "wss://bridge:the-secret@otto.test/bridge?k=the-secret",
+			journal: new Journal(journalFile()),
+			headers: { "CF-Access-Client-Id": "bridge.access", "CF-Access-Client-Secret": "the-secret" },
+			log: (line) => lines.push(line),
+			socket: fake.factory,
+		});
+		link.start();
+		expect(link.url).toBe("wss://otto.test/bridge");
+		fake.last.open();
+		fake.last.receive("you sent the-secret");
+		fake.last.receive({ type: "refused", reason: "bad token the-secret" });
+		fake.last.receive(welcome);
+		fake.last.onclose?.({ code: 4000, reason: "echo the-secret" });
+		expect(lines.length).toBeGreaterThanOrEqual(3);
+		for (const line of lines) expect(line).not.toContain("the-secret");
+		expect(lines.join("\n")).toContain("echo [redacted]");
+	});
+
+	it("redacts a peer's stray message before cutting it short, so no part of a secret straddling the cut shows", () => {
+		const secret = "straddling-secret-0123456789";
+		const lines: string[] = [];
+		const fake = fakeSockets();
+		link = new Link({
+			url: "wss://otto.test/bridge",
+			journal: new Journal(journalFile()),
+			headers: { "CF-Access-Client-Id": "bridge.access", "CF-Access-Client-Secret": secret },
+			log: (line) => lines.push(line),
+			socket: fake.factory,
+		});
+		link.start();
+		fake.last.open();
+		// The secret starts at each offset around the 120-character cut, and in a message far longer than it.
+		for (let start = 100; start <= 121; start++) fake.last.receive(`${"x".repeat(start)}${secret} trailing`);
+		fake.last.receive(`${"y".repeat(5_000)}${secret}`);
+		expect(lines).toHaveLength(23);
+		for (const line of lines) {
+			for (let length = 4; length <= secret.length; length++) expect(line).not.toContain(secret.slice(0, length));
+		}
+		expect(lines[0]).toBe(`ignored a message that isn't Otto's: ${"x".repeat(100)}[redacted] trailing`);
+	});
+
 	it("sends says left by an earlier bridge process", () => {
 		const journal = new Journal(journalFile());
 		journal.add({ sayId: toSayId("old"), text: "from before", at: 1 });

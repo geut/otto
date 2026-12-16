@@ -8,7 +8,10 @@ import {
 	type SayId,
 	type SayOutcome,
 } from "@otto/core/protocol";
+import { Agent } from "undici";
+import { websocketScheme } from "./config.ts";
 import type { Journal } from "./journal.ts";
+import { displayUrl, redact } from "./redact.ts";
 
 /** `online` once Otto has welcomed this connection. */
 export type LinkStatus = "connecting" | "online" | "offline" | "stopped";
@@ -25,10 +28,24 @@ export interface LinkSocket {
 
 export type SocketFactory = (url: string, headers: Record<string, string>) => LinkSocket;
 
+/**
+ * Straight to the address, never through a proxy. Node's own dispatcher may send a connection through `HTTP_PROXY`
+ * (`NODE_USE_ENV_PROXY`), and a plaintext upgrade through a proxy shows the token to it: so a token in the clear,
+ * allowed only to a loopback address, always takes this one.
+ */
+let direct: Agent | undefined;
+const directAgent = (): Agent => {
+	direct ??= new Agent();
+	return direct;
+};
+
 /** Node's WebSocket (undici), behind the link's interface. It takes headers, unlike a browser's: the bridge presents its
  * Access token with them (#5). */
 const nodeSocket: SocketFactory = (url, headers) => {
-	const ws = new WebSocket(url, { headers });
+	// Anything but a parsed `wss:` counts as plaintext: a URL the check can't read goes direct too.
+	const plaintext = websocketScheme(url) !== "wss:";
+	const dispatcher = plaintext && Object.keys(headers).length > 0 ? directAgent() : undefined;
+	const ws = new WebSocket(url, { headers, ...(dispatcher ? { dispatcher } : {}) });
 	ws.binaryType = "arraybuffer";
 	const socket: LinkSocket = {
 		onopen: null,
@@ -70,6 +87,9 @@ export type LinkOptions = {
 export class Link {
 	readonly #options: Required<Omit<LinkOptions, "headers" | "onStatus">> & Pick<LinkOptions, "onStatus">;
 	readonly #headers: Record<string, string>;
+	readonly #shownUrl: string;
+	/** The header values, which no log line shows. */
+	readonly #secrets: readonly string[];
 	readonly #waiters = new Map<SayId, Set<(outcome: SayOutcome) => void>>();
 	readonly #timers = new Set<ReturnType<typeof setTimeout>>();
 	#socket: LinkSocket | undefined;
@@ -79,8 +99,12 @@ export class Link {
 	#pong: ReturnType<typeof setTimeout> | undefined;
 
 	constructor(options: LinkOptions) {
+		const headers = options.headers ?? {};
+		// The headers carry the Access secret: no log line shows any of their values, whatever its source (a socket
+		// error that quotes a header, or a peer that echoes one back in a close reason or a message).
+		const secrets = Object.values(headers);
+		const log = options.log ?? (() => {});
 		this.#options = {
-			log: () => {},
 			socket: nodeSocket,
 			pingEveryMs: 30_000,
 			pongWithinMs: 10_000,
@@ -88,16 +112,20 @@ export class Link {
 			retryMinMs: 500,
 			retryMaxMs: 30_000,
 			...options,
+			log: (line) => log(redact(line, secrets)),
 		};
-		this.#headers = options.headers ?? {};
+		this.#headers = headers;
+		this.#secrets = secrets;
+		this.#shownUrl = displayUrl(options.url, secrets);
 	}
 
 	get status(): LinkStatus {
 		return this.#status;
 	}
 
+	/** Otto's URL as it may be shown: no user, password, query or header value in it. */
 	get url(): string {
-		return this.#options.url;
+		return this.#shownUrl;
 	}
 
 	/** Says waiting for an answer. */
@@ -147,8 +175,9 @@ export class Link {
 		try {
 			socket = this.#options.socket(this.#options.url, this.#headers);
 		} catch (error) {
+			// The error may quote a header it refused: the log redacts it.
 			this.#options.log(
-				`can't connect to ${this.#options.url}: ${error instanceof Error ? error.message : String(error)}`,
+				`can't connect to ${this.#shownUrl}: ${error instanceof Error ? error.message : String(error)}`,
 			);
 			this.#retry();
 			return;
@@ -179,7 +208,9 @@ export class Link {
 			return;
 		}
 		const message = parseOttoMessage(raw);
-		if (message === undefined) this.#options.log(`ignored a message that isn't Otto's: ${raw.slice(0, 120)}`);
+		// Redacted before it is cut short: a cut could split a secret, and its prefix would then go unredacted.
+		if (message === undefined)
+			this.#options.log(`ignored a message that isn't Otto's: ${redact(raw, this.#secrets).slice(0, 120)}`);
 		else this.#handle(message);
 	}
 
