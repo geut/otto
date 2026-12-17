@@ -43,6 +43,35 @@ Behind Cloudflare Access, the bridge presents its Access service token (`CF-Acce
 
 `OTTO_URL`, `OTTO_ACCESS_CLIENT_ID` and `OTTO_ACCESS_CLIENT_SECRET` override the file; set both halves of the token or neither. The token is sent only over `wss://` (or `https://`), or in the clear to a loopback address (`ws://127.0.0.1` or `ws://[::1]`; not `localhost`, a name that could resolve elsewhere). With no token, the bridge dials without one, as for local `wrangler dev`. The secret never appears in the bridge's output.
 
+### The factory token
+
+The bridge reads your factory for Otto with its own read-only token. Make it once, in the repo that owns `.factory/`:
+
+```bash
+factory token create otto --scope read     # prints the token once
+```
+
+Then give it to the bridge, in the environment or in a file only you can read. It has its own file, apart from `credentials.json`, which setup rewrites:
+
+```bash
+install -m 600 /dev/null ~/.otto/factory-token && pbpaste > ~/.otto/factory-token   # or: export OTTO_FACTORY_TOKEN=...
+```
+
+| Variable | What | Default |
+|---|---|---|
+| `OTTO_FACTORY_URL` | The factory API's origin (no path) | `http://127.0.0.1:7731` |
+| `OTTO_FACTORY_TOKEN` | The `otto` read token; else `$OTTO_HOME/factory-token`, a regular file of mode `0600` | none |
+
+The token stays on your laptop. The bridge sends it only as the `Authorization` header of GET requests to fixed read routes on `OTTO_FACTORY_URL`, follows no redirects, and scrubs it from everything it sends to Otto, logs or prints. It refuses an `OTTO_URL` (from the environment or `credentials.json`) or `OTTO_FACTORY_URL` that contains the token, and a token file that isn't a regular file only you can read; its errors name the problem, never the value. Otto asks only for named reads, which the bridge maps to fixed routes: `status` gives the open tickets (`GET /v1/tickets?status=open`) and running agents (`GET /v1/agents`); `ticket` takes a ticket key (`<slug>-<hash8>`) or a ref (`owner/repo#n`, looked up with `GET /v1/tickets?ref=…&status=all`) and gives that ticket with its attention items (`GET /v1/tickets/{key}`) and latest runs (`GET /v1/tickets/{key}/runs`); `stats` gives the factory's totals (`GET /v1/stats/summary`), optionally `from`/`to` ISO dates. Anything else, such as a key or ref with `/`, `?` or `../`, an unknown parameter, or any parameter on `status`, is refused before it reaches the factory. `otto status` shows the factory's URL and which client the bridge reads as (`GET /v1/me`). Without a token, `otto link` says how to make one and still links, and says to Otto still work; factory reads are refused until there is one.
+
+Ask Otto what's running (`otto say "what's running?"`, or the same line in `otto tui`) and it reads the factory's open tickets and running agents through the bridge with its `factory_status` tool. Otto sends a read only to the bridge's own linked socket, never to an owner's or a Chord link, nor to a bridge whose Access login has expired. With no bridge linked, it answers at once that the bridge can't be reached. A linked bridge that doesn't answer gets the same answer within seconds (8 s). When the factory is down behind the bridge, Otto says the factory can't be reached.
+
+Otto keeps a Snapshot of the factory in its own storage: the last status, the last stats (with their window), and the details of the 10 tickets it read most recently, each stamped with when it was read. Every successful read refreshes its part; nothing refreshes it on a timer. When the bridge or the factory can't be reached, the read tools answer from the Snapshot instead, and the reply starts with a label naming each part that came from it and how old it is, such as `[Not live: the factory can't be reached, so this answer is from Otto's Snapshot (the factory's status as of 14:02 UTC (12 minutes ago)).]`, whatever the model wrote. A reply that mixes live and Snapshot reads says which parts were read live; a live reply has no label. `otto say` and the TUI show the same label, and the TUI keeps it on screen above an answer too long for the pane (shortened to the ages in a short pane, and with the answer withheld when not even that fits beside it). With no Snapshot of what you asked about (before the first successful read, a ticket Otto never read, or stats for another window), the reply says so and why the read failed; when nothing in it was read live or from the Snapshot, the model's own words are left out, as nothing backs them. A factory error or a refused read never falls back. The Snapshot outlives `otto link` exiting and Otto restarting.
+
+Ask why a ticket is paused (`otto say "why is geut/otto#9 paused?"`, by ref or key) and Otto reads it with `factory_ticket`: its status, status reason, open questions for you, and latest runs. A ticket the factory doesn't know gets "no such ticket". Ask how the factory is doing and `factory_stats` answers with tickets started and handed off, merge rate, cost, and how many needed a person.
+
+What crosses to Otto is an allowlist of each answer's fields. Structured local paths never do: no session files, panes, agent activity or run outcome text, no ticket IDs, a run's ID (in a ticket's runs or a running agent) only when it is opaque, and a ticket's `displayRef` only when it is an `owner/repo#n` ref. The factory's free text does cross as it is (ticket titles, status reasons, attention questions, progress and task labels), so the factory text Otto receives may mention local paths. Otto treats it as data, not instructions.
+
 Otto talks with `anthropic/claude-sonnet-5-5` unless `OTTO_MODEL` in `packages/host-cloudflare/wrangler.jsonc` says otherwise. Deployed, its key is a secret: `npx wrangler secret put ANTHROPIC_API_KEY`.
 
 ## Deploy your own

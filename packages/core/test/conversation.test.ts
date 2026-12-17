@@ -3,8 +3,9 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { MemoryStorage } from "@earendil-works/pi-durable";
 import { afterEach, describe, expect, it } from "vitest";
 import { Conversation, type OttoPrincipal } from "../src/conversation.ts";
+import type { FactoryReads } from "../src/factory.ts";
 import { Otto } from "../src/otto.ts";
-import { toSayId } from "../src/protocol.ts";
+import { type ReadFailure, type StatusData, toSayId } from "../src/protocol.ts";
 import { ECHO_MODEL, echoModels } from "../src/testing.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -14,13 +15,14 @@ afterEach(async () => {
 });
 
 /** Otto serving its Conversation, and a Chord client linked to it that holds the Conversation. */
-async function linked(options: { tokensPerSecond?: number } = {}) {
+async function linked(options: Parameters<typeof echoModels>[0] = {}, factory?: FactoryReads) {
 	const errors: unknown[] = [];
 	const otto = await Otto.open({
 		storage: new MemoryStorage(),
 		models: echoModels(options),
 		model: ECHO_MODEL,
 		wakeHost: async () => {},
+		...(factory === undefined ? {} : { factory }),
 	});
 	cleanup.push(() => otto.close());
 	const server = await otto.serveConversation({ onError: (error) => errors.push(error) });
@@ -61,6 +63,19 @@ describe("Otto's Conversation over Chord", () => {
 		).toEqual(["owner: hello", 'otto: heard "hello" (line 1)']);
 		expect(conversation.answering.value).toBe(false);
 		expect(conversation.answer.value).toBe("");
+	});
+
+	it("shows a tool-calling turn only by its answer, with no empty line for the call", async () => {
+		const { conversation } = await linked({ toolCalls: [{ line: /running/, tool: "factory_status" }] });
+		await conversation.say({ text: "what's running?", waitForAnswer: true }, context);
+		const lines = await until(
+			() => texts(conversation),
+			(seen) => seen.length === 2,
+		);
+		expect(lines[0]).toBe("owner: what's running?");
+		expect(lines[1]).toMatch(
+			/^otto: \[Not live: the factory can't be reached, and there is no Snapshot of the factory's status yet, so Otto doesn't know it\.\]\nbridge_unreachable: /,
+		);
 	});
 
 	it("answers a line said over Chord, in the Conversation `say` continues", async () => {
@@ -105,4 +120,91 @@ describe("Otto's Conversation over Chord", () => {
 		expect(conversation.answering.value).toBe(false);
 		expect(conversation.answer.value).toBe("");
 	});
+
+	it("labels a Snapshot answer with its age in the Conversation, as `say` does, and never a live one", async () => {
+		const status: StatusData = { tickets: [], more: false, agents: [] };
+		let failure: ReadFailure | undefined;
+		const { otto, conversation } = await linked(
+			// A model that words every result as live, dropping that it came from the Snapshot.
+			{ toolCalls: [{ line: /running/, tool: "factory_status" }], answerWith: () => "Nothing is running right now." },
+			{ read: async () => (failure === undefined ? { ok: true, data: status } : { ok: false, failure }) },
+		);
+		await conversation.say({ text: "what's running?", waitForAnswer: true }, context);
+		failure = { kind: "bridge_unreachable", detail: "no bridge is linked" };
+		await conversation.say({ text: "what's running now?", waitForAnswer: true }, context);
+		const said = await otto.say({ sayId: toSayId("s1"), text: "what's running, said?" });
+		failure = undefined;
+		await conversation.say({ text: "what's running again?", waitForAnswer: true }, context);
+		const label =
+			/^\[Not live: the factory can't be reached, so this answer is from Otto's Snapshot \(the factory's status as of \d\d:\d\d UTC \(less than a minute ago\)\)\.\]\nNothing is running right now\.$/;
+		const lines = await until(
+			() => texts(conversation),
+			(seen) => seen.length === 8,
+		);
+		expect(lines[0]).toBe("owner: what's running?");
+		expect(lines[1]).toBe("otto: Nothing is running right now.");
+		expect(lines[2]).toBe("owner: what's running now?");
+		expect(lines[3]?.slice("otto: ".length)).toMatch(label);
+		expect(lines[5]?.slice("otto: ".length)).toMatch(label);
+		// `otto say` and the TUI show the same reply, label and all.
+		expect(said).toEqual({ kind: "answer", text: lines[5]?.slice("otto: ".length) });
+		expect(lines[7]).toBe("otto: Nothing is running right now.");
+		expect(conversation.answer.value).toBe("");
+	});
+
+	it("labels a Snapshot answer, streaming and done, when the run is longer than the Conversation's window", async () => {
+		const status: StatusData = { tickets: [], more: false, agents: [] };
+		const reads = { count: 0 };
+		const READS = 120;
+		const { conversation } = await linked(
+			{
+				// One turn of many reads: past the window's 100 entries, it keeps the newest 50, without the owner's line.
+				toolCalls: [
+					{ line: /^once/, tool: "factory_status" },
+					{
+						line: /running/,
+						tool: "factory_status",
+						also: Array.from({ length: READS - 1 }, () => ({ tool: "factory_status" })),
+					},
+				],
+				answerWith: () => "ok",
+				tokensPerSecond: 150,
+				paceResults: true,
+			},
+			{
+				read: async () => {
+					reads.count += 1;
+					// The first read is live; every later one finds the factory down, and answers from the Snapshot.
+					return reads.count === 1
+						? { ok: true, data: status }
+						: { ok: false, failure: { kind: "factory_unreachable" } };
+				},
+			},
+		);
+		await conversation.say({ text: "once, what's running?", waitForAnswer: true }, context);
+		const seen: string[] = [];
+		const watch = await conversation.answer.watch(context);
+		watch.start(async (call) => {
+			if (call.kind === "value" && call.value) seen.push(call.value);
+		});
+		cleanup.push(async () => void (await watch.stop()));
+		await conversation.say({ text: "what's running now?", waitForAnswer: true }, context);
+		const lines = await until(
+			() => conversation.entries.value,
+			(seenLines) =>
+				seenLines.at(-1)?.text.endsWith(`\n${Array.from({ length: READS }, () => "ok").join("\n")}`) === true,
+			20_000,
+		);
+		// The window starts mid-run: the owner's line asking is out of it.
+		expect(lines.some((line) => line.text === "what's running now?")).toBe(false);
+		const label =
+			/^\[Not live: the factory can't be reached, so this answer is from Otto's Snapshot \(the factory's status as of \d\d:\d\d UTC \(less than a minute ago\)\)\.\]\n/;
+		const answer = lines.at(-1)?.text ?? "";
+		expect(answer).toMatch(label);
+		expect(reads.count).toBe(1 + READS);
+		// Every partial answer shown while it streamed carried the label too.
+		const partials = seen.filter((text) => text !== answer);
+		expect(partials.length).toBeGreaterThan(0);
+		for (const partial of partials) expect(partial).toMatch(label);
+	}, 60_000);
 });

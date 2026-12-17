@@ -643,6 +643,130 @@ describe("the TUI's screen", () => {
 		]);
 	});
 
+	it("keeps a Snapshot answer's label in view with its text when the answer is taller than the pane", () => {
+		const label =
+			"[Not live: the factory can't be reached, so this answer is from Otto's Snapshot (the factory's status as of 14:02 UTC (12 minutes ago)).]";
+		const answer = `${label}\n${Array.from({ length: 30 }, (_, i) => `ticket ${i} is in work right now`).join("\n")}`;
+		const options = { columns: 40, rows: 12 };
+		for (const input of [
+			// Done: the newest entry.
+			{
+				...base,
+				entries: [
+					{ id: "1", who: "owner" as const, text: "what's running?" },
+					{ id: "2", who: "otto" as const, text: answer },
+				],
+			},
+			// Streaming.
+			{ ...base, entries: [{ id: "1", who: "owner" as const, text: "what's running?" }], answering: true, answer },
+		]) {
+			const lines = screen(input, options);
+			expect(lines).toHaveLength(options.rows);
+			const body = lines.slice(2, -1);
+			// The label's rows first, whole, then the answer's newest rows: never the text alone.
+			const wrapped = screen(
+				{ ...base, entries: [{ id: "x", who: "otto", text: label }] },
+				{ columns: 40, rows: 40 },
+			).slice(2, -1);
+			expect(body.slice(0, wrapped.length)).toEqual(wrapped);
+			expect(body.at(-1)).toBe("     ticket 29 is in work right now");
+			expect(body).not.toContain("     ticket 0 is in work right now");
+			expect(body.join("\n")).toContain("12 minutes ago");
+			expect(lines.filter((line) => line.includes("[Not live"))).toHaveLength(1);
+		}
+		// A pane too short for the whole label shows it compacted to its age, and the newest text under it.
+		const short5 = screen({ ...base, entries: [{ id: "2", who: "otto", text: answer }] }, { columns: 60, rows: 5 });
+		expect(short5.slice(2, -1)).toEqual([
+			"otto [Not live; Snapshot as of 14:02 UTC (12 minutes ago)]",
+			"     ticket 29 is in work right now",
+		]);
+		// Too short for even that and a row of text: the compact label alone, never the text without its age.
+		const short4 = screen({ ...base, entries: [{ id: "2", who: "otto", text: answer }] }, { columns: 60, rows: 4 });
+		expect(short4.slice(2, -1)).toEqual(["otto [Not live; Snapshot as of 14:02 UTC (12 minutes ago)]"]);
+		const narrow = screen({ ...base, entries: [{ id: "2", who: "otto", text: answer }] }, { columns: 40, rows: 5 });
+		expect(narrow.slice(2, -1).join("")).not.toContain("right now");
+		expect(narrow.slice(2, -1).join("").replaceAll("     ", "")).toContain("(12 minutes ago)");
+		// A mixed reply in a short pane: the warning for the stale part and its age, not only what was read live.
+		const mixed =
+			"[Partly live: the factory's status was read live. The factory couldn't be reached for the rest, so it is from " +
+			"Otto's Snapshot, not live (ticket geut/otto#9 as of 11:02 UTC (3 hours ago)).]\n" +
+			Array.from({ length: 10 }, (_, i) => `line ${i}: all is well right now`).join("\n");
+		for (const [rows, expected] of [
+			[
+				6,
+				[
+					"otto [Partly live; Snapshot as of 11:02 UTC (3 hours ago)]",
+					"     line 8: all is well right now",
+					"     line 9: all is well right now",
+				],
+			],
+			[4, ["otto [Partly live; Snapshot as of 11:02 UTC (3 hours ago)]"]],
+		] as const) {
+			const drawn = screen({ ...base, answering: true, answer: mixed }, { columns: 60, rows });
+			expect(drawn.slice(2, -1)).toEqual(expected);
+		}
+		// Several Snapshot parts keep each age; a part with no Snapshot is named too.
+		const several =
+			"[Not live: the factory can't be reached, so this answer is from Otto's Snapshot (the factory's status as of " +
+			"14:02 UTC (12 minutes ago); ticket geut/otto#9 as of 2026-12-15 11:02 UTC (2 days ago)). And there is no " +
+			"Snapshot of ticket geut/otto#5 yet, so Otto doesn't know it.]\nx\ny\nz";
+		const both = screen({ ...base, entries: [{ id: "2", who: "otto", text: several }] }, { columns: 200, rows: 5 });
+		expect(both.slice(2, -1)).toEqual([
+			"otto [Not live; Snapshot as of 14:02 UTC (12 minutes ago), 2026-12-15 11:02 UTC (2 days ago); some parts have no Snapshot]",
+			"     z",
+		]);
+		// An answer that fits is drawn as it is, its label once.
+		const short = `${label}\nall quiet`;
+		const fits = screen({ ...base, entries: [{ id: "2", who: "otto", text: short }] }, { columns: 40, rows: 20 });
+		expect(fits.filter((line) => line.includes("[Not live"))).toHaveLength(1);
+		expect(fits.at(-2)).toBe("     all quiet");
+		// A live answer, unlabelled, keeps its newest rows only, as before.
+		const live = screen(
+			{ ...base, entries: [{ id: "2", who: "otto", text: answer.slice(label.length + 1) }] },
+			options,
+		).slice(2, -1);
+		expect(live[0]).not.toMatch(/Not live/);
+		expect(live.at(-1)).toBe("     ticket 29 is in work right now");
+	});
+
+	it("keeps a newer reply in view below an older Snapshot answer it cuts", () => {
+		const label =
+			"[Not live: the factory can't be reached, so this answer is from Otto's Snapshot (the factory's status as of " +
+			"14:02 UTC (12 minutes ago); ticket geut/otto#9 as of 13:02 UTC (1 hour ago); ticket geut/otto#7 as of " +
+			"12:02 UTC (2 hours ago)).]";
+		const older = `${label}\n${Array.from({ length: 20 }, (_, i) => `old ${i} right now`).join("\n")}`;
+		const entries = [
+			{ id: "1", who: "otto" as const, text: older },
+			{ id: "2", who: "owner" as const, text: "and now?" },
+			{ id: "3", who: "otto" as const, text: "all live" },
+		];
+		// Three transcript rows: the compact label of the old answer takes at least three at 40 columns, so the old answer
+		// is left out, and the newer question and answer show.
+		const six = screen({ ...base, entries }, { columns: 40, rows: 6 }).slice(2, -1);
+		expect(six).toEqual(["you  and now?", "otto all live"]);
+		// Room for the old answer's compact label and a row of its text above the newer lines: all of them show.
+		const wide = screen({ ...base, entries }, { columns: 200, rows: 7 }).slice(2, -1);
+		expect(wide).toEqual([
+			"otto [Not live; Snapshot as of 14:02 UTC (12 minutes ago), 13:02 UTC (1 hour ago), 12:02 UTC (2 hours ago)]",
+			"     old 19 right now",
+			"you  and now?",
+			"otto all live",
+		]);
+		// Room for its whole label: that, then its newest text, then the newer lines.
+		const tall = screen({ ...base, entries }, { columns: 400, rows: 8 }).slice(2, -1);
+		expect(tall).toEqual([
+			`otto ${label}`,
+			"     old 18 right now",
+			"     old 19 right now",
+			"you  and now?",
+			"otto all live",
+		]);
+		// Never a row of the old answer's text without its age.
+		for (const drawn of [six, wide, tall]) {
+			if (drawn.some((row) => row.includes("old "))) expect(drawn[0]).toMatch(/12 minutes ago/);
+		}
+	});
+
 	it("shows Conversation text literally, so it can't move the cursor, erase or restyle the screen", () => {
 		const hostile = "a\x1b[2J\x1b[Hb\x1b]0;title\x07c\rd\x9b31me\x7f";
 		const lines = screen(

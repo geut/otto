@@ -3,9 +3,28 @@
 // The bridge keeps every `say` it has not had an answer to, and sends it again after each `welcome`. Otto submits a
 // say under its `sayId`, so a say sent again finds the same submission and gets the same answer. Otto keeps nothing
 // about says itself: the bridge's journal is what outlives a drop.
-import { compile, int, lit, obj, opt, type Static, str, union, unsafe } from "@earendil-works/pi-schema";
+//
+// Otto asks the bridge for a factory read by name (`read`), and the bridge answers with a `read_result`. The names are an
+// allowlist the bridge keeps; there is no free-form path. The bridge's factory token never crosses the link.
+import {
+	arr,
+	bool,
+	compile,
+	int,
+	lit,
+	nullable,
+	num,
+	obj,
+	oneOf,
+	opt,
+	type Static,
+	str,
+	union,
+	unknown,
+	unsafe,
+} from "@earendil-works/pi-schema";
 
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;
 
 /** The ID the bridge gives a say. Made only by {@link toSayId}, {@link newSayId} or a checked message. */
 export type SayId = string & { readonly __brand: "SayId" };
@@ -30,8 +49,127 @@ export const SayOutcome = union([
 ]);
 export type SayOutcome = Static<typeof SayOutcome>;
 
+/** The ID Otto gives a read, echoed in its result. */
+export const RequestId = str({ minLength: 1, maxLength: 128 });
+
+/**
+ * Why a read has no data. `refused`: the bridge won't make it (not on its allowlist, bad parameters, no token).
+ * `factory_error`: the factory answered with an API problem (RFC 9457), of which only its `type` and `status` cross.
+ */
+export const ReadFailure = union([
+	obj({ kind: lit("bridge_unreachable"), detail: opt(str()) }),
+	obj({ kind: lit("factory_unreachable"), detail: opt(str()) }),
+	obj({ kind: lit("factory_error"), type: str(), status: int() }),
+	obj({ kind: lit("refused"), reason: str() }),
+]);
+export type ReadFailure = Static<typeof ReadFailure>;
+
+export const ReadResult = union([
+	obj({ ok: lit(true), data: unknown() }),
+	obj({ ok: lit(false), failure: ReadFailure }),
+]);
+export type ReadResult = Static<typeof ReadResult>;
+
+/**
+ * A ticket as the `status` read gives it: an allowlist of the factory's `TicketSummary`, and no structured local path.
+ * `displayRef` is there only when it is an `owner/repo#n` ref. The free text (`title`, `statusReason`, the progress
+ * label) is the factory's, untrusted, and may mention paths.
+ */
+export const TicketBrief = obj({
+	key: str(),
+	displayRef: opt(str()),
+	title: str(),
+	stage: str(),
+	status: str(),
+	statusReason: nullable(str()),
+	needsUser: bool(),
+	progress: obj({ done: int(), total: int(), current: nullable(str()) }),
+	updatedAt: str(),
+});
+export type TicketBrief = Static<typeof TicketBrief>;
+
+/**
+ * A running agent as the `status` read gives it: an allowlist of the factory's `Agent` (no `sessionFile`, pane or
+ * activity). `runId` is there only when it is an opaque ID, never a path.
+ */
+export const AgentBrief = obj({
+	runId: opt(str()),
+	ticket: str(),
+	stage: str(),
+	task: nullable(str()),
+	model: str(),
+	startedAt: nullable(str()),
+});
+export type AgentBrief = Static<typeof AgentBrief>;
+
+/** The `status` read's data: the open tickets (`more` when the factory has more than one page) and running agents. */
+export const StatusData = obj({ tickets: arr(TicketBrief), more: bool(), agents: arr(AgentBrief) });
+export type StatusData = Static<typeof StatusData>;
+
+/** An attention item on a ticket as the `ticket` read gives it: a question (or limit, or approval) for the owner. */
+export const AttentionBrief = obj({ kind: str(), status: str(), question: str() });
+export type AttentionBrief = Static<typeof AttentionBrief>;
+
+/**
+ * A run as the `ticket` read gives it: an allowlist of the factory's `Run` (no `sessionFile`, activity or outcome text).
+ * `id` is there only when it is an opaque ID, never a path.
+ */
+export const RunBrief = obj({
+	id: opt(str()),
+	stage: str(),
+	task: nullable(str()),
+	status: str(),
+	outcomeKind: str(),
+	round: int(),
+	startedAt: nullable(str()),
+	endedAt: nullable(str()),
+});
+export type RunBrief = Static<typeof RunBrief>;
+
+/**
+ * The `ticket` read's data: the ticket (as in `status`), its attention items, and its latest runs, oldest first
+ * (`moreRuns` when it has earlier ones not shown; `newerRuns` when the bridge stopped paging with newer ones unread, so
+ * the runs shown are not the latest). The attention questions are the factory's text, untrusted.
+ */
+export const TicketData = obj({
+	ticket: TicketBrief,
+	attention: arr(AttentionBrief),
+	runs: arr(RunBrief),
+	moreRuns: bool(),
+	newerRuns: bool(),
+});
+export type TicketData = Static<typeof TicketData>;
+
+/** The `stats` read's data: the factory's totals for the tickets started in the window (all time by default). */
+export const StatsData = obj({
+	started: int(),
+	handedOff: int(),
+	/** Merged over merged, abandoned and cancelled; null before any of those. */
+	mergeRate: nullable(num()),
+	costUsd: num(),
+	neededAPerson: int(),
+});
+export type StatsData = Static<typeof StatsData>;
+
+/** An ISO date (`2026-12-01`) or UTC date-time, as the factory takes it (a full UTC date-time), or undefined. */
+export function isoTime(value: string): string | undefined {
+	const match = /^(\d{4}-\d{2}-\d{2})(?:T(\d{2}:\d{2}:\d{2})(\.\d{1,3})?Z)?$/.exec(value);
+	if (match === null) return undefined;
+	const time = `${match[1]}T${match[2] ?? "00:00:00"}${match[3] ?? ".000"}Z`;
+	const parsed = new Date(time);
+	// A day or time that doesn't exist (February 30th, 25:00) parses as another, or not at all.
+	if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 19) !== time.slice(0, 19)) return undefined;
+	return time;
+}
+
+/** The reads a bridge may be asked for. A name stays a string on the wire, so a bridge can refuse one it lacks. */
+export const READ_NAMES = ["status", "ticket", "stats"] as const;
+export const ReadName = oneOf(READ_NAMES);
+export type ReadName = Static<typeof ReadName>;
+
 const Hello = obj({ type: lit("hello"), protocol: int() });
 const Say = obj({ type: lit("say"), sayId: SayId, text: str({ minLength: 1 }) });
+const ReadResultMessage = obj({ type: lit("read_result"), requestId: RequestId, result: ReadResult });
 
 const Welcome = obj({ type: lit("welcome"), protocol: int() });
 const Answer = obj({ type: lit("answer"), sayId: SayId, text: str() });
@@ -39,10 +177,15 @@ const Answer = obj({ type: lit("answer"), sayId: SayId, text: str() });
 const Unanswered = obj({ type: lit("unanswered"), sayId: SayId, reason: str(), detail: opt(str()) });
 /** A message Otto could not take, such as another protocol version. */
 const Refused = obj({ type: lit("refused"), reason: str() });
+/**
+ * Ask the bridge for a factory read. The wire checks only the envelope (a request ID to answer to): the read's name and
+ * `params` are the bridge's to judge, so a name it lacks or parameters it won't take get a `refused` result, not silence.
+ */
+const Read = obj({ type: lit("read"), requestId: RequestId, read: str(), params: opt(unknown()) });
 
-export const BridgeMessage = union([Hello, Say]);
+export const BridgeMessage = union([Hello, Say, ReadResultMessage]);
 export type BridgeMessage = Static<typeof BridgeMessage>;
-export const OttoMessage = union([Welcome, Answer, Unanswered, Refused]);
+export const OttoMessage = union([Welcome, Answer, Unanswered, Refused, Read]);
 export type OttoMessage = Static<typeof OttoMessage>;
 
 const bridgeMessage = compile(BridgeMessage);

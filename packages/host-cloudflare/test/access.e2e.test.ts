@@ -25,6 +25,8 @@ type Debug = {
 	fetches: number;
 	modelCalls: number;
 	sockets: Array<{ tags: string[]; caller: { role: string; expiresAt: number | null } | null }>;
+	/** The open sockets alone: one the object closed is listed in `sockets` until the peer answers the close. */
+	openSockets: Debug["sockets"];
 };
 
 describe("Otto behind Cloudflare Access", () => {
@@ -346,14 +348,25 @@ describe("Otto behind Cloudflare Access", () => {
 		// The Worker verifies a current login; the object takes the upgrade only after it ended.
 		const late = await rawSocket(viaAccess(`/bridge?acceptAfterMs=${exp * 1000 + 500 - Date.now()}`), token.headers);
 		expect(Date.now()).toBeGreaterThan(exp * 1000);
-		// At once, with no alarm to do it: the late socket is gone right after the object took it, and it replaced
-		// nothing: the healthy bridge's socket is the only one. (Node's client reports the close only once workerd drops
-		// the connection, seconds later.)
-		expect((await debug()).sockets).toEqual([
-			{ tags: ["bridge"], caller: { role: "bridge", expiresAt: incumbentExp * 1000 } },
-		]);
+		// At once, with no alarm to do it: the late socket was closed right after the object took it, and it replaced
+		// nothing: the healthy bridge's socket is the only open one. The late one may still be listed, closing, until the
+		// client answers its close (Node's client reports the close only once workerd drops the connection, seconds
+		// later); if so, it is that late socket, with its ended login, and nothing else.
+		const incumbent = { tags: ["bridge"], caller: { role: "bridge", expiresAt: incumbentExp * 1000 } };
+		const { sockets, openSockets } = await debug();
+		expect(openSockets).toEqual([incumbent]);
+		expect(sockets.filter((socket) => socket.caller?.expiresAt !== incumbentExp * 1000)).toEqual(
+			sockets.length === 1 ? [] : [{ tags: ["bridge"], caller: { role: "bridge", expiresAt: exp * 1000 } }],
+		);
+		expect(sockets).toContainEqual(incumbent);
 		expect(await late.closed).toMatchObject({ code: 4002, reason: EXPIRED_REASON });
 		expect(late.messages).toEqual([]);
+		// Once the close is through, the healthy bridge's socket is the only one listed.
+		let listed = (await debug()).sockets;
+		for (const deadline = Date.now() + 10_000; listed.length > 1 && Date.now() < deadline; await sleep(200)) {
+			listed = (await debug()).sockets;
+		}
+		expect(listed).toEqual([incumbent]);
 		// The healthy bridge never dropped, and is still linked.
 		expect(links()).toBe(1);
 		expect(events.filter((line) => line.startsWith("link closed"))).toEqual([]);
@@ -368,7 +381,7 @@ describe("Otto behind Cloudflare Access", () => {
 		const exp = inSeconds(2);
 		access.loginExp = exp;
 		const expiring = await rawSocket(viaAccess("/bridge"), token.headers);
-		expiring.send({ type: "hello", protocol: 1 });
+		expiring.send({ type: "hello", protocol: 2 });
 		expiring.send({ type: "say", sayId: "receive-before", text: "before the login ends" });
 		await eventually(() => expiring.messages.length === 2);
 		const before = expiring.messages[1] as { text: string };
@@ -386,7 +399,7 @@ describe("Otto behind Cloudflare Access", () => {
 		// next line it hears is the one after "before the login ends".
 		access.loginExp = inSeconds(3_600);
 		const fresh = await rawSocket(viaAccess("/bridge"), token.headers);
-		fresh.send({ type: "hello", protocol: 1 });
+		fresh.send({ type: "hello", protocol: 2 });
 		fresh.send({ type: "say", sayId: "receive-next", text: "next" });
 		await eventually(() => fresh.messages.length === 2);
 		expect(fresh.messages[1]).toEqual({
@@ -394,6 +407,104 @@ describe("Otto behind Cloudflare Access", () => {
 			sayId: "receive-next",
 			text: `heard "next" (line ${line + 1})`,
 		});
+		fresh.ws.close();
+	});
+
+	it("refuses and closes a protocol-1 bridge, and never takes the say it sends next", async () => {
+		access.login = null;
+		const token = serviceToken("v1");
+		access.loginExp = inSeconds(3_600);
+		const before = (await debug()).modelCalls;
+		const old = await rawSocket(viaAccess("/bridge"), token.headers);
+		old.send({ type: "hello", protocol: 1 });
+		old.send({ type: "say", sayId: "v1-say", text: "from an old bridge" });
+		expect(await old.closed).toMatchObject({ code: 4003, reason: "protocol mismatch" });
+		expect(old.messages).toEqual([{ type: "refused", reason: "protocol 1; Otto speaks 2" }]);
+		await sleep(300);
+		expect((await debug()).modelCalls).toBe(before);
+	});
+
+	/** Every frame Otto sends on a socket at `url`, as text (a Chord link's binary frames too). */
+	const anySocket = async (url: string, headers: Record<string, string>) => {
+		const ws = new WebSocket(url, { headers } as unknown as string[]);
+		ws.binaryType = "arraybuffer";
+		const frames: string[] = [];
+		ws.onmessage = (event) =>
+			frames.push(typeof event.data === "string" ? event.data : new TextDecoder().decode(event.data as ArrayBuffer));
+		await new Promise((resolve, reject) => {
+			ws.onopen = resolve;
+			ws.onerror = reject;
+		});
+		return { ws, frames };
+	};
+	const STATUS = { tickets: [], more: false, agents: [] };
+
+	it("sends a factory read only to the bridge's socket, never to an owner's or a Chord socket", async () => {
+		access.login = null;
+		const token = serviceToken("reads");
+		access.loginExp = inSeconds(3_600);
+		const bridge = await rawSocket(viaAccess("/bridge"), token.headers);
+		bridge.send({ type: "hello", protocol: 2 });
+		await eventually(() => bridge.messages.length === 1);
+		const owner = await anySocket(`ws://127.0.0.1:${port}/test/owner`, {
+			"Cf-Access-Jwt-Assertion": await access.mint({ email: ownerEmail, type: "app", sub: "owner" }),
+		});
+		const chord = await anySocket(viaAccess("/chord"), token.headers);
+		const tags = (await debug()).sockets.map((socket) => socket.tags[0]).sort();
+		expect(tags).toEqual(["bridge", "chord", "owner"]);
+
+		bridge.send({ type: "say", sayId: "reads-1", text: "what's running?" });
+		await eventually(() => bridge.messages.some((message) => message.type === "read"));
+		const read = bridge.messages.find((message) => message.type === "read") as { requestId: string };
+		expect(read).toMatchObject({ type: "read", read: "status" });
+		bridge.send({ type: "read_result", requestId: read.requestId, result: { ok: true, data: STATUS } });
+		await eventually(() => bridge.messages.some((message) => message.type === "answer"));
+		expect(bridge.messages.find((message) => message.type === "answer")).toMatchObject({
+			text: expect.stringMatching(/^factory_status answered: [\s\S]*Open tickets \(0\):/),
+		});
+		// One read, to the bridge alone: the owner's and the Chord socket never saw one.
+		expect(bridge.messages.filter((message) => message.type === "read")).toHaveLength(1);
+		for (const frames of [owner.frames, chord.frames]) {
+			expect(frames.filter((frame) => frame.includes('"read"') || frame.includes(read.requestId))).toEqual([]);
+		}
+		owner.ws.close();
+		chord.ws.close();
+		bridge.ws.close();
+	});
+
+	it("sends no read to a bridge whose login expired, with the alarm held, and answers that the bridge can't be reached", async () => {
+		access.login = null;
+		const token = serviceToken("read-expired");
+		await holdAlarm(true);
+		const exp = inSeconds(2);
+		access.loginExp = exp;
+		const expiring = await rawSocket(viaAccess("/bridge"), token.headers);
+		expiring.send({ type: "hello", protocol: 2 });
+		await eventually(() => expiring.messages.length === 1);
+		// Said while the login is current; the scripted model waits 4 s over a slow line, then reads, past the login's end.
+		const say = { type: "say", sayId: "read-expired", text: "slow, what's running?" };
+		expiring.send(say);
+		// The held alarm leaves the socket open: only the read's own check keeps the read off it. The answer is not sent
+		// on it either: the socket is closed instead.
+		expect(await expiring.closed).toMatchObject({ code: 4002, reason: EXPIRED_REASON });
+		expect(Date.now()).toBeGreaterThanOrEqual(exp * 1000);
+		expect(expiring.messages).toEqual([{ type: "welcome", protocol: 2 }]);
+
+		// The bridge links again and sends the say again: the answer is that the bridge couldn't be reached, from the
+		// Snapshot an earlier read left, labelled as not live.
+		access.loginExp = inSeconds(3_600);
+		const fresh = await rawSocket(viaAccess("/bridge"), token.headers);
+		fresh.send({ type: "hello", protocol: 2 });
+		fresh.send(say);
+		await eventually(() => fresh.messages.some((message) => message.type === "answer"));
+		expect(fresh.messages.find((message) => message.type === "answer")).toEqual({
+			type: "answer",
+			sayId: "read-expired",
+			text: expect.stringMatching(
+				/^\[Not live: [^\n]*Snapshot [^\n]*\]\nfactory_status answered: Not live: bridge_unreachable: the factory bridge can't be reached \(no bridge is linked\), so the factory can't be read right now\. Answering from Otto's Snapshot/,
+			),
+		});
+		expect(fresh.messages.filter((message) => message.type === "read")).toEqual([]);
 		fresh.ws.close();
 	});
 
@@ -522,7 +633,14 @@ describe("Otto behind Cloudflare Access", () => {
 			{ mode: 0o600 },
 		);
 		// Only the home: Otto's URL and the token both come from the file.
-		const cliEnv = { OTTO_HOME: home, OTTO_URL: "", OTTO_ACCESS_CLIENT_ID: "", OTTO_ACCESS_CLIENT_SECRET: "" };
+		const cliEnv = {
+			OTTO_HOME: home,
+			OTTO_URL: "",
+			OTTO_ACCESS_CLIENT_ID: "",
+			OTTO_ACCESS_CLIENT_SECRET: "",
+			OTTO_FACTORY_URL: "",
+			OTTO_FACTORY_TOKEN: "",
+		};
 		const exp = inSeconds(4);
 		access.loginExp = exp;
 		const bridge = start({ name: "otto link (credentials file)", args: [cli, "link"], env: cliEnv });
@@ -538,7 +656,10 @@ describe("Otto behind Cloudflare Access", () => {
 		const said = await run(["say", "through the token"]);
 		expect(said.stdout).toMatch(/^heard "through the token"/);
 		const status = await run(["status"]);
-		expect(status.stdout).toBe(`online (${viaAccess("/bridge")}), 0 unanswered\n`);
+		// The second line is the factory the bridge reads; it has no factory token here.
+		expect(status.stdout).toBe(
+			`online (${viaAccess("/bridge")}), 0 unanswered\nfactory http://127.0.0.1:7731 no factory token configured\n`,
+		);
 		for (const output of [bridge.output(), said.stdout, said.stderr, status.stdout, status.stderr]) {
 			expect(output).not.toContain(secret);
 		}
@@ -667,9 +788,10 @@ describe("Otto behind Cloudflare Access", () => {
 			socket.write(
 				`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
 			);
+			// Welcomed first: a refusal before the welcome would fail the handshake.
+			socket.write(frame(1, Buffer.from(JSON.stringify({ type: "welcome", protocol: 2 }))));
 			socket.write(frame(1, Buffer.from(`you sent ${echo}`)));
 			socket.write(frame(1, Buffer.from(JSON.stringify({ type: "refused", reason: `bad token ${echo}` }))));
-			socket.write(frame(1, Buffer.from(JSON.stringify({ type: "welcome", protocol: 1 }))));
 			setTimeout(() => {
 				const code = Buffer.from([0x0f, 0xa0]); // 4000
 				socket.end(frame(8, Buffer.concat([code, Buffer.from(`echo ${echo}`)])));
@@ -737,7 +859,7 @@ describe("Otto behind Cloudflare Access", () => {
 				bridge.kill();
 				expect(seen.at(-1)).toBe(secret);
 				const output = bridge.output();
-				for (const line of ["isn't Otto's: you sent [redacted]", "bad token [redacted]", "echo [redacted]"]) {
+				for (const line of ["isn't Otto's (", "bad token [redacted]", "echo [redacted]"]) {
 					expect(output).toContain(line);
 				}
 				// The path held the secret in a form redaction can't match: it isn't shown.

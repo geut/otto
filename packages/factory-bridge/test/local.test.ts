@@ -3,9 +3,19 @@ import type { Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { Factory } from "../src/factory.ts";
 import { Journal } from "../src/journal.ts";
 import { Link } from "../src/link.ts";
-import { LinkNotRunning, linkStatus, type SayEvent, sayThroughLink, serveLocal } from "../src/local.ts";
+import {
+	LinkNotRunning,
+	type LocalOptions,
+	linkStatus,
+	type SayEvent,
+	sayThroughLink,
+	serveLocal,
+} from "../src/local.ts";
+import { Redactor } from "../src/redact.ts";
+import { startFakeFactory } from "./fake-factory.ts";
 import { fakeSockets } from "./fake-socket.ts";
 
 const cleanup: Array<() => void> = [];
@@ -13,7 +23,7 @@ afterEach(() => {
 	for (const run of cleanup.splice(0)) run();
 });
 
-async function serve() {
+async function serve(options: LocalOptions = {}) {
 	const home = mkdtempSync(join(tmpdir(), "otto-local-"));
 	const fake = fakeSockets();
 	const link = new Link({
@@ -24,7 +34,7 @@ async function serve() {
 	link.start();
 	// The Otto home need not exist yet: the first `otto link` makes it.
 	const socketPath = join(home, "home", "link.sock");
-	const server: Server = await serveLocal(link, socketPath);
+	const server: Server = await serveLocal(link, socketPath, options);
 	cleanup.push(() => {
 		link.stop();
 		server.close();
@@ -36,7 +46,7 @@ describe("otto say through the running link", () => {
 	it("says a line and gets Otto's answer", async () => {
 		const { fake, socketPath } = await serve();
 		fake.last.open();
-		fake.last.receive({ type: "welcome", protocol: 1 });
+		fake.last.receive({ type: "welcome", protocol: 2 });
 
 		const events: SayEvent[] = [];
 		const outcome = sayThroughLink({ socketPath, text: "hello", onEvent: (event) => events.push(event) });
@@ -75,5 +85,41 @@ describe("otto say through the running link", () => {
 		await expect(sayThroughLink({ socketPath, text: "hello", onEvent: () => {} })).rejects.toBeInstanceOf(
 			LinkNotRunning,
 		);
+	});
+});
+
+describe("otto status with a factory", () => {
+	async function withFactory(token: string | undefined) {
+		const fake = await startFakeFactory();
+		cleanup.push(() => void fake.stop());
+		const redactor = new Redactor();
+		redactor.add(fake.token);
+		const factory = new Factory({ url: new URL(fake.url), token });
+		const { socketPath } = await serve({ factory, redact: redactor.redact });
+		return { fake, socketPath };
+	}
+
+	it("shows the factory URL and the client the bridge reads as", async () => {
+		const { fake, socketPath } = await withFactory("fct_otto-test-token-0123456789abcdef");
+		expect((await linkStatus(socketPath)).factory).toEqual({ url: fake.url, client: { name: "otto", scope: "read" } });
+		expect(fake.requests.map(({ method, path }) => `${method} ${path}`)).toEqual(["GET /v1/me"]);
+	});
+
+	it("never shows the token, even when the factory's answer holds it", async () => {
+		const { fake, socketPath } = await withFactory("fct_otto-test-token-0123456789abcdef");
+		fake.set("/v1/me", { body: { name: `otto ${fake.token}`, onBehalfOf: null, scope: "read" } });
+		const report = await linkStatus(socketPath);
+		expect(report.factory?.client?.name).toBe("otto [redacted]");
+		expect(JSON.stringify(report)).not.toContain(fake.token);
+	});
+
+	it("says when no token is configured", async () => {
+		const { fake, socketPath } = await withFactory(undefined);
+		expect((await linkStatus(socketPath)).factory).toEqual({
+			url: fake.url,
+			client: null,
+			problem: "no factory token configured",
+		});
+		expect(fake.requests).toEqual([]);
 	});
 });

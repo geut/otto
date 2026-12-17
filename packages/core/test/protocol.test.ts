@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { encode, parseBridgeMessage, parseOttoMessage, toSayId } from "../src/protocol.ts";
+import {
+	encode,
+	PROTOCOL_VERSION,
+	parseBridgeMessage,
+	parseOttoMessage,
+	READ_NAMES,
+	toSayId,
+} from "../src/protocol.ts";
 
 describe("protocol", () => {
 	it("reads the bridge's messages", () => {
@@ -8,9 +15,9 @@ describe("protocol", () => {
 			sayId: "s1",
 			text: "hi",
 		});
-		expect(parseBridgeMessage(new TextEncoder().encode('{"type":"hello","protocol":1}').buffer)).toEqual({
+		expect(parseBridgeMessage(new TextEncoder().encode('{"type":"hello","protocol":2}').buffer)).toEqual({
 			type: "hello",
-			protocol: 1,
+			protocol: 2,
 		});
 	});
 
@@ -32,6 +39,43 @@ describe("protocol", () => {
 			reason: "model_error",
 		});
 		expect(parseOttoMessage('{"type":"say","sayId":"s1","text":"hi"}')).toBeUndefined();
+	});
+
+	it("carries Otto's reads and the bridge's results", () => {
+		expect(PROTOCOL_VERSION).toBe(2);
+		expect(READ_NAMES).toEqual(["status", "ticket", "stats"]);
+		expect(parseOttoMessage('{"type":"read","requestId":"r1","read":"status","params":{}}')).toEqual({
+			type: "read",
+			requestId: "r1",
+			read: "status",
+			params: {},
+		});
+		// A name or parameters the bridge won't take still parse: the bridge refuses them with a result for the request.
+		expect(parseOttoMessage('{"type":"read","requestId":"r1","read":"nope"}')).toMatchObject({ read: "nope" });
+		expect(parseOttoMessage('{"type":"read","requestId":"r1","read":"status","params":["x"]}')).toMatchObject({
+			params: ["x"],
+		});
+		expect(parseOttoMessage('{"type":"read","requestId":"","read":"status"}')).toBeUndefined();
+		expect(parseOttoMessage('{"type":"read","requestId":"r1"}')).toBeUndefined();
+		for (const failure of [
+			{ kind: "factory_error", type: "not_found", status: 404 },
+			{ kind: "factory_unreachable" },
+			{ kind: "bridge_unreachable", detail: "down" },
+			{ kind: "refused", reason: "no token" },
+		]) {
+			const message = { type: "read_result", requestId: "r1", result: { ok: false, failure } };
+			expect(parseBridgeMessage(JSON.stringify(message))).toEqual(message);
+		}
+		const data = { type: "read_result", requestId: "r1", result: { ok: true, data: { tickets: [] } } };
+		expect(parseBridgeMessage(JSON.stringify(data))).toEqual(data);
+		expect(
+			parseBridgeMessage('{"type":"read_result","requestId":"r1","result":{"ok":false,"failure":{"kind":"oops"}}}'),
+		).toBeUndefined();
+		expect(
+			parseBridgeMessage(
+				'{"type":"read_result","requestId":"r1","result":{"ok":false,"failure":{"kind":"factory_error","type":"x"}}}',
+			),
+		).toBeUndefined();
 	});
 
 	it("makes a say ID only from a string that can be one", () => {
