@@ -1,12 +1,44 @@
 // End to end on a real workerd: `wrangler dev` hosts Otto (with a scripted model), `otto link` dials it, `otto say`
 // talks through the link. Stops workerd hard midway, and waits for Otto to hibernate.
 import { execFile } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { createHost, webSocketLink } from "@earendil-works/chord";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { Conversation, type OttoPrincipal } from "@otto/core/conversation";
+import { type BridgePrincipal, OttoView } from "@otto/factory-bridge/v1";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFailed } from "vitest";
 import { cli, config, freePort, root, sleep, start, wranglerBin } from "./processes.ts";
+
+/** `wrangler dev` with the test Worker on `port`, persisting to `state`; `extra` adds arguments (such as `--var`). */
+async function startWrangler(port: number, state: string, extra: string[] = []) {
+	const inspector = await freePort();
+	const host = start({
+		name: "wrangler dev",
+		args: [
+			wranglerBin,
+			"dev",
+			"-c",
+			config,
+			"--ip",
+			"127.0.0.1",
+			"--port",
+			String(port),
+			"--inspector-port",
+			String(inspector),
+		].concat(["--persist-to", state, "--show-interactive-dev-session=false", ...extra]),
+		env: {},
+	});
+	try {
+		await host.until("Ready on");
+	} catch (error) {
+		host.kill();
+		throw error;
+	}
+	return host;
+}
 
 describe("Otto in its Durable Object, through the factory bridge", () => {
 	const dirs: string[] = [];
@@ -18,25 +50,8 @@ describe("Otto in its Durable Object, through the factory bridge", () => {
 	let bridge: ReturnType<typeof start>;
 
 	const startHost = async () => {
-		const inspector = await freePort();
-		host = start({
-			name: "wrangler dev",
-			args: [
-				wranglerBin,
-				"dev",
-				"-c",
-				config,
-				"--ip",
-				"127.0.0.1",
-				"--port",
-				String(port),
-				"--inspector-port",
-				String(inspector),
-			].concat(["--persist-to", state, "--show-interactive-dev-session=false"]),
-			env: {},
-		});
+		host = await startWrangler(port, state);
 		children.push(host);
-		await host.until("Ready on");
 	};
 	const otto = (...args: string[]) =>
 		promisify(execFile)(process.execPath, [cli, ...args], { cwd: root, env: { ...process.env, ...env } });
@@ -45,7 +60,33 @@ describe("Otto in its Durable Object, through the factory bridge", () => {
 			instance: string;
 			alarm: number | null;
 			bridges: number;
+			bridgeIds: string[];
+			chords: number;
 		};
+	/** A Chord client on the object's `/chord` endpoint, as the TUI's bridge or the phone links, holding the Conversation. */
+	const chordClient = async () => {
+		const client = createHost<OttoPrincipal>({ onError: (error) => console.error("chord client", error) });
+		await client.load([], BACKGROUND_CONTEXT);
+		const socket = new WebSocket(`ws://127.0.0.1:${port}/chord`);
+		client.connect(webSocketLink(socket as never), { principal: { kind: "otto" } }, BACKGROUND_CONTEXT);
+		const conversation = await client.get(Conversation, {}, BACKGROUND_CONTEXT);
+		const lines = () => conversation.entries.value.map((line) => `${line.who}: ${line.text}`);
+		return {
+			conversation,
+			lines,
+			async until(line: string, timeoutMs = 10_000) {
+				const deadline = Date.now() + timeoutMs;
+				while (!lines().includes(line)) {
+					if (Date.now() > deadline) throw new Error(`never saw ${JSON.stringify(line)} in:\n${lines().join("\n")}`);
+					await sleep(50);
+				}
+			},
+			async close() {
+				conversation.release();
+				await client.close(BACKGROUND_CONTEXT);
+			},
+		};
+	};
 
 	beforeAll(async () => {
 		port = await freePort();
@@ -116,4 +157,257 @@ describe("Otto in its Durable Object, through the factory bridge", () => {
 		expect((await slow).stdout).toBe(`heard "slow, while you're stopped" (line 2)\n`);
 		expect((await otto("say", "still there?")).stdout).toBe('heard "still there?" (line 3)\n');
 	});
+
+	it("serves the Conversation over Chord, with the lines `otto say` said", async () => {
+		const chord = await chordClient();
+		try {
+			await chord.until(`owner: still there?`);
+			await chord.until(`otto: heard "still there?" (line 3)`);
+			expect(chord.lines()).toContain("owner: hello");
+			expect((await debug()).chords).toBe(1);
+		} finally {
+			await chord.close();
+		}
+	});
+
+	it("answers a line said over Chord as it streams, in the Conversation `otto say` continues", async () => {
+		const chord = await chordClient();
+		try {
+			const answers: string[] = [];
+			const watch = await chord.conversation.answer.watch(BACKGROUND_CONTEXT);
+			watch.start(async (call) => {
+				if (call.kind === "value" && call.value) answers.push(call.value);
+			});
+			await chord.conversation.say({ text: "said over chord" }, BACKGROUND_CONTEXT);
+			const full = 'heard "said over chord" (line 4)';
+			await chord.until(`otto: ${full}`);
+			await watch.stop();
+			// The answer grew on the client before it was complete.
+			// At least two successively longer proper prefixes arrived before the finished answer.
+			const partials = answers.filter((answer) => answer !== full);
+			expect(partials.length).toBeGreaterThanOrEqual(2);
+			for (const [i, partial] of partials.entries()) {
+				expect(full.startsWith(partial)).toBe(true);
+				if (i > 0) expect(partial.length).toBeGreaterThan(partials[i - 1]?.length ?? 0);
+			}
+
+			// `otto say` continues the same Conversation, and the linked client sees its line without relinking.
+			expect((await otto("say", "after chord")).stdout).toBe('heard "after chord" (line 5)\n');
+			await chord.until('otto: heard "after chord" (line 5)');
+		} finally {
+			await chord.close();
+		}
+	});
+
+	it("hibernates once the Chord link closes, with the bridge still linked", async () => {
+		const linkedTimes = () => bridge.output().split("linked to Otto at").length - 1;
+		const chord = await chordClient();
+		await chord.until('otto: heard "after chord" (line 5)');
+		const open = await debug();
+		expect(open).toMatchObject({ chords: 1, bridges: 1 });
+		const linked = linkedTimes();
+		await chord.close();
+		await sleep(1_000);
+		const before = await debug();
+		expect(before).toMatchObject({ chords: 0, bridges: 1 });
+		await sleep(20_000);
+		const after = await debug();
+		expect(after.instance).not.toBe(before.instance);
+		expect(after).toMatchObject({ chords: 0, bridges: 1, alarm: null });
+		// The bridge's own socket stayed open throughout: the same connection, and the bridge never linked again.
+		expect(after.bridgeIds).toEqual(open.bridgeIds);
+		expect(linkedTimes()).toBe(linked);
+	});
+
+	it("refuses `otto tui` on a Node older than 26.5.1, without linking", async () => {
+		const [major = 0, minor = 0, patch = 0] = process.versions.node.split(".").map(Number);
+		if (major > 26 || (major === 26 && (minor > 5 || (minor === 5 && patch >= 1)))) return; // this Node runs the TUI
+		const failed = await otto("tui").then(
+			() => undefined,
+			(error: { code: number; stderr: string }) => error,
+		);
+		expect(failed?.code).toBe(1);
+		expect(failed?.stderr).toContain(`needs Node 26.5.1 or later`);
+		expect(failed?.stderr).toContain(`this is Node ${process.versions.node}`);
+		expect((await debug()).chords).toBe(0);
+
+		// The gate wins over the Unix socket's path limit, which `otto tui` doesn't use.
+		const longHome = join(tmpdir(), "otto-".padEnd(120, "x"));
+		const gated = await promisify(execFile)(process.execPath, [cli, "tui"], {
+			cwd: root,
+			env: { ...process.env, ...env, OTTO_HOME: longHome },
+		}).then(
+			() => undefined,
+			(error: { code: number; stderr: string }) => error,
+		);
+		expect(gated?.code).toBe(1);
+		expect(gated?.stderr).toContain(`needs Node 26.5.1 or later`);
+		expect(gated?.stderr).not.toContain("socket path");
+	});
+
+	it("prints the error and exits when `otto tui` can't link to Otto, leaving nothing behind", async () => {
+		// `--serve` runs on this Node; an `ftp:` OTTO_URL is refused before anything listens or dials.
+		const tui = start({
+			name: "otto tui --serve (ftp)",
+			args: [cli, "tui", "--serve"],
+			env: { ...env, OTTO_URL: `ftp://127.0.0.1:${port}/bridge` },
+		});
+		children.push(tui);
+		const code = await new Promise<number | null>((resolve, reject) => {
+			const timer = setTimeout(() => reject(new Error(`otto tui kept running:\n${tui.output()}`)), 15_000);
+			tui.child.once("exit", (exitCode) => {
+				clearTimeout(timer);
+				resolve(exitCode);
+			});
+		});
+		expect(code).toBe(1);
+		expect(tui.output()).toContain("must start with wss://");
+		expect(tui.output()).not.toContain("serving the TUI");
+		expect((await debug()).chords).toBe(0);
+	});
+
+	it("serves the Conversation to the TUI through `otto tui`, linked to Otto only while it runs", async () => {
+		// `--serve` is `otto tui` without Chord's launcher, which needs Node 26: a Chord client with the owner token on the
+		// bridge's `/chord` is what the launcher relays for its sandbox.
+		const tui = start({ name: "otto tui --serve", args: [cli, "tui", "--serve"], env });
+		children.push(tui);
+		await tui.until("serving the TUI at");
+		const [, url = "", tokenFile = ""] = /serving the TUI at (\S+) \(owner token: (\S+)\)/.exec(tui.output()) ?? [];
+		expect((await debug()).chords).toBe(1);
+
+		const client = createHost<BridgePrincipal>({ onError: (error) => console.error("tui client", error) });
+		await client.load([], BACKGROUND_CONTEXT);
+		const token = readFileSync(tokenFile, "utf8").trim();
+		const socket = new WebSocket(`${url.replace(/^http/, "ws")}/chord`, {
+			headers: { authorization: `Bearer ${token}` },
+		} as unknown as string[]);
+		client.connect(webSocketLink(socket as never), { principal: { kind: "server" } }, BACKGROUND_CONTEXT);
+		const view = await client.get(OttoView, {}, BACKGROUND_CONTEXT);
+		const lines = () => view.entries.value.map((line) => `${line.who}: ${line.text}`);
+		const until = async (line: string) => {
+			const deadline = Date.now() + 10_000;
+			while (!lines().includes(line)) {
+				if (Date.now() > deadline) throw new Error(`never saw ${JSON.stringify(line)} in:\n${lines().join("\n")}`);
+				await sleep(50);
+			}
+		};
+		try {
+			// The lines said earlier through `otto say`, with their answers.
+			await until('otto: heard "hello" (line 1)');
+			await until('otto: heard "after chord" (line 5)');
+
+			// A line typed in the TUI is answered, the answer growing on the TUI's side until complete.
+			const answers: string[] = [];
+			const watch = await view.answer.watch(BACKGROUND_CONTEXT);
+			watch.start(async (call) => {
+				if (call.kind === "value" && call.value) answers.push(call.value);
+			});
+			await view.say({ text: "typed in the tui" }, BACKGROUND_CONTEXT);
+			const full = 'heard "typed in the tui" (line 6)';
+			await until(`otto: ${full}`);
+			await watch.stop();
+			const partials = answers.filter((answer) => answer !== full);
+			expect(partials.length).toBeGreaterThanOrEqual(2);
+			for (const partial of partials) expect(full.startsWith(partial)).toBe(true);
+
+			// `otto say` while the TUI is open: it counts the TUI's line, and shows in the TUI.
+			expect((await otto("say", "while the tui is open")).stdout).toBe('heard "while the tui is open" (line 7)\n');
+			await until('otto: heard "while the tui is open" (line 7)');
+		} finally {
+			view.release();
+			await client.close(BACKGROUND_CONTEXT);
+		}
+
+		// The TUI ends: the command closes its Chord link and exits, and Otto hibernates.
+		const exited = new Promise<number | null>((resolve) => tui.child.once("exit", (code) => resolve(code)));
+		tui.kill("SIGINT");
+		expect(await exited).toBe(0);
+		await sleep(1_000);
+		const before = await debug();
+		expect(before).toMatchObject({ chords: 0, bridges: 1 });
+		await sleep(20_000);
+		const after = await debug();
+		expect(after.instance).not.toBe(before.instance);
+		expect(after).toMatchObject({ chords: 0, alarm: null });
+	});
+
+	it("shows in the TUI when Otto can't be reached, and is live again once Otto is back", async () => {
+		// Otto is down when `otto tui` starts: it opens anyway, and says Otto can't be reached.
+		host.kill();
+		await host.child.exitCode;
+		await bridge.until("Otto can't be reached");
+		const tui = start({ name: "otto tui --serve (reach)", args: [cli, "tui", "--serve"], env });
+		children.push(tui);
+		await tui.until("serving the TUI at");
+		const [, url = "", tokenFile = ""] = /serving the TUI at (\S+) \(owner token: (\S+)\)/.exec(tui.output()) ?? [];
+		const client = createHost<BridgePrincipal>({ onError: (error) => console.error("tui client", error) });
+		await client.load([], BACKGROUND_CONTEXT);
+		const token = readFileSync(tokenFile, "utf8").trim();
+		const socket = new WebSocket(`${url.replace(/^http/, "ws")}/chord`, {
+			headers: { authorization: `Bearer ${token}` },
+		} as unknown as string[]);
+		client.connect(webSocketLink(socket as never), { principal: { kind: "server" } }, BACKGROUND_CONTEXT);
+		const view = await client.get(OttoView, {}, BACKGROUND_CONTEXT);
+		const lines = () => view.entries.value.map((line) => `${line.who}: ${line.text}`);
+		const until = async <T>(read: () => T, check: (value: T) => boolean, timeoutMs = 30_000) => {
+			const deadline = Date.now() + timeoutMs;
+			while (!check(read())) {
+				if (Date.now() > deadline) throw new Error(`timed out; last ${JSON.stringify(read())}`);
+				await sleep(50);
+			}
+			return read();
+		};
+		try {
+			await until(
+				() => view.reach.value.state,
+				(state) => state === "down",
+			);
+			await expect(view.say({ text: "anyone?" }, BACKGROUND_CONTEXT)).rejects.toThrow(/Otto can't be reached/);
+
+			// Otto comes up: the TUI goes live without restarting the command.
+			await startHost();
+			await until(
+				() => view.reach.value.state,
+				(state) => state === "up",
+			);
+			await until(lines, (seen) => seen.includes('otto: heard "while the tui is open" (line 7)'));
+			expect(lines()).not.toContain("owner: anyone?");
+
+			// Otto stops while the TUI is open: it says since when, keeping the last lines but not as live.
+			const stoppedAt = Date.now();
+			host.kill();
+			await host.child.exitCode;
+			const down = await until(
+				() => view.reach.value,
+				(reach) => reach.state === "down",
+			);
+			expect(down.since).toBeGreaterThanOrEqual(stoppedAt);
+			expect(view.state.value.kind).toBe("live");
+			expect(lines()).toContain('otto: heard "while the tui is open" (line 7)');
+			// `otto say` meanwhile waits in the bridge's journal.
+			await bridge.until("Otto can't be reached");
+			const meanwhile = otto("say", "said while you were away");
+
+			// Otto is back: live again, with the line said meanwhile once answered.
+			await startHost();
+			await until(
+				() => view.reach.value.state,
+				(state) => state === "up",
+			);
+			expect((await meanwhile).stdout).toBe('heard "said while you were away" (line 8)\n');
+			await until(lines, (seen) => seen.includes('otto: heard "said while you were away" (line 8)'));
+			await view.say({ text: "back in the tui" }, BACKGROUND_CONTEXT);
+			await until(lines, (seen) => seen.includes('otto: heard "back in the tui" (line 9)'));
+		} finally {
+			view.release();
+			await client.close(BACKGROUND_CONTEXT);
+		}
+
+		// The TUI ends: the command stops dialing, closes its link and exits.
+		const exited = new Promise<number | null>((resolve) => tui.child.once("exit", (code) => resolve(code)));
+		tui.kill("SIGINT");
+		expect(await exited).toBe(0);
+		await sleep(1_000);
+		expect((await debug()).chords).toBe(0);
+	}, 120_000);
 });

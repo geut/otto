@@ -460,6 +460,56 @@ describe("Otto behind Cloudflare Access", () => {
 		expect((await debug()).sockets).toEqual([]);
 	});
 
+	it("serves /chord only to the bridge's service token", async () => {
+		const chord = (jwt?: string) => direct(jwt, "/chord");
+		expect((await chord()).status).toBe(401);
+		expect((await chord(await access.mint({ email: "OWNER@example.com" }))).status).toBe(403);
+		expect((await chord(await access.mint({ email: "stranger@example.com" }))).status).toBe(403);
+		expect((await chord(await access.mint({ common_name: "someone-else.access", type: "app" }))).status).toBe(403);
+		// The bridge's token gets through to the object, which wants an upgrade.
+		expect((await chord(await access.mint(bridgeLogin))).status).toBe(426);
+	});
+
+	it("`otto tui` links through Access with the bridge's token; Otto closes its link at the login's end, and it links again", async () => {
+		access.login = null; // Only a service token gets through.
+		const token = serviceToken("tui");
+		const secret = token.headers["CF-Access-Client-Secret"];
+		const home = mkdtempSync(join(tmpdir(), "otto-"));
+		dirs.push(home);
+		const exp = inSeconds(5);
+		access.loginExp = exp;
+		const tui = start({
+			name: "otto tui --serve (Access)",
+			args: [cli, "tui", "--serve"],
+			env: { OTTO_HOME: home, OTTO_URL: viaAccess("/bridge"), ...envToken(token.headers) },
+		});
+		children.push(tui);
+		const linked = () => tui.output().split("linked to Otto at").length - 1;
+		await eventually(() => linked() === 1);
+		access.loginExp = inSeconds(3_600);
+		const chords = (sockets: Debug["sockets"]) => sockets.filter((socket) => socket.tags.includes("chord"));
+		// Kept with the bridge's login, as the bridge's own socket is; the alarm comes back at its end.
+		const open = await debug();
+		expect(chords(open.sockets)).toEqual([{ tags: ["chord"], caller: { role: "bridge", expiresAt: exp * 1000 } }]);
+		expect(open.alarm).toBeLessThanOrEqual(exp * 1000);
+
+		// At the login's end Otto closes the link; `otto tui` dials again through Access, with the token.
+		await eventually(() => linked() === 2, 30_000);
+		expect(Date.now()).toBeGreaterThanOrEqual(exp * 1000);
+		expect(tui.output()).toContain("Otto can't be reached");
+		expect(token.upgrades().map((upgrade) => upgrade.status)).toEqual([101, 101]);
+		expect(chords((await debug()).sockets)).toEqual([
+			{ tags: ["chord"], caller: { role: "bridge", expiresAt: access.loginExp * 1000 } },
+		]);
+		expect(tui.output()).not.toContain(secret);
+
+		const exited = new Promise<number | null>((resolve) => tui.child.once("exit", (code) => resolve(code)));
+		tui.kill("SIGINT");
+		expect(await exited).toBe(0);
+		await sleep(1_000);
+		expect(chords((await debug()).sockets)).toEqual([]);
+	});
+
 	it("`otto link` presents the service token from its credentials file on every connection, and never shows the secret", async () => {
 		access.login = null; // Only a service token gets through.
 		const token = serviceToken("cli");

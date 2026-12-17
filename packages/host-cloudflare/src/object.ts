@@ -1,16 +1,21 @@
 import { DurableObject } from "cloudflare:workers";
+import type { Host } from "@earendil-works/chord";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels, InMemoryCredentialStore, type Models } from "@earendil-works/pi-ai";
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import type { Report, Wake } from "@earendil-works/pi-durable";
 import { openDurableObjectSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
-import { BridgeLink, Otto, parseModelRef } from "@otto/core";
+import { BridgeLink, Otto, type OttoPrincipal, parseModelRef } from "@otto/core";
 import { encode, type OttoMessage } from "@otto/core/protocol";
 import { type AccessEnv, type Caller, callerFrom } from "./access.ts";
 import { alarmTime, EXPIRED, isExpired, socketDue } from "./expiry.ts";
+import { HibernatingLink } from "./hibernating-link.ts";
 
 /** While the Harness has work, the alarm comes back this often, so work a lost instance left is picked up. */
 const HEARTBEAT_MS = 60_000;
 const BRIDGE = "bridge";
+/** The tag of Chord sockets (`/chord`): a Chord link is open only while `otto tui` runs, as it keeps the object awake. */
+export const CHORD = "chord";
 
 export type Env = AccessEnv & {
 	readonly OTTO: DurableObjectNamespace<OttoObject>;
@@ -24,12 +29,16 @@ export type Env = AccessEnv & {
  * Otto, hosted in a Durable Object. The factory bridge holds a hibernatable WebSocket to it; the runtime answers the
  * bridge's pings, so an idle Otto hibernates with the socket open. Its alarm wakes it when the Harness has work, and
  * when an open socket's Access login ends: Access checks a socket only when it opens, so the object closes it (ADR-0001).
+ * `otto tui` holds Otto's Conversation over a Chord link at `/chord` while it runs; the same login rules apply to it.
  */
 export class OttoObject extends DurableObject<Env> {
 	#otto!: Otto;
 	#link!: BridgeLink;
 	/** When the Harness last asked to be woken (its sleeps and heartbeat); `undefined` when it needs nothing. */
 	#harnessAt: number | undefined;
+	#chord!: Host<OttoPrincipal>;
+	/** This instance's Chord links, by socket. A Chord socket missing here outlived the instance that ran its link. */
+	readonly #chordLinks = new Map<WebSocket, HibernatingLink>();
 
 	constructor(ctx: DurableObjectState, env: Env) {
 		super(ctx, env);
@@ -53,6 +62,9 @@ export class OttoObject extends DurableObject<Env> {
 				onReport: (report) => this.#report(report),
 			});
 			this.#link = new BridgeLink(this.#otto, (message) => this.#sendToBridge(message));
+			this.#chord = await this.#otto.serveConversation({
+				onError: (error) => console.error("otto: chord", JSON.stringify(error, errorFields)),
+			});
 		});
 	}
 
@@ -74,6 +86,20 @@ export class OttoObject extends DurableObject<Env> {
 		const caller = callerFrom(request);
 		if (!caller) return new Response("No verified caller", { status: 403 });
 		const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
+		if (new URL(request.url).pathname === "/chord") {
+			// Tagged `chord`, not by role: it is no bridge link, so it never replaces the bridge's socket. Its caller is
+			// kept as any socket's is, so its login's end closes it too.
+			this.ctx.acceptWebSocket(server, [CHORD]);
+			server.serializeAttachment(caller);
+			if (!this.#closeIfExpired(server)) {
+				// Each send checks the login first: nothing goes out on an expired socket.
+				const link = new HibernatingLink(server, () => this.#closeIfExpired(server));
+				this.#chordLinks.set(server, link);
+				this.#chord.accept(link, { principal: { kind: "owner" } }, BACKGROUND_CONTEXT);
+			}
+			await this.#setAlarm();
+			return new Response(null, { status: 101, webSocket: client });
+		}
 		const older = this.ctx.getWebSockets(BRIDGE);
 		// The role as a tag and the caller as the attachment: both survive hibernation.
 		this.ctx.acceptWebSocket(server, [caller.role]);
@@ -97,12 +123,19 @@ export class OttoObject extends DurableObject<Env> {
 	override async webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer): Promise<void> {
 		// A login that has ended may have been revoked: its message is not handled.
 		if (this.#closeIfExpired(ws)) return;
+		if (this.ctx.getTags(ws).includes(CHORD)) {
+			const link = this.#chordLinks.get(ws);
+			// Chord's link state lives in memory: a socket that outlived its instance has none. Close it so the peer redials.
+			if (link === undefined) return ws.close(4001, "chord link state lost; reconnect");
+			return link.deliver(raw);
+		}
 		// Only the bridge speaks the link's protocol; the owner's clients (TUI, phone) bring their own later.
 		if (this.callerOf(ws)?.role !== BRIDGE) return;
 		await this.#link.receive(raw);
 	}
 
 	override async webSocketClose(ws: WebSocket, code: number): Promise<void> {
+		this.#endChord(ws);
 		// Finish the close handshake ourselves: a hibernatable socket doesn't, and the bridge would hang in CLOSING
 		// (spikes/parked-tool). 1005 and 1006 can't be sent back, and a socket that's already gone throws.
 		try {
@@ -110,7 +143,14 @@ export class OttoObject extends DurableObject<Env> {
 		} catch {}
 	}
 
-	override async webSocketError(): Promise<void> {}
+	override async webSocketError(ws: WebSocket): Promise<void> {
+		this.#endChord(ws);
+	}
+
+	#endChord(ws: WebSocket): void {
+		this.#chordLinks.get(ws)?.ended();
+		this.#chordLinks.delete(ws);
+	}
 
 	override async alarm(): Promise<void> {
 		for (const ws of this.ctx.getWebSockets()) this.#closeIfExpired(ws);
@@ -129,9 +169,12 @@ export class OttoObject extends DurableObject<Env> {
 		return true;
 	}
 
-	/** Whether this socket, whose login has expired, may close now: an owner's always, the bridge's as it decides. */
+	/**
+	 * Whether this socket, whose login has expired, may close now: the bridge's link as it decides; any other always,
+	 * a Chord link too, though it holds the bridge's token: `otto tui` dials again through Access.
+	 */
 	#mayClose(ws: WebSocket): boolean {
-		return this.callerOf(ws)?.role !== BRIDGE || this.bridgeMayClose(ws);
+		return !this.ctx.getTags(ws).includes(BRIDGE) || this.bridgeMayClose(ws);
 	}
 
 	/** Close the socket if its Access login has expired and it may close now. Says whether it did. */
@@ -142,6 +185,8 @@ export class OttoObject extends DurableObject<Env> {
 		} catch {
 			// Closing already.
 		}
+		// A Chord link on it ends now, not when the peer answers the close: Chord sends nothing more on it.
+		this.#endChord(ws);
 		return true;
 	}
 
@@ -187,4 +232,9 @@ export class OttoObject extends DurableObject<Env> {
 		if (at === undefined) await this.ctx.storage.deleteAlarm();
 		else await this.ctx.storage.setAlarm(at);
 	}
+}
+
+/** A Chord host error as JSON, its errors with their messages. */
+function errorFields(_key: string, value: unknown): unknown {
+	return value instanceof Error ? value.message : value;
 }

@@ -11,7 +11,7 @@ Start with:
 
 ```
 packages/core/             # Otto: pi-durable extensions and the bridge protocol, host-agnostic
-packages/factory-bridge/   # runs next to a factory: `otto link`, `otto say`
+packages/factory-bridge/   # runs next to a factory: `otto link`, `otto say`, `otto tui`
 packages/host-cloudflare/  # the Durable Object host
 packages/deploy/           # `npm run setup` / `npm run teardown`: your own Otto behind Cloudflare Access
 apps/mobile/               # the phone client (planned)
@@ -30,6 +30,8 @@ npm run dev                  # Otto in a Durable Object, on `wrangler dev` (:878
 npm run otto -- link         # in a second terminal: the factory bridge dials out to Otto
 npm run otto -- say "hi"     # in a third: say a line to Otto and print its answer
 ```
+
+To talk with Otto in a terminal, run `npm run otto -- tui`. It opens Chord's TUI on the Conversation, the same one `otto say` writes to, and answers grow on screen as Otto writes them. Type a line and press Enter; Ctrl-C or `/q` quits. The TUI needs **Node 26.5.1 or later** (Chord's terminal client runs in a sandbox that needs it). On an older Node, `otto tui` says so and exits. The other commands run on Node 24. While it runs, `otto tui` keeps a Chord link to Otto's `/chord` endpoint, on the same origin as `OTTO_URL`. When Otto can't be reached (at start, or after a drop), the TUI says so and since when, keeps the last lines it saw, and fails a line typed meanwhile, so retype it later. `otto tui` keeps dialing until Otto answers, and the TUI is live again, including lines `otto say` said meanwhile. It closes the link and stops dialing when you quit, so Otto can hibernate again. `otto link` doesn't need to be running. Behind Access, `otto tui` presents the bridge's service token (from `credentials.json` or the environment, as `otto link` does) at `/chord`, and Otto closes its link when that login expires, as it does the bridge's; `otto tui` then dials again.
 
 `otto link` keeps the link up and reconnects after any drop. A line said while Otto can't be reached waits in the bridge's journal (`~/.otto`, or `OTTO_HOME`) and is sent once the link is back. Point the bridge somewhere else with `OTTO_URL`.
 

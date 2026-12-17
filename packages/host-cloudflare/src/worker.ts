@@ -10,8 +10,12 @@ export default {
 		const who = await authorize(request, env);
 		if (!who.ok) return new Response(`${who.message}\n`, { status: who.status });
 		const url = new URL(request.url);
-		if (url.pathname !== "/bridge") return new Response("Not found\n", { status: 404 });
-		if (who.caller.role !== "bridge") return new Response("Only the bridge links at /bridge\n", { status: 403 });
+		// `/bridge`: the bridge's always-on link. `/chord`: a Chord link to Otto's Conversation, which `otto tui` opens next
+		// to the bridge while it runs. Both take the bridge's service token only (the owner's login has no route yet: #15).
+		if (url.pathname !== "/bridge" && url.pathname !== "/chord") return new Response("Not found\n", { status: 404 });
+		if (who.caller.role !== "bridge") {
+			return new Response(`Only the bridge links at ${url.pathname}\n`, { status: 403 });
+		}
 		try {
 			parseModelRef(env.OTTO_MODEL);
 		} catch (error) {
