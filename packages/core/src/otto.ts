@@ -14,10 +14,18 @@ import {
 import type { OttoPrincipal } from "./conversation.ts";
 import { ottoExtension } from "./extension.ts";
 import { type FactoryReads, factoryExtension, NO_BRIDGE } from "./factory.ts";
+import {
+	isInputEntry,
+	JUDGMENT_ENTRY,
+	type JudgmentEntryData,
+	judgmentHeadline,
+	judgmentPrompt,
+	judgmentRequestId,
+} from "./judgment.ts";
 import type { ModelRef } from "./model.ts";
-import type { SayId, SayOutcome } from "./protocol.ts";
+import type { JudgmentEvent, SayId, SayOutcome, StatusData } from "./protocol.ts";
 import { type ServeOptions, serveConversation } from "./serve.ts";
-import { labelled, type ReadSource, readSources } from "./snapshot.ts";
+import { labelled, type ReadSource, readSources, Snapshot, type SnapshotValue, withTicket } from "./snapshot.ts";
 
 const context = BACKGROUND_CONTEXT;
 
@@ -61,6 +69,9 @@ export class Otto {
 			{
 				models: options.models,
 				registry,
+				// What waits behind a run that fails (a judgment event Otto already acknowledged, say) runs next, as after an
+				// answer: nothing else would start it, as the bridge no longer sends it.
+				settings: { afterFailedRun: "continue" },
 				onWake: (wake) => void options.wakeHost(wake).catch(() => {}),
 				...(options.onReport ? { onReport: options.onReport } : {}),
 			},
@@ -118,6 +129,51 @@ export class Otto {
 		return { kind: "answer", text: labelled(answer, await this.#readSources(first, last), at) };
 	}
 
+	/**
+	 * Admit a judgment event to the Conversation, once: under a request ID built from its revision, so the same event sent
+	 * again (a drop before the acknowledgment, a bridge restart) finds the same submission. It is placed as its own entry
+	 * (no owner line), the model looks into it, and Otto's post about it starts with the ticket and what happened (see
+	 * `serve.ts`). The judged ticket's details refresh the Snapshot when it is first admitted. Resolves once the event is
+	 * stored, not once it is answered.
+	 */
+	async judge(event: JudgmentEvent): Promise<void> {
+		await this.#wakeHost({ ...this.#harness.wake(), active: true });
+		const requestId = judgmentRequestId(event.revision);
+		const data: JudgmentEntryData = {
+			revision: event.revision,
+			ticket: event.ticket,
+			kind: event.kind,
+			headline: judgmentHeadline(event),
+		};
+		await this.#root.commit(async (tx) => {
+			// Admitted already: the Snapshot isn't set back to what this older copy of the ticket says.
+			if ((await tx.submissionByRequest(this.#root.id, requestId)) !== undefined) return;
+			await this.#root.admit(tx, {
+				type: "input",
+				content: judgmentPrompt(event),
+				requestId,
+				entry: { kind: JUDGMENT_ENTRY, data },
+			});
+			const snapshot = (await tx.doc(Snapshot)) as SnapshotValue;
+			// As old as the bridge's read of it, never newer than now (the bridge's clock may run ahead), and never over
+			// details read later.
+			const at = Math.min(event.readAt, Date.now());
+			snapshot.tickets = withTicket(snapshot.tickets, { at, data: event.data });
+		}, context);
+	}
+
+	/**
+	 * Write the factory's status, as the bridge read it after routine events, into the Snapshot, stamped with the Harness
+	 * clock. Nothing goes to the Conversation and nothing runs: the host's wake-up isn't armed, so an idle Otto stays
+	 * idle (and a Durable Object hibernates).
+	 */
+	async refreshStatus(data: StatusData): Promise<void> {
+		await this.#root.commit(async (tx) => {
+			const snapshot = (await tx.doc(Snapshot)) as SnapshotValue;
+			snapshot.status = { at: Date.now(), data };
+		}, context);
+	}
+
 	/** Where the read tools' results between `first` and `last` (one say's run) came from: live or the Snapshot. */
 	async #readSources(first: EntryId, last: EntryId): Promise<ReadSource[]> {
 		const sources: ReadSource[] = [];
@@ -132,7 +188,11 @@ export class Otto {
 					),
 				context,
 			);
-			for (const entry of page.items) sources.push(...readSources(entry));
+			for (const entry of page.items) {
+				// Another input (a judgment event, say) starts another run: only the reads after it count, as in `serve.ts`.
+				if (entry.id !== first && isInputEntry(entry)) sources.length = 0;
+				else sources.push(...readSources(entry));
+			}
 			cursor = page.next;
 		} while (cursor !== undefined);
 		return sources;

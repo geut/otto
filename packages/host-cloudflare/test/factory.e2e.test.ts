@@ -215,7 +215,7 @@ describe("Otto answers what's running from the factory", () => {
 
 	it("answers at once when the only welcomed bridge was replaced, and the new one isn't welcomed yet", async () => {
 		const first = await rawBridge(bridgeUrl());
-		first.send({ type: "hello", protocol: 2 });
+		first.send({ type: "hello", protocol: 3 });
 		await first.next("welcome");
 		// A newer connection replaces it, and says nothing yet: neither can take a read.
 		const second = await rawBridge(bridgeUrl());
@@ -229,7 +229,7 @@ describe("Otto answers what's running from the factory", () => {
 
 	it("with the bridge linked but not answering a read, says within seconds that the bridge can't be reached", async () => {
 		const silent = await rawBridge(bridgeUrl());
-		silent.send({ type: "hello", protocol: 2 });
+		silent.send({ type: "hello", protocol: 3 });
 		await silent.next("welcome");
 		const sent = Date.now();
 		silent.send({ type: "say", sayId: "silent-bridge", text: "what's running, silent bridge?" });
@@ -248,7 +248,7 @@ describe("Otto answers what's running from the factory", () => {
 		bridge = start({ name: "otto link", args: [cli, "link"], env });
 		children.push(bridge);
 		await bridge.until("linked to Otto");
-		const before = factory.requests.length;
+		const before = factory.reads.length;
 		const { stdout } = await otto("say", "what's running?");
 		expect(stdout).toMatch(/^factory_status answered: Quoted strings below are the factory's own text/);
 		// Live: not labelled as a Snapshot answer.
@@ -257,7 +257,7 @@ describe("Otto answers what's running from the factory", () => {
 		expect(stdout).toContain(`Open tickets (1):\n${TICKET_LINE}`);
 		expect(stdout).toContain(`Running agents (1):\n${AGENT_LINE}`);
 		// The status read's fixed GET routes, with the bridge's token; nothing structured that names a local path.
-		const requests = factory.requests.slice(before);
+		const requests = factory.reads.slice(before);
 		expect(requests.map(({ method, path }) => `${method} ${path}`).sort()).toEqual([
 			"GET /v1/agents",
 			"GET /v1/tickets?status=open",
@@ -384,10 +384,10 @@ describe("Otto answers what's running from the factory", () => {
 
 	/** Say `line`, and check the factory got only GETs with the token, and nothing shown holds a secret or a path. */
 	const sayAndCheck = async (line: string) => {
-		const before = factory.requests.length;
+		const before = factory.reads.length;
 		const frames = (await debug()).received.length;
 		const { stdout } = await otto("say", line);
-		const requests = factory.requests.slice(before);
+		const requests = factory.reads.slice(before);
 		for (const request of requests) {
 			expect(request.method).toBe("GET");
 			expect(request.headers.authorization).toBe(`Bearer ${FACTORY_TOKEN}`);

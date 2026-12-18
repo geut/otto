@@ -1,7 +1,9 @@
 // A fake factory API on 127.0.0.1: it checks the bearer token, records every request, and serves canned JSON by path.
 // The bridge's unit and e2e tests use it, and so can the host's e2e test (import it from this file). It can be stopped,
-// to play a factory that is down.
-import { createServer, type IncomingHttpHeaders } from "node:http";
+// to play a factory that is down. Its event stream (`GET /v1/events`) serves the events a test emits, as the factory's
+// does: `: from revision N` first, `id`/`event`/`data` per event, `since` or `Last-Event-ID` to resume, and heartbeat
+// comments; a test can drop or stall its open streams.
+import { createServer, type IncomingHttpHeaders, type ServerResponse } from "node:http";
 
 export type FactoryRequest = {
 	readonly method: string;
@@ -16,7 +18,14 @@ export type CannedAnswer = {
 	readonly headers?: Record<string, string>;
 	/** Answer only after this long. */
 	readonly delayMs?: number;
+	/** Close the connection instead of answering: a factory that can't be reached for this route. */
+	readonly destroy?: boolean;
+	/** Send the status and headers, then nothing more, never ending the answer. */
+	readonly hang?: boolean;
 };
+
+/** One event of the factory's stream: `data` is its `EventPayload`, or any text to play a malformed one. */
+export type FactoryEvent = { readonly revision: number; readonly kind: string; readonly data: unknown };
 
 export type FakeFactory = {
 	/** The origin, such as `http://127.0.0.1:41234`. */
@@ -24,10 +33,38 @@ export type FakeFactory = {
 	readonly token: string;
 	/** Every request received, in order. */
 	readonly requests: FactoryRequest[];
+	/** Every request but those for the event stream, which `otto link` holds open whenever it has a token. */
+	readonly reads: FactoryRequest[];
 	/** Answer `path` (with its query, as sent) with this from now on. */
 	set(path: string, answer: CannedAnswer): void;
+	/** Answer `path` as the factory would again (for `/v1/events`, its stream). */
+	unset(path: string): void;
+	/**
+	 * Emit an event on the stream, at the next revision (or `revision`), to every open stream. `ticket` is the ticket key
+	 * (null for a `card`); `data` overrides the whole payload. Returns its revision.
+	 */
+	emit(kind: string, ticket: string | null, options?: { data?: unknown; revision?: number }): number;
+	/** Every event emitted so far. */
+	readonly events: FactoryEvent[];
+	/** How many event streams are open (and not stalled). */
+	readonly streams: number;
+	/** Send a heartbeat comment on every open stream. */
+	heartbeat(): void;
+	/** Close every open event stream. */
+	dropStreams(): void;
+	/** Stop writing to every open event stream, leaving it open: a laptop that slept. */
+	stallStreams(): void;
 	stop(): Promise<void>;
 };
+
+/** What a ticket-bearing event carries, as the factory sends it. */
+export const eventPayload = (ticket: string | null, card: string | null = null) => ({
+	actor: null,
+	card,
+	run: null,
+	task: null,
+	ticket,
+});
 
 export const FACTORY_TOKEN = "fct_otto-test-token-0123456789abcdef";
 
@@ -211,10 +248,44 @@ export async function startFakeFactory(
 	const token = options.token ?? FACTORY_TOKEN;
 	const answers = new Map(Object.entries(options.answers ?? defaultAnswers()));
 	const requests: FactoryRequest[] = [];
+	const events: FactoryEvent[] = [];
+	const open = new Set<ServerResponse>();
+	const stalled = new Set<ServerResponse>();
+	const write = (res: ServerResponse, event: FactoryEvent) => {
+		const data = typeof event.data === "string" ? event.data : JSON.stringify(event.data);
+		res.write(`id: ${event.revision}\nevent: ${event.kind}\ndata: ${data}\n\n`);
+	};
+	const head = () => events.at(-1)?.revision ?? 0;
+	const stream = (req: { headers: IncomingHttpHeaders }, path: string, res: ServerResponse) => {
+		const query = new URL(path, "http://factory.test").searchParams;
+		const after = query.get("since") ?? req.headers["last-event-id"];
+		const since = after === undefined ? undefined : Number(after);
+		if (since !== undefined && !(Number.isSafeInteger(since) && since >= 0)) {
+			const answer = problem(400, "validation_error", "The request is invalid.");
+			res.writeHead(400, { "content-type": "application/problem+json" });
+			return res.end(JSON.stringify(answer.body));
+		}
+		res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+		res.write(`: from revision ${since ?? head()}\n\n`);
+		if (since !== undefined) for (const event of events) if (event.revision > since) write(res, event);
+		open.add(res);
+		res.on("close", () => {
+			open.delete(res);
+			stalled.delete(res);
+		});
+	};
 	const server = createServer((req, res) => {
 		const path = req.url ?? "/";
 		requests.push({ method: req.method ?? "", path, headers: req.headers });
 		req.resume();
+		if (
+			req.method === "GET" &&
+			req.headers.authorization === `Bearer ${token}` &&
+			/^\/v1\/events(?:\?|$)/.test(path) &&
+			!answers.has(path)
+		) {
+			return stream(req, path, res);
+		}
 		const answer =
 			req.headers.authorization !== `Bearer ${token}`
 				? problem(401, "unauthorized", "A valid bearer token is required.")
@@ -227,6 +298,11 @@ export async function startFakeFactory(
 								? { body: { items: [], nextCursor: null } }
 								: problem(404, "not_found", "Not found.")));
 		const respond = () => {
+			if (answer.destroy) return void res.socket?.destroy();
+			if (answer.hang) {
+				res.writeHead(answer.status ?? 200, { "content-type": "application/json", ...answer.headers });
+				return void res.flushHeaders();
+			}
 			res.writeHead(answer.status ?? 200, { "content-type": "application/json", ...answer.headers });
 			res.end(answer.body === undefined ? "" : JSON.stringify(answer.body));
 		};
@@ -239,11 +315,76 @@ export async function startFakeFactory(
 		url: `http://127.0.0.1:${port}`,
 		token,
 		requests,
+		get reads() {
+			return requests.filter(({ path }) => !/^\/v1\/events(?:\?|$)/.test(path));
+		},
 		set: (path, answer) => void answers.set(path, answer),
+		unset: (path) => void answers.delete(path),
+		emit: (kind, ticket, emitted = {}) => {
+			const event = {
+				revision: emitted.revision ?? head() + 1,
+				kind,
+				data: emitted.data ?? eventPayload(ticket, kind === "card" ? `card for ${ticket ?? "a ticket"}` : null),
+			};
+			events.push(event);
+			for (const res of open) if (!stalled.has(res)) write(res, event);
+			return event.revision;
+		},
+		events,
+		get streams() {
+			return [...open].filter((res) => !stalled.has(res)).length;
+		},
+		heartbeat: () => {
+			for (const res of open) if (!stalled.has(res)) res.write(": keep-alive\n\n");
+		},
+		dropStreams: () => {
+			for (const res of open) res.destroy();
+		},
+		stallStreams: () => {
+			for (const res of open) stalled.add(res);
+		},
 		stop: () =>
 			new Promise<void>((resolve) => {
 				server.close(() => resolve());
 				server.closeAllConnections();
 			}),
 	};
+}
+
+/** An attention item as the factory gives it. */
+export const attentionItem = (id: string, kind: string, status = "open") => ({
+	id,
+	kind,
+	question: `${kind} ${id}?`,
+	replies: [],
+	runId: null,
+	status,
+});
+
+/**
+ * Serve a ticket by key, as the factory does, in the given state: its detail (status, attention, `updatedAt`) and no
+ * runs. The event follower refetches it to judge an event.
+ */
+export function setTicket(
+	factory: Pick<FakeFactory, "set">,
+	key: string,
+	state: { status: string; attention?: unknown[]; updatedAt?: string; title?: string },
+): void {
+	factory.set(`/v1/tickets/${key}`, {
+		body: {
+			...pausedTicket,
+			key,
+			displayRef: "geut/otto#8",
+			title: state.title ?? `Ticket ${key}`,
+			status: state.status,
+			needsUser: state.status !== "active",
+			updatedAt: state.updatedAt ?? "2026-12-18T10:00:00.000Z",
+			attention: state.attention ?? [],
+			controllerStep: null,
+			source: null,
+			tasks: [],
+			usage: null,
+		},
+	});
+	factory.set(`/v1/tickets/${key}/runs?limit=200`, { body: { items: [], nextCursor: null } });
 }

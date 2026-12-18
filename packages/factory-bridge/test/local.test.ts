@@ -3,7 +3,9 @@ import type { Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { EventState } from "../src/event-state.ts";
 import { Factory } from "../src/factory.ts";
+import { EventFollower } from "../src/follower.ts";
 import { Journal } from "../src/journal.ts";
 import { Link } from "../src/link.ts";
 import {
@@ -15,7 +17,7 @@ import {
 	serveLocal,
 } from "../src/local.ts";
 import { Redactor } from "../src/redact.ts";
-import { startFakeFactory } from "./fake-factory.ts";
+import { setTicket, startFakeFactory } from "./fake-factory.ts";
 import { fakeSockets } from "./fake-socket.ts";
 
 const cleanup: Array<() => void> = [];
@@ -46,7 +48,7 @@ describe("otto say through the running link", () => {
 	it("says a line and gets Otto's answer", async () => {
 		const { fake, socketPath } = await serve();
 		fake.last.open();
-		fake.last.receive({ type: "welcome", protocol: 2 });
+		fake.last.receive({ type: "welcome", protocol: 3 });
 
 		const events: SayEvent[] = [];
 		const outcome = sayThroughLink({ socketPath, text: "hello", onEvent: (event) => events.push(event) });
@@ -121,5 +123,37 @@ describe("otto status with a factory", () => {
 			problem: "no factory token configured",
 		});
 		expect(fake.requests).toEqual([]);
+	});
+});
+
+describe("otto status with the factory's events", () => {
+	it("shows whether the bridge follows the events, its last revision and how many judgment events wait", async () => {
+		const fake = await startFakeFactory();
+		cleanup.push(() => void fake.stop());
+		const home = mkdtempSync(join(tmpdir(), "otto-local-"));
+		const factory = new Factory({ url: new URL(fake.url), token: fake.token });
+		const events = new EventFollower({ factory, state: new EventState(join(home, "events.json")) });
+		const { socketPath } = await serve({ factory, events });
+		expect((await linkStatus(socketPath)).events).toEqual({ status: "stopped", revision: null, waiting: 0 });
+		events.start();
+		cleanup.push(() => void events.stop());
+		await vi.waitFor(() => expect(fake.streams).toBe(1));
+		setTicket(fake, "geut-otto-8-3e8e6d10", { status: "failed" });
+		fake.emit("stop", "geut-otto-8-3e8e6d10");
+		fake.emit("card", null);
+		await vi.waitFor(async () =>
+			expect((await linkStatus(socketPath)).events).toEqual({ status: "following", revision: 2, waiting: 1 }),
+		);
+	});
+
+	it("says when the events aren't followed for want of a token", async () => {
+		const fake = await startFakeFactory();
+		cleanup.push(() => void fake.stop());
+		const home = mkdtempSync(join(tmpdir(), "otto-local-"));
+		const factory = new Factory({ url: new URL(fake.url), token: undefined });
+		const events = new EventFollower({ factory, state: new EventState(join(home, "events.json")) });
+		events.start();
+		const { socketPath } = await serve({ factory, events });
+		expect((await linkStatus(socketPath)).events).toEqual({ status: "no_token", revision: null, waiting: 0 });
 	});
 });

@@ -6,7 +6,7 @@
 // factory token keeps its own file.
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { join } from "node:path";
-import { arr, bool, compile, int, nullable, num, obj, oneOf, type Static, str } from "@earendil-works/pi-schema";
+import { arr, bool, compile, int, nullable, num, obj, oneOf, opt, type Static, str } from "@earendil-works/pi-schema";
 import {
 	type AgentBrief,
 	isoTime,
@@ -196,7 +196,7 @@ const ticketFields = {
 };
 const Ticket = obj(ticketFields, { open: true });
 const TicketPage = compile(obj({ items: arr(Ticket), nextCursor: nullable(str()) }, { open: true }));
-const Attention = obj({ kind: str(), status: str(), question: str() }, { open: true });
+const Attention = obj({ id: opt(str()), kind: str(), status: str(), question: str() }, { open: true });
 const TicketDetail = compile(obj({ ...ticketFields, attention: arr(Attention) }, { open: true }));
 const Run = obj(
 	{
@@ -253,6 +253,14 @@ export type FactoryOptions = {
 
 type Got<T> = { ok: true; data: T } | { ok: false; failure: ReadFailure };
 
+/** An attention item as the bridge itself keeps it, to tell one state of a ticket from another. Never sent to Otto. */
+export type AttentionState = { readonly id: string | undefined; readonly kind: string; readonly status: string };
+
+/** A ticket as the event follower reads it: the `ticket` read's data, and its attention items' IDs beside it. */
+export type TicketState = { readonly data: TicketData; readonly attention: readonly AttentionState[] };
+
+export type EventStream = { ok: true; body: ReadableStream<Uint8Array> } | { ok: false; failure: ReadFailure };
+
 /**
  * Otto's reads of the factory, as fixed GET routes on one origin. A read not on the allowlist, a bad parameter, or no
  * token is refused before the network.
@@ -278,6 +286,11 @@ export class Factory {
 
 	get hasToken(): boolean {
 		return this.#token !== undefined;
+	}
+
+	/** The redaction this factory's projections are checked against: at least its own token. */
+	get redact(): (text: string) => string {
+		return this.#redact;
 	}
 
 	/**
@@ -324,6 +337,54 @@ export class Factory {
 		return got.ok ? { ok: true, data: { name: got.data.name, scope: got.data.scope } } : got;
 	}
 
+	/**
+	 * A ticket by key for the event follower: the same projection as the `ticket` read, with the attention items' IDs,
+	 * under the same deadline. Refuses anything but a ticket key before the network.
+	 */
+	async ticketState(key: string, signal?: AbortSignal): Promise<Got<TicketState>> {
+		if (!isTicketKey(key)) return refused("ticket must be a ticket key (<slug>-<hash8>)");
+		const deadline = AbortSignal.timeout(this.#timeoutMs);
+		return this.#ticketState(key, signal === undefined ? deadline : AbortSignal.any([deadline, signal]));
+	}
+
+	/**
+	 * Open the factory's event stream (`GET /v1/events`), after `revision` when there is one. `signal` ends it. Opening
+	 * it (its headers, or the whole of an error answer) must take at most `openWithinMs`; the stream itself is
+	 * long-lived, so its body has no deadline here, and the caller watches it for silence.
+	 */
+	async events(
+		revision: number | undefined,
+		signal: AbortSignal,
+		openWithinMs = this.#timeoutMs,
+	): Promise<EventStream> {
+		const route = revision === undefined ? "/v1/events" : `/v1/events?${new URLSearchParams({ since: `${revision}` })}`;
+		const opening = new AbortController();
+		const timer = setTimeout(() => opening.abort(), openWithinMs);
+		try {
+			const sent = await this.#send(route, "text/event-stream", AbortSignal.any([signal, opening.signal]));
+			if (!sent.ok) return sent;
+			const response = sent.data;
+			if (response.status < 200 || response.status >= 300) {
+				let body: string;
+				try {
+					body = await response.text();
+				} catch {
+					return unreachable(opening.signal.aborted ? TOO_LATE : "the factory's answer broke off");
+				}
+				return { ok: false, failure: problemOf(response.status, body) };
+			}
+			const type = response.headers.get("content-type") ?? "";
+			if (response.body === null || !type.toLowerCase().startsWith("text/event-stream")) {
+				void response.body?.cancel().catch(() => {});
+				return { ok: false, failure: { kind: "factory_error", type: "unexpected_response", status: response.status } };
+			}
+			return { ok: true, body: response.body };
+		} finally {
+			// Opened (or failed): from here on only `signal` ends the stream.
+			clearTimeout(timer);
+		}
+	}
+
 	async #status(deadline: AbortSignal): Promise<ReadResult> {
 		const [tickets, agents] = await Promise.all([
 			this.#get("/v1/tickets?status=open", TicketPage.check, deadline),
@@ -350,6 +411,11 @@ export class Factory {
 	}
 
 	async #ticket(key: string, deadline: AbortSignal): Promise<ReadResult> {
+		const got = await this.#ticketState(key, deadline);
+		return got.ok ? { ok: true, data: got.data.data } : got;
+	}
+
+	async #ticketState(key: string, deadline: AbortSignal): Promise<Got<TicketState>> {
 		const route = `/v1/tickets/${encodeURIComponent(key)}`;
 		const [detail, runs] = await Promise.all([
 			this.#get(route, TicketDetail.check, deadline),
@@ -365,7 +431,8 @@ export class Factory {
 			moreRuns: runs.data.runs.length > latest.length,
 			newerRuns: runs.data.newerRuns,
 		};
-		return { ok: true, data };
+		const attention = detail.data.attention.map(({ id, kind, status }) => ({ id, kind, status }));
+		return { ok: true, data: { data, attention } };
 	}
 
 	/**
@@ -397,6 +464,30 @@ export class Factory {
 
 	/** GET one fixed route on the factory's origin, with the token, following no redirect, by `deadline`. */
 	async #get<T>(route: string, check: (value: unknown) => value is T, deadline: AbortSignal): Promise<Got<T>> {
+		const sent = await this.#send(route, "application/json", deadline);
+		if (!sent.ok) return sent;
+		const response = sent.data;
+		let body: string;
+		try {
+			body = await response.text();
+		} catch {
+			return unreachable(deadline.aborted ? TOO_LATE : "the factory's answer broke off");
+		}
+		if (response.status < 200 || response.status >= 300) {
+			return { ok: false, failure: problemOf(response.status, body) };
+		}
+		const data = parseJson(body, check);
+		if (data === undefined) {
+			return { ok: false, failure: { kind: "factory_error", type: "unexpected_response", status: response.status } };
+		}
+		return { ok: true, data };
+	}
+
+	/**
+	 * Send a GET for one fixed route on the factory's origin, with the token only in `Authorization`, following no
+	 * redirect, straight to a loopback address over plaintext. Every request to the factory goes through here.
+	 */
+	async #send(route: string, accept: string, deadline: AbortSignal): Promise<Got<Response>> {
 		const token = this.#token;
 		if (token === undefined) return refused(`no factory token configured. ${MAKE_A_TOKEN}`);
 		if (deadline.aborted) return unreachable(TOO_LATE);
@@ -411,7 +502,7 @@ export class Factory {
 		try {
 			const init: RequestInit & { dispatcher?: Dispatcher } = {
 				method: "GET",
-				headers: { authorization: `Bearer ${token}`, accept: "application/json" },
+				headers: { authorization: `Bearer ${token}`, accept },
 				redirect: "manual",
 				signal: deadline,
 				...(url.protocol === "http:" ? { dispatcher: directAgent() } : {}),
@@ -420,25 +511,17 @@ export class Factory {
 		} catch {
 			return unreachable(deadline.aborted ? TOO_LATE : "can't connect to the factory");
 		}
-		let body: string;
-		try {
-			body = await response.text();
-		} catch {
-			return unreachable(deadline.aborted ? TOO_LATE : "the factory's answer broke off");
-		}
-		if (response.status < 200 || response.status >= 300) {
-			const problem = parseJson(body, Problem.check);
-			if (problem !== undefined && PROBLEM_TYPE.test(problem.type)) {
-				return { ok: false, failure: { kind: "factory_error", type: problem.type, status: problem.status } };
-			}
-			return { ok: false, failure: { kind: "factory_error", type: "unexpected_response", status: response.status } };
-		}
-		const data = parseJson(body, check);
-		if (data === undefined) {
-			return { ok: false, failure: { kind: "factory_error", type: "unexpected_response", status: response.status } };
-		}
-		return { ok: true, data };
+		return { ok: true, data: response };
 	}
+}
+
+/** A failed answer as a failure: only the problem's `type` and `status`, when it looks like one. */
+function problemOf(status: number, body: string): ReadFailure {
+	const problem = parseJson(body, Problem.check);
+	if (problem !== undefined && PROBLEM_TYPE.test(problem.type)) {
+		return { kind: "factory_error", type: problem.type, status: problem.status };
+	}
+	return { kind: "factory_error", type: "unexpected_response", status };
 }
 
 const TOO_LATE = "the factory didn't answer in time";

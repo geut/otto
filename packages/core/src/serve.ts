@@ -11,6 +11,7 @@ import {
 	type Conversation as Transcript,
 } from "@earendil-works/pi-durable";
 import { Conversation, OttoHost, type OttoPrincipal } from "./conversation.ts";
+import { isInputEntry, judgmentHeadlineOf, posted } from "./judgment.ts";
 import { labelled, type ReadSource, readSources } from "./snapshot.ts";
 
 /** How many of the newest entries the served Conversation holds at least (the view's window). */
@@ -41,31 +42,57 @@ const timeOf = (message: unknown) => {
 };
 
 /**
- * Where the reads behind each of Otto's lines came from (by its entry), and those of the answer being written (after
- * the newest entry, `liveAfter`). Read from storage, not from the view's window, which can start mid-run: a line or an
- * answer shows only once its reads are known, so none shows without its label.
+ * What a line of Otto's (or the answer being written) carries from its run: where the reads behind it came from, and,
+ * for the first words of a run that answers a judgment event, the post's headline (the ticket and what happened).
+ */
+type Origin = { readonly sources: readonly ReadSource[]; readonly headline?: string; readonly judgment?: true };
+
+/**
+ * Where each of Otto's lines comes from (by its entry), and the answer being written (after the newest entry,
+ * `live.after`). Read from storage, not from the view's window, which can start mid-run: a line or an answer shows
+ * only once its origin is known, so none shows without its label or headline.
  */
 type Provenance = {
-	readonly lines: ReadonlyMap<EntryId, readonly ReadSource[]>;
-	readonly live?: { readonly after: EntryId | undefined; readonly sources: readonly ReadSource[] };
+	readonly lines: ReadonlyMap<EntryId, Origin>;
+	readonly live?: { readonly after: EntryId | undefined } & Origin;
 };
 
-/** Where the read tools' results of the run that `upTo` is in came from, up to `upTo`, from the owner's line on. */
-async function runSources(conversation: Transcript, upTo: EntryId, context: Context): Promise<ReadSource[]> {
+/**
+ * Where the read tools' results of the run that `upTo` is in came from, up to `upTo`, from its input on (the owner's
+ * line, or a judgment event); and the judgment event's headline when the run answers one and Otto said nothing in it
+ * before (`upTo` itself aside when `own`: it is the line being labelled).
+ */
+async function runOrigin(conversation: Transcript, upTo: EntryId, own: boolean, context: Context): Promise<Origin> {
 	let sources: ReadSource[] = [];
+	let spoke = false;
 	let cursor: Cursor | undefined;
 	do {
 		const page = await conversation.entries({ maxEntryId: upTo, order: "descending" }, 100, cursor, context);
 		for (const entry of page.items) {
-			if (entry.kind === "pi.user") return sources;
+			if (isInputEntry(entry)) {
+				const headline = judgmentHeadlineOf(entry);
+				if (headline === undefined) return { sources };
+				// The run answers a judgment event: grounded in its ticket, whatever its reads found.
+				return spoke ? { sources, judgment: true } : { sources, headline, judgment: true };
+			}
+			if (!(own && entry.id === upTo) && isOttoLine(entry)) spoke = true;
 			sources = [...readSources(entry), ...sources];
 		}
 		cursor = page.next;
 	} while (cursor !== undefined);
-	return sources;
+	return { sources };
 }
 
-/** Otto's line for an entry, labelled from its reads; undefined for an entry that is no line, or whose reads aren't known yet. */
+/** A line's text with its Snapshot label; a judgment event's run keeps its words, grounded in the event's ticket. */
+const labelledFor = (origin: Origin, text: string, now: number) =>
+	labelled(text, origin.sources, now, { grounded: origin.judgment === true });
+
+const isOttoLine = (entry: EntryRecord) => entry.kind === "pi.assistant" && textOf(entry.model?.[0]?.content) !== "";
+
+/**
+ * The line for an entry: the owner's, or Otto's labelled from its reads (and headed, for a judgment event's post);
+ * undefined for an entry that is no line (a judgment event included), or whose origin isn't known yet.
+ */
 function lineOf(entry: EntryRecord, provenance: Provenance): Line | undefined {
 	const who = entry.kind === "pi.user" ? "owner" : entry.kind === "pi.assistant" ? "otto" : undefined;
 	const message = entry.model?.[0];
@@ -74,14 +101,14 @@ function lineOf(entry: EntryRecord, provenance: Provenance): Line | undefined {
 	if (who === "owner") return { id: String(entry.id), who, text };
 	// A turn that only calls tools (`factory_status`, say) has no words for the owner: its answer is the next turn.
 	if (text === "") return undefined;
-	const sources = provenance.lines.get(entry.id);
-	if (sources === undefined) return undefined;
-	return { id: String(entry.id), who, text: labelled(text, sources, timeOf(message) ?? Date.now()) };
+	const origin = provenance.lines.get(entry.id);
+	if (origin === undefined) return undefined;
+	const shown = posted(origin.headline, labelledFor(origin, text, timeOf(message) ?? Date.now()));
+	return { id: String(entry.id), who, text: shown };
 }
 
 /** Otto's lines among the entries: those answering in words. */
-const ottoLines = (view: ConversationView) =>
-	view.entries.filter((entry) => entry.kind === "pi.assistant" && textOf(entry.model?.[0]?.content) !== "");
+const ottoLines = (view: ConversationView) => view.entries.filter(isOttoLine);
 
 type Live = { run?: unknown; generation?: { message?: { content?: unknown; timestamp?: unknown } } };
 
@@ -107,14 +134,15 @@ export async function serveConversation(options: ServeOptions, context: Context)
 				if (missing.length === 0 && !stale && (running || known.live === undefined)) return;
 				const conversation = await harness.conversation(ROOT_CONVERSATION_ID, ctx);
 				if (conversation === undefined) return;
-				const lines = new Map<EntryId, readonly ReadSource[]>();
+				const lines = new Map<EntryId, Origin>();
 				// Only the lines in the window are kept.
 				for (const entry of ottoLines(v)) {
-					const sources = known.lines.get(entry.id) ?? (await runSources(conversation, entry.id, ctx));
-					lines.set(entry.id, sources);
+					const origin = known.lines.get(entry.id) ?? (await runOrigin(conversation, entry.id, true, ctx));
+					lines.set(entry.id, origin);
 				}
-				const sources = running && newest !== undefined ? await runSources(conversation, newest, ctx) : [];
-				provenance.set({ lines, ...(running ? { live: { after: newest, sources } } : {}) });
+				const origin: Origin =
+					running && newest !== undefined ? await runOrigin(conversation, newest, false, ctx) : { sources: [] };
+				provenance.set({ lines, ...(running ? { live: { after: newest, ...origin } } : {}) });
 			});
 			return {
 				entries: self.derive([view, provenance], ([v, p]) => v.entries.flatMap((entry) => lineOf(entry, p) ?? [])),
@@ -126,7 +154,7 @@ export async function serveConversation(options: ServeOptions, context: Context)
 					const text = textOf(message?.content);
 					if (text === "" || live(v).run === undefined) return text;
 					if (p.live === undefined || p.live.after !== v.entries.at(-1)?.id) return "";
-					return labelled(text, p.live.sources, timeOf(message) ?? Date.now());
+					return posted(p.live.headline, labelledFor(p.live, text, timeOf(message) ?? Date.now()));
 				}),
 				say: async ({ text, waitForAnswer }, ctx) => {
 					await say(text, waitForAnswer ?? false, ctx);

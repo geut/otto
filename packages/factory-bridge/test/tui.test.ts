@@ -729,6 +729,38 @@ describe("the TUI's screen", () => {
 		expect(live.at(-1)).toBe("     ticket 29 is in work right now");
 	});
 
+	it("keeps a judgment post's headline and Snapshot label in view with its text in a short pane", () => {
+		const headline = '[Ticket geut/otto#9 an agent asks a question: "USD or tokens?".]';
+		const label =
+			"[Not live: the factory can't be reached, so this answer is from Otto's Snapshot (ticket geut/otto#9 as of 11:02 UTC (3 hours ago)).]";
+		const post = `${headline}\n${label}\n${Array.from({ length: 20 }, (_, i) => `suggestion ${i}: answer it`).join("\n")}`;
+		for (const input of [
+			{ ...base, entries: [{ id: "1", who: "otto" as const, text: post }] },
+			{ ...base, answering: true, answer: post },
+		]) {
+			// Room for the headline and the label whole, then the newest text.
+			const roomy = screen(input, { columns: 200, rows: 7 }).slice(2, -1);
+			expect(roomy).toEqual([
+				`otto ${headline}`,
+				`     ${label}`,
+				"     suggestion 18: answer it",
+				"     suggestion 19: answer it",
+			]);
+			// Too short for the label whole: the headline and the label compacted to its age, then the newest text.
+			const short = screen(input, { columns: 80, rows: 6 }).slice(2, -1);
+			expect(short).toEqual([
+				`otto ${headline}`,
+				"     [Not live; Snapshot as of 11:02 UTC (3 hours ago)]",
+				"     suggestion 19: answer it",
+			]);
+			// Never any of the suggestion without the label.
+			for (const rows of [4, 5, 6, 8, 10]) {
+				const drawn = screen(input, { columns: 80, rows }).slice(2, -1).join("\n");
+				if (drawn.includes("suggestion")) expect(drawn).toMatch(/Not live/);
+			}
+		}
+	});
+
 	it("keeps a newer reply in view below an older Snapshot answer it cuts", () => {
 		const label =
 			"[Not live: the factory can't be reached, so this answer is from Otto's Snapshot (the factory's status as of " +

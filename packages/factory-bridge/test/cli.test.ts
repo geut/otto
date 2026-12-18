@@ -143,12 +143,13 @@ describe("otto link and the factory token", () => {
 
 			const { stdout } = (await otto(env, "status")) as { stdout: string };
 			expect(stdout).toContain(`factory ${factory.url} as otto (scope read)`);
+			expect(stdout).toMatch(/^events following, last revision 0, 0 judgment events wait$/m);
 
 			// Every factory request was a GET to a fixed read route, with the token as a bearer.
 			expect(factory.requests.length).toBeGreaterThan(0);
 			for (const request of factory.requests) {
 				expect(request.method).toBe("GET");
-				expect(["/v1/tickets?status=open", "/v1/agents", "/v1/me"]).toContain(request.path);
+				expect(["/v1/tickets?status=open", "/v1/agents", "/v1/me", "/v1/events"]).toContain(request.path);
 				expect(request.headers.authorization).toBe(`Bearer ${FACTORY_TOKEN}`);
 			}
 			// The token went nowhere else: not over the link, not in its upgrade, not in a log line or the status.

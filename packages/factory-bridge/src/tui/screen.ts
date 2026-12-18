@@ -1,7 +1,7 @@
 // What the TUI draws, as lines: Otto's Conversation (its newest lines that fit), the answer streaming in, and the
 // prompt. Pure, so it is tested without a terminal.
 
-import { SNAPSHOT_LABEL } from "@otto/core/conversation";
+import { JUDGMENT_HEADLINE, SNAPSHOT_LABEL } from "@otto/core/conversation";
 import stringWidth from "string-width";
 
 export type ScreenLine = { readonly id: string; readonly who: "owner" | "otto"; readonly text: string };
@@ -106,17 +106,22 @@ function compactLabel(label: string): string {
 }
 
 /**
- * One said line's rows, and the rows of its Snapshot label (its first line, when an Otto line has one): what isn't
- * live and how old it is, which stays in view with any of the line's text.
+ * One said line's rows, and the rows of its Snapshot label (its first line, when an Otto line has one, or its second
+ * after a judgment event's headline): what isn't live and how old it is, which stays in view with any of the line's
+ * text. A headline before the label stays with it, whole or compacted.
  */
 function block(line: ScreenLine, width: number): Block {
 	const rows = said(line.who, line.text, width);
-	const first = line.text.split("\n", 1)[0] ?? "";
-	if (line.who !== "otto" || !SNAPSHOT_LABEL.test(first)) return { rows, label: 0 };
+	if (line.who !== "otto") return { rows, label: 0 };
+	const [first = "", second = ""] = line.text.split("\n", 2);
+	const headed = JUDGMENT_HEADLINE.test(first) && SNAPSHOT_LABEL.test(second);
+	const label = headed ? second : first;
+	if (!SNAPSHOT_LABEL.test(label)) return { rows, label: 0 };
+	const head = headed ? `${first}\n${label}` : label;
 	return {
 		rows,
-		label: Math.min(said("otto", first, width).length, rows.length - 1),
-		compact: said("otto", compactLabel(first), width),
+		label: Math.min(said("otto", head, width).length, rows.length - 1),
+		compact: said("otto", headed ? `${first}\n${compactLabel(label)}` : compactLabel(label), width),
 	};
 }
 

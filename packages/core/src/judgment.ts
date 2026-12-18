@@ -1,0 +1,77 @@
+// A judgment event in Otto's Conversation: the entry it is admitted as, what the model is told about it, and the line
+// Otto's post about it starts with, whatever the model writes.
+import type { EntryRecord } from "@earendil-works/pi-durable";
+import { ticketText } from "./factory.ts";
+import type { JudgmentEvent, JudgmentKind, TicketData } from "./protocol.ts";
+
+/** The entry kind a judgment event is placed as: an input the model answers, and no owner line. */
+export const JUDGMENT_ENTRY = "otto.judgment";
+
+/** The request ID a judgment event is admitted under: by its revision, so a resend finds the same submission. */
+export const judgmentRequestId = (revision: number) => `judgment:${revision}`;
+
+/** Factory text, quoted on one line: a reader sees where it starts and ends, whatever it says. */
+const quoted = (text: string) => JSON.stringify(text);
+
+const open = (data: TicketData, kind: string) =>
+	data.attention.find((item) => item.kind === kind && item.status === "open")?.question;
+
+/** What happened, in words, with the open question or the status reason. */
+function happened(kind: JudgmentKind, data: TicketData): string {
+	const reason = data.ticket.statusReason ?? undefined;
+	const why = (text: string | undefined) => (text === undefined ? "" : `: ${quoted(text)}`);
+	switch (kind) {
+		case "question":
+			return `an agent asks a question${why(open(data, "agent_question") ?? reason)}`;
+		case "limit":
+			return `reached a limit${why(open(data, "policy_limit") ?? reason)}`;
+		case "handoff":
+			return `is ready for handoff${why(open(data, "manual_approval") ?? reason)}`;
+		case "failure":
+			return `failed (status ${data.ticket.status})${why(reason)}`;
+		default: {
+			const _exhaustive: never = kind;
+			return _exhaustive;
+		}
+	}
+}
+
+/** The ticket by its `owner/repo#n` ref, else its key. */
+const ticketName = (event: Pick<JudgmentEvent, "ticket" | "data">) => event.data.ticket.displayRef ?? event.ticket;
+
+/**
+ * The line Otto's post about a judgment event starts with: the ticket and what happened. One line; fixed when the event
+ * is admitted.
+ */
+export function judgmentHeadline(event: Pick<JudgmentEvent, "ticket" | "kind" | "data">): string {
+	return `[Ticket ${ticketName(event)} ${happened(event.kind, event.data)}.]`;
+}
+
+/** What the model is told: the event, the ticket as quoted factory data, and what to answer. */
+export function judgmentPrompt(event: JudgmentEvent): string {
+	return [
+		`A judgment event from the factory on ticket ${ticketName(event)}: ${event.kind}.`,
+		`What happened: the ticket ${happened(event.kind, event.data)}.`,
+		ticketText(event.data),
+		"The owner hasn't asked anything: Otto tells them. Say in a sentence or two what happened, and suggest what the " +
+			"owner could do next. You may read more with your factory tools. Otto's post already starts with the ticket and " +
+			"what happened, so don't repeat it as a heading.",
+	].join("\n");
+}
+
+/** The data a judgment entry keeps: the event's identity, and the post's headline. */
+export type JudgmentEntryData = { revision: number; ticket: string; kind: JudgmentKind; headline: string };
+
+/** The headline of a judgment entry, or undefined for any other entry. */
+export function judgmentHeadlineOf(entry: EntryRecord): string | undefined {
+	if (entry.kind !== JUDGMENT_ENTRY) return undefined;
+	const headline = (entry.data as { headline?: unknown } | undefined)?.headline;
+	return typeof headline === "string" ? headline : undefined;
+}
+
+/** Whether an entry starts a run: the owner's line, or a judgment event. */
+export const isInputEntry = (entry: EntryRecord) => entry.kind === "pi.user" || entry.kind === JUDGMENT_ENTRY;
+
+/** Otto's post as the owner sees it: the headline first, then what the model wrote (already labelled). */
+export const posted = (headline: string | undefined, text: string) =>
+	headline === undefined ? text : `${headline}\n${text}`;

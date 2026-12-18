@@ -24,7 +24,7 @@ import {
 	unsafe,
 } from "@earendil-works/pi-schema";
 
-export const PROTOCOL_VERSION = 2;
+export const PROTOCOL_VERSION = 3;
 
 /** The ID the bridge gives a say. Made only by {@link toSayId}, {@link newSayId} or a checked message. */
 export type SayId = string & { readonly __brand: "SayId" };
@@ -167,9 +167,39 @@ export const READ_NAMES = ["status", "ticket", "stats"] as const;
 export const ReadName = oneOf(READ_NAMES);
 export type ReadName = Static<typeof ReadName>;
 
+/** What a judgment event asks of the owner: an agent's question, a failure, a limit reached, or a handoff. */
+export const JUDGMENT_KINDS = ["question", "failure", "limit", "handoff"] as const;
+export const JudgmentKind = oneOf(JUDGMENT_KINDS);
+export type JudgmentKind = Static<typeof JudgmentKind>;
+
+/**
+ * A judgment event as the bridge sends it: the event stream's revision (its identity: Otto admits it once by it), the
+ * ticket's key, what happened, the ticket as the bridge read it to judge it (the `ticket` read's projection), and when
+ * it read it (epoch milliseconds): an event delivered hours later is as old as that read.
+ */
+const judgmentFields = {
+	revision: int({ minimum: 0 }),
+	ticket: str({ minLength: 1 }),
+	kind: JudgmentKind,
+	data: TicketData,
+	readAt: int({ minimum: 0 }),
+};
+export const JudgmentEvent = obj(judgmentFields);
+export type JudgmentEvent = Static<typeof JudgmentEvent>;
+const judgmentEvent = compile(JudgmentEvent);
+
+export const isJudgmentEvent = (value: unknown): value is JudgmentEvent => judgmentEvent.check(value);
+
 const Hello = obj({ type: lit("hello"), protocol: int() });
+/** A judgment event, sent once it is recorded and again after each welcome until Otto acknowledges it. */
+const Judgment = obj({ type: lit("judgment"), ...judgmentFields });
 const Say = obj({ type: lit("say"), sayId: SayId, text: str({ minLength: 1 }) });
 const ReadResultMessage = obj({ type: lit("read_result"), requestId: RequestId, result: ReadResult });
+/**
+ * The factory's status, as the `status` read gives it, sent after routine events (at most once a minute): Otto writes
+ * it into its Snapshot, stamped with its own clock, with no model run and no answer.
+ */
+const StatusUpdate = obj({ type: lit("status"), data: StatusData });
 
 const Welcome = obj({ type: lit("welcome"), protocol: int() });
 const Answer = obj({ type: lit("answer"), sayId: SayId, text: str() });
@@ -183,9 +213,12 @@ const Refused = obj({ type: lit("refused"), reason: str() });
  */
 const Read = obj({ type: lit("read"), requestId: RequestId, read: str(), params: opt(unknown()) });
 
-export const BridgeMessage = union([Hello, Say, ReadResultMessage]);
+/** Otto admitted the judgment event at this revision durably: the bridge may forget it. */
+const Judged = obj({ type: lit("judged"), revision: int({ minimum: 0 }) });
+
+export const BridgeMessage = union([Hello, Say, ReadResultMessage, Judgment, StatusUpdate]);
 export type BridgeMessage = Static<typeof BridgeMessage>;
-export const OttoMessage = union([Welcome, Answer, Unanswered, Refused, Read]);
+export const OttoMessage = union([Welcome, Answer, Unanswered, Refused, Read, Judged]);
 export type OttoMessage = Static<typeof OttoMessage>;
 
 const bridgeMessage = compile(BridgeMessage);

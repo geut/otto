@@ -1,5 +1,6 @@
 import {
 	encode,
+	type JudgmentEvent,
 	messageOutcome,
 	newSayId,
 	type OttoMessage,
@@ -8,6 +9,7 @@ import {
 	type ReadResult,
 	type SayId,
 	type SayOutcome,
+	type StatusData,
 } from "@otto/core/protocol";
 import { Agent } from "undici";
 import { websocketScheme } from "./config.ts";
@@ -66,9 +68,19 @@ const nodeSocket: SocketFactory = (url, headers) => {
 /** Makes one of Otto's reads. Never throws. */
 export type Reader = (name: string, params: unknown) => Promise<ReadResult>;
 
+/** The judgment events waiting for Otto's acknowledgment: the event follower's state keeps them. */
+export interface JudgmentQueue {
+	/** The judgment events waiting, oldest first. */
+	pending(): readonly JudgmentEvent[];
+	/** Otto acknowledged the one at `revision`: forget it. May throw when it can't be written. */
+	delivered(revision: number): void;
+}
+
 export type LinkOptions = {
 	readonly url: string;
 	readonly journal: Journal;
+	/** Judgment events to deliver: each is sent after every welcome until Otto acknowledges it. */
+	readonly judgments?: JudgmentQueue;
 	readonly headers?: Record<string, string>;
 	readonly log?: (line: string) => void;
 	/** Answers Otto's `read` messages. Without one, every read is refused. */
@@ -101,8 +113,8 @@ export type LinkOptions = {
  * has is the same answer.
  */
 export class Link {
-	readonly #options: Required<Omit<LinkOptions, "headers" | "onStatus" | "holdsSecret">> &
-		Pick<LinkOptions, "onStatus">;
+	readonly #options: Required<Omit<LinkOptions, "headers" | "onStatus" | "holdsSecret" | "judgments">> &
+		Pick<LinkOptions, "onStatus" | "judgments">;
 	readonly #headers: Record<string, string>;
 	readonly #shownUrl: string;
 	/** Whether a URL holds the factory token, as is or once a client reads it. Such a URL is never dialled. */
@@ -204,6 +216,29 @@ export class Link {
 		return { sayId, outcome, forget: () => this.#waiters.get(sayId)?.delete(resolve) };
 	}
 
+	/**
+	 * Send a judgment event the follower just recorded, if Otto is linked now. Otherwise it waits in the queue, and goes
+	 * after the next welcome.
+	 */
+	judgment(event: JudgmentEvent): void {
+		if (this.#status === "online") this.#sendJudgment(event);
+	}
+
+	/**
+	 * Send the factory's status for Otto's Snapshot, if Otto is linked now. Whether it went: offline, it is dropped (the
+	 * next routine event sends a newer one).
+	 */
+	statusUpdate(data: StatusData): boolean {
+		if (this.#status !== "online") return false;
+		this.#send({ type: "status", data });
+		return true;
+	}
+
+	#sendJudgment({ revision, ticket, kind, data, readAt }: JudgmentEvent): void {
+		// Only the event's fields: whatever else the queue keeps with it (its identity) stays on the bridge.
+		this.#send({ type: "judgment", revision, ticket, kind, data, readAt });
+	}
+
 	#connect(): void {
 		this.#setStatus("connecting");
 		const url = this.#options.url;
@@ -272,8 +307,19 @@ export class Link {
 				const pending = this.#options.journal.pending();
 				if (pending.length > 0) this.#options.log(`sending ${pending.length} unanswered say(s) again`);
 				for (const { sayId, text } of pending) this.#send({ type: "say", sayId, text });
+				const judgments = this.#options.judgments?.pending() ?? [];
+				if (judgments.length > 0) this.#options.log(`sending ${judgments.length} judgment event(s) to Otto`);
+				for (const event of judgments) this.#sendJudgment(event);
 				return;
 			}
+			case "judged":
+				try {
+					this.#options.judgments?.delivered(message.revision);
+				} catch (error) {
+					// Still delivered: sent again later, Otto finds the same submission and acknowledges it again.
+					this.#options.log(error instanceof Error ? error.message : "the event state can't be written");
+				}
+				return;
 			case "answer":
 			case "unanswered":
 				this.#settle(message.sayId, messageOutcome(message));

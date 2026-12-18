@@ -413,6 +413,18 @@ describe("the Snapshot", () => {
 		expect(withTicket(withTicket([], older), newer)).toEqual([newer]);
 	});
 
+	it("keeps the newest reads by when they were read, whatever order they arrive in", () => {
+		const full = Array.from({ length: SNAPSHOT_TICKETS }, (_, n) => ({ at: 100 + n, data: ticketOf(n + 1) }));
+		let tickets = full.reduce((kept, read) => withTicket(kept, read), [] as ReturnType<typeof withTicket>);
+		// A read older than all of them, of another ticket, arriving last (a delayed judgment event): nothing changes.
+		expect(withTicket(tickets, { at: 50, data: ticketOf(42) })).toEqual(tickets);
+		// Older than some: it takes the oldest one's place.
+		tickets = withTicket(tickets, { at: 103.5, data: ticketOf(42) });
+		expect(tickets.map(({ at }) => at)).toEqual([109, 108, 107, 106, 105, 104, 103.5, 103, 102, 101]);
+		// Older details of a ticket kept don't replace its newer ones.
+		expect(withTicket(tickets, { at: 1, data: { ...ticketOf(5), moreRuns: true } })).toEqual(tickets);
+	});
+
 	it("survives Otto being reopened on its SQLite storage", async () => {
 		const file = join(mkdtempSync(join(tmpdir(), "otto-core-")), "otto.sqlite");
 		const { state, reads } = factory();

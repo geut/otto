@@ -79,12 +79,20 @@ export function readSources(entry: EntryRecord): ReadSource[] {
  * A reply's text as the owner sees it, in `otto say` and in the TUI alike: with the Snapshot label first when a read
  * behind it came from the Snapshot (see {@link snapshotLabel}), else as the model wrote it. A reply whose every read
  * found the factory unreachable and no Snapshot has no factory state to tell: whatever the model wrote stands for state
- * nobody read, so the reply is the label and why each read failed, not the model's words.
+ * nobody read, so the reply is the label and why each read failed, not the model's words, unless the reply is
+ * `grounded` in facts it was given.
  */
-export function labelled(text: string, sources: readonly ReadSource[], now: number): string {
+export function labelled(
+	text: string,
+	sources: readonly ReadSource[],
+	now: number,
+	options: { grounded?: boolean } = {},
+): string {
 	const label = snapshotLabel(sources, now);
 	if (label === undefined) return text;
-	if (sources.every((read) => read.source === "none")) {
+	// A reply `grounded` in facts it was given (a judgment event's ticket) has something behind its words even when no
+	// read found anything: it keeps them, under the label.
+	if (!options.grounded && sources.every((read) => read.source === "none")) {
 		return [label, ...new Set(sources.flatMap((read) => (read.source === "none" ? [read.detail] : [])))].join("\n");
 	}
 	return `${label}\n${text}`;
@@ -109,12 +117,19 @@ export const Snapshot = defineDoc<SnapshotValue & JsonObject>({
 	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 20,
 });
 
-/** Put a ticket's details first, dropping its older details and any past the bound. */
+/**
+ * Keep a ticket's details, replacing its older ones: the newest reads first, by when each was read (not when it
+ * arrived), up to the bound. Details older than the ticket's details kept already, or than every one of a full
+ * Snapshot, change nothing.
+ */
 export function withTicket(tickets: ReadonlyArray<Stamped<TicketData>>, ticket: Stamped<TicketData>) {
-	return [ticket, ...tickets.filter((other) => other.data.ticket.key !== ticket.data.ticket.key)].slice(
-		0,
-		SNAPSHOT_TICKETS,
-	);
+	const key = ticket.data.ticket.key;
+	const known = tickets.find((other) => other.data.ticket.key === key);
+	if (known !== undefined && known.at > ticket.at) return [...tickets];
+	// Stable: of two reads at the same time, the one kept last comes first.
+	return [ticket, ...tickets.filter((other) => other.data.ticket.key !== key)]
+		.sort((a, b) => b.at - a.at)
+		.slice(0, SNAPSHOT_TICKETS);
 }
 
 /** The details of the ticket named by its key or its `owner/repo#n` ref, if the Snapshot has them. */

@@ -3,17 +3,22 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { CREDENTIALS_FILE, resolveConfig } from "./config.ts";
+import { EventState } from "./event-state.ts";
 import { Factory, loadFactoryConfig, loadFactoryToken, MAKE_A_TOKEN, TOKEN_FILE } from "./factory.ts";
+import { EventFollower } from "./follower.ts";
 import { Journal } from "./journal.ts";
 import { Link } from "./link.ts";
 import { checkSocketPath, LinkNotRunning, linkStatus, sayThroughLink, serveLocal } from "./local.ts";
 import { displayUrl, Redactor, redact, urlHoldsSecret } from "./redact.ts";
+import { ROUTINE_EVERY_MS, RoutineUpdates } from "./routine.ts";
 import { ensureTuiNode } from "./tui/node.ts";
 
 const USAGE = `Usage:
   otto link          Link this factory to Otto and keep it linked. Serves \`otto say\` on this machine.
   otto say <text>    Say a line to Otto through the running link, and print its answer.
-  otto status        Show whether the link is up, and the factory and client the bridge reads it as.
+  otto status        Show whether the link is up, the factory and client the bridge reads it as, and whether it
+                     follows the factory's events: its last revision, how many judgment events wait, and when it
+                     last sent Otto a Snapshot update.
   otto tui           Open the Conversation with Otto in this terminal. Needs Node 26.5.1 or later.
   otto tui --serve   Serve the TUI without opening it, for a Chord client with the owner token (any Node 24).
 
@@ -22,9 +27,10 @@ Environment:
                              links to Otto's Chord endpoint on the same origin (/chord).
   OTTO_ACCESS_CLIENT_ID      The bridge's Cloudflare Access service token: its client ID...
   OTTO_ACCESS_CLIENT_SECRET  ...and its secret. Set both or neither; sent on every connection, over wss:// (or ws:// to 127.0.0.1 or [::1]).
-  OTTO_HOME                  Where the bridge keeps its journal, socket, credentials, factory token and TUI data
-                             (default ~/.otto)
+  OTTO_HOME                  Where the bridge keeps its journal, event state, socket, credentials, factory token and
+                             TUI data (default ~/.otto)
   OTTO_FACTORY_URL           The factory API's origin, no path (default http://127.0.0.1:7731)
+  OTTO_ROUTINE_EVERY_MS      At most one Snapshot update to Otto after routine events this often (default 60000)
   OTTO_FACTORY_TOKEN         The bridge's read token for the factory. Or put it in $OTTO_HOME/${TOKEN_FILE}, a regular
                              file only you can read (mode 0600).
 
@@ -37,6 +43,14 @@ The token stays on this machine: the bridge sends it only as the Authorization h
 routes on OTTO_FACTORY_URL, never to Otto. Without it, says to Otto still work and factory reads are refused. Otto gets
 an allowlist of the factory's fields and no structured local paths, but the factory's free text (titles, status
 reasons, task labels) crosses as it is and may mention local paths.
+
+With the token, \`otto link\` also follows the factory's events (GET /v1/events) and reads the ticket each one names, to
+find the judgment events: an agent's question, a failure, a limit reached, a handoff. It keeps the last revision it
+handled and the judgment events waiting in $OTTO_HOME/events.json, and resumes after that revision when the stream
+drops, goes silent (the laptop slept) or \`otto link\` starts again. Each judgment event goes to Otto as soon as it is
+recorded (or once Otto can be reached), and waits there until Otto acknowledges it; Otto posts about it in the
+Conversation. Routine events wake no model: after them, at most once a minute (OTTO_ROUTINE_EVERY_MS), the bridge
+reads the factory's status and sends it to Otto for its Snapshot, while Otto is linked.
 `;
 
 const home = process.env.OTTO_HOME || join(homedir(), ".otto");
@@ -86,10 +100,15 @@ async function link(): Promise<number> {
 		log("Says to Otto still work.");
 	}
 	let reachable = true;
+	// Taken and read before anything serves or dials: a damaged state file, or another `otto link` that holds it, stops
+	// this one here, saying so, before it touches the socket.
+	const state = new EventState(join(home, "events.json"));
 	const link = new Link({
 		url: dial,
 		headers,
 		journal: new Journal(join(home, "journal.json")),
+		// Judgment events wait in the event state until Otto acknowledges them.
+		judgments: state,
 		log,
 		redact: redactor.redact,
 		holdsSecret: holdsToken,
@@ -110,18 +129,45 @@ async function link(): Promise<number> {
 	const factory = new Factory({ url: factoryConfig.url, token: factoryConfig.token, redact: link.redact });
 	// Otto's URL as it may be shown: no credentials in it.
 	const url = link.url;
-	const server = await serveLocal(link, socketPath, { factory, redact: redactor.redact, log });
+	// Routine events refresh Otto's Snapshot of the factory's status, at most once an interval.
+	const routine = new RoutineUpdates({
+		read: () => factory.read("status", undefined),
+		online: () => link.status === "online",
+		send: (data) => link.statusUpdate(data),
+		everyMs: routineEveryMs(process.env.OTTO_ROUTINE_EVERY_MS),
+		log,
+	});
+	const events = new EventFollower({
+		factory,
+		state,
+		log,
+		redact: link.redact,
+		// Sent at once while Otto is linked; otherwise after the next welcome.
+		onJudgment: (judgment) => link.judgment(judgment),
+		onRoutine: () => routine.routine(),
+	});
+	const server = await serveLocal(link, socketPath, { factory, events, routine, redact: redactor.redact, log });
 	log(`reading the factory at ${factory.url}`);
 	link.start();
+	events.start();
 	log(`connecting to ${url}${clientId ? ` with Access service token ${clientId}` : ""}`);
+	// The event state's lock goes last: until this one is done writing, a new `otto link` is refused at the lock, before
+	// it touches the socket. (Taken first, above, so only its holder ever clears a stale socket.)
 	const stop = () => {
+		routine.stop();
 		link.stop();
 		server.close();
-		process.exit(0);
+		void events.stop().finally(() => process.exit(0));
 	};
 	process.once("SIGINT", stop);
 	process.once("SIGTERM", stop);
 	return -1; // keeps running
+}
+
+/** The routine update interval: `OTTO_ROUTINE_EVERY_MS` when it is a positive whole number, else a minute. */
+function routineEveryMs(value: string | undefined): number {
+	const ms = Number(value);
+	return value !== undefined && /^[1-9][0-9]*$/.test(value) && Number.isSafeInteger(ms) ? ms : ROUTINE_EVERY_MS;
 }
 
 async function say(text: string): Promise<number> {
@@ -143,11 +189,21 @@ async function say(text: string): Promise<number> {
 }
 
 async function status(): Promise<number> {
-	const { status, url, pending, factory } = await linkStatus(socketPath);
+	const { status, url, pending, factory, events } = await linkStatus(socketPath);
 	let text = `${status} (${url}), ${pending} unanswered\n`;
 	if (factory !== undefined) {
 		const client = factory.client ? `as ${factory.client.name} (scope ${factory.client.scope})` : "";
 		text += `factory ${factory.url} ${[client, factory.problem].filter(Boolean).join(", ")}\n`;
+	}
+	if (events !== undefined) {
+		const state = events.status === "no_token" ? "not followed (no factory token)" : events.status.replace("_", " ");
+		const revision = events.revision === null ? "no revision yet" : `last revision ${events.revision}`;
+		text += `events ${state}, ${revision}, ${events.waiting} judgment ${events.waiting === 1 ? "event waits" : "events wait"}\n`;
+		// Without a factory token no routine event comes, and no Snapshot update goes.
+		const sent = events.snapshotSentAt;
+		if (events.status !== "no_token" && sent !== undefined) {
+			text += `snapshot ${sent === null ? "not updated yet" : `last updated ${new Date(sent).toISOString()}`}\n`;
+		}
 	}
 	print(process.stdout, text);
 	return status === "online" ? 0 : 1;

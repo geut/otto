@@ -90,7 +90,7 @@ export class BridgeLink implements FactoryReads {
 
 	/**
 	 * Handle one message from `peer`. Says are answered later, through `send`; the promise settles once the say is
-	 * admitted. Only a peer welcomed at this protocol gets anything admitted: a bridge of another protocol is refused and
+	 * admitted. A judgment event is acknowledged (`judged`) once admitted, before the promise settles. Only a peer welcomed at this protocol gets anything admitted: a bridge of another protocol is refused and
 	 * closed, so nothing it sends after its hello is taken, and a message before the welcome is refused.
 	 */
 	async receive(raw: string | ArrayBuffer, peer: BridgePeer): Promise<void> {
@@ -128,6 +128,21 @@ export class BridgeLink implements FactoryReads {
 					});
 				return;
 			}
+			case "judgment": {
+				const { type: _type, ...event } = message;
+				// Acknowledged once stored, not once answered: the bridge forgets it then. Not stored (Otto's storage failed):
+				// no acknowledgment, so the bridge keeps it and sends it again after its next welcome.
+				await this.#otto.judge(event).then(
+					() => this.#send({ type: "judged", revision: event.revision }),
+					() => {},
+				);
+				return;
+			}
+			case "status":
+				// Routine: written into the Snapshot and nothing more. No answer (the bridge sends a newer one after later
+				// events), and a failed write is dropped the same way.
+				await this.#otto.refreshStatus(message.data).catch(() => {});
+				return;
 			case "read_result":
 				// A result nothing waits on (it came too late, or twice) is dropped.
 				this.#reads.get(message.requestId)?.(message.result);
