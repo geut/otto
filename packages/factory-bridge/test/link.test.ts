@@ -49,14 +49,14 @@ function start(
 	return { link, fake, statuses, journal };
 }
 
-const welcome = { type: "welcome", protocol: 2 };
+const welcome = { type: "welcome", protocol: 3 };
 
 describe("Link", () => {
 	it("says hello on connect, and is online once welcomed", () => {
 		const { fake, statuses } = start({ headers: { "CF-Access-Client-Id": "id" } });
 		expect(fake.last.headers).toEqual({ "CF-Access-Client-Id": "id" });
 		fake.last.open();
-		expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 2 }]);
+		expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 3 }]);
 		expect(statuses).toEqual(["connecting"]);
 		fake.last.receive(welcome);
 		expect(statuses).toEqual(["connecting", "online"]);
@@ -85,12 +85,180 @@ describe("Link", () => {
 		await vi.advanceTimersByTimeAsync(1_000);
 		expect(fake.sockets).toHaveLength(2);
 		fake.last.open();
-		expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 2 }]);
+		expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 3 }]);
 		fake.last.receive(welcome);
 		expect(fake.last.messages().at(-1)).toEqual({ type: "say", sayId, text: "hello" });
 
 		fake.last.receive({ type: "unanswered", sayId, reason: "model_error", detail: "no key" });
 		await expect(outcome).resolves.toEqual({ kind: "unanswered", reason: "model_error", detail: "no key" });
+	});
+
+	describe("judgment events", () => {
+		const event = (revision: number) => ({
+			revision,
+			ticket: "geut-otto-8-3e8e6d10",
+			kind: "question" as const,
+			data: {
+				ticket: {
+					key: "geut-otto-8-3e8e6d10",
+					title: "Judgment events",
+					stage: "work",
+					status: "waiting_for_user",
+					statusReason: `asked with ${TOKEN}`,
+					needsUser: true,
+					progress: { done: 0, total: 3, current: null },
+					updatedAt: "2026-12-18T10:00:00.000Z",
+				},
+				attention: [],
+				runs: [],
+				moreRuns: false,
+				newerRuns: false,
+			},
+			readAt: 1_766_052_000_000,
+		});
+		const TOKEN = "fct_otto-test-token-0123456789abcdef";
+		/** A queue as the event state keeps it: events with their identity, until delivered. */
+		const queue = (revisions: number[]) => {
+			const waiting = revisions.map((revision) => ({ identity: "0".repeat(64), ...event(revision) }));
+			return {
+				add: (revision: number) => void waiting.push({ identity: "1".repeat(64), ...event(revision) }),
+				pending: () => [...waiting],
+				delivered: (revision: number) => {
+					const at = waiting.findIndex((judgment) => judgment.revision === revision);
+					if (at >= 0) waiting.splice(at, 1);
+				},
+			};
+		};
+		const redactToken = (text: string) => text.replaceAll(TOKEN, "[redacted]");
+
+		it("sends one at once while online, every waiting one after each welcome, and forgets one Otto acknowledged", async () => {
+			const judgments = queue([1]);
+			const fake = fakeSockets();
+			link = new Link({
+				url: "ws://otto.test/bridge",
+				journal: new Journal(journalFile()),
+				socket: fake.factory,
+				judgments,
+				redact: redactToken,
+			});
+			link.start();
+			fake.last.open();
+			fake.last.receive(welcome);
+			const sent = (socket = fake.last) => socket.messages().filter((message) => message?.type === "judgment");
+			expect(sent()).toEqual([{ type: "judgment", ...event(1), data: expect.anything() }]);
+			// Only the event's fields cross: the identity stays on the bridge, and the token is scrubbed.
+			expect(fake.last.sent.join("\n")).not.toContain("identity");
+			expect(fake.last.sent.join("\n")).not.toContain(TOKEN);
+			expect(fake.last.sent.join("\n")).toContain("asked with [redacted]");
+
+			// Recorded while online: sent at once.
+			// The follower keeps it first, then tells the link.
+			judgments.add(2);
+			link.judgment(event(2));
+			expect(sent().map((message) => message?.type === "judgment" && message.revision)).toEqual([1, 2]);
+
+			// Dropped before an acknowledgment: both go again after the next welcome.
+			fake.last.drop();
+			await vi.advanceTimersByTimeAsync(1_000);
+			fake.last.open();
+			fake.last.receive(welcome);
+			expect(sent().map((message) => message?.type === "judgment" && message.revision)).toEqual([1, 2]);
+		});
+
+		it("forgets a judgment event once Otto acknowledges it, and sends it no more", async () => {
+			const judgments = queue([1, 2]);
+			const fake = fakeSockets();
+			link = new Link({
+				url: "ws://otto.test/bridge",
+				journal: new Journal(journalFile()),
+				socket: fake.factory,
+				judgments,
+			});
+			link.start();
+			fake.last.open();
+			fake.last.receive(welcome);
+			fake.last.receive({ type: "judged", revision: 1 });
+			expect(judgments.pending().map(({ revision }) => revision)).toEqual([2]);
+			fake.last.drop();
+			await vi.advanceTimersByTimeAsync(1_000);
+			fake.last.open();
+			fake.last.receive(welcome);
+			const resent = fake.last.messages().filter((message) => message?.type === "judgment");
+			expect(resent.map((message) => message?.type === "judgment" && message.revision)).toEqual([2]);
+		});
+
+		it("holds one recorded while offline until the next welcome", () => {
+			const judgments = queue([]);
+			const fake = fakeSockets();
+			link = new Link({
+				url: "ws://otto.test/bridge",
+				journal: new Journal(journalFile()),
+				socket: fake.factory,
+				judgments,
+			});
+			link.start();
+			fake.last.open();
+			link.judgment(event(3));
+			expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 3 }]);
+		});
+
+		it("sends a status update only while Otto is linked, with every string redacted", () => {
+			const fake = fakeSockets();
+			link = new Link({
+				url: "ws://otto.test/bridge",
+				journal: new Journal(journalFile()),
+				socket: fake.factory,
+				redact: (text) => text.replaceAll("fct_secret", "[redacted]"),
+			});
+			const data = {
+				tickets: [
+					{
+						key: "geut-otto-7-ab6b5d15",
+						title: "Leaked fct_secret",
+						stage: "work",
+						status: "active",
+						statusReason: null,
+						needsUser: false,
+						progress: { done: 0, total: 1, current: null },
+						updatedAt: "t",
+					},
+				],
+				more: false,
+				agents: [],
+			};
+			link.start();
+			fake.last.open();
+			expect(link.statusUpdate(data)).toBe(false);
+			fake.last.receive(welcome);
+			expect(link.statusUpdate(data)).toBe(true);
+			const updates = fake.last.messages().filter((message) => message?.type === "status");
+			expect(updates).toHaveLength(1);
+			expect(JSON.stringify(updates)).toContain("Leaked [redacted]");
+			expect(JSON.stringify(updates)).not.toContain("fct_secret");
+		});
+
+		it("keeps going when an acknowledgment can't be written", () => {
+			const lines: string[] = [];
+			const fake = fakeSockets();
+			link = new Link({
+				url: "ws://otto.test/bridge",
+				journal: new Journal(journalFile()),
+				socket: fake.factory,
+				log: (line) => lines.push(line),
+				judgments: {
+					pending: () => [],
+					delivered: () => {
+						throw new Error("The bridge's event state (OTTO_HOME/events.json) can't be written: EACCES");
+					},
+				},
+			});
+			link.start();
+			fake.last.open();
+			fake.last.receive(welcome);
+			fake.last.receive({ type: "judged", revision: 1 });
+			expect(lines).toContain("The bridge's event state (OTTO_HOME/events.json) can't be written: EACCES");
+			expect(link.status).toBe("online");
+		});
 	});
 
 	it("presents its headers on every connection: after a drop, a failed attempt, and a dead link", async () => {
@@ -200,7 +368,7 @@ describe("Link", () => {
 		const { link, fake } = start();
 		fake.last.open();
 		const { sayId } = link.say("early");
-		expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 2 }]);
+		expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 3 }]);
 		fake.last.receive(welcome);
 		expect(fake.last.messages().at(-1)).toEqual({ type: "say", sayId, text: "early" });
 	});
@@ -271,19 +439,19 @@ describe("Link", () => {
 		const lines: string[] = [];
 		const { fake, statuses } = start({ log: (line) => lines.push(line) });
 		fake.last.open();
-		fake.last.receive({ type: "welcome", protocol: 1 });
+		fake.last.receive({ type: "welcome", protocol: 2 });
 		expect(statuses).not.toContain("online");
 		expect(fake.last.closedWith).toBe(4001);
-		expect(lines.join("\n")).toMatch(/Otto speaks protocol 1; this bridge speaks 2/);
+		expect(lines.join("\n")).toMatch(/Otto speaks protocol 2; this bridge speaks 3/);
 	});
 
-	it("drops and redials when a protocol-1 Otto refuses its hello, as a real one does", async () => {
+	it("drops and redials when a protocol-2 Otto refuses its hello, as a real one does", async () => {
 		const lines: string[] = [];
 		const { link, fake, statuses } = start({ log: (line) => lines.push(line) });
 		const first = fake.last;
 		first.open();
-		// What a protocol-1 Otto answers a v2 hello with, its pings still answered.
-		first.receive({ type: "refused", reason: "protocol 2; Otto speaks 1" });
+		// What a protocol-2 Otto answers a v3 hello with, its pings still answered.
+		first.receive({ type: "refused", reason: "protocol 3; Otto speaks 2" });
 		first.receive("pong");
 		expect(first.closedWith).toBe(4001);
 		expect(lines.join("\n")).toContain("dropping the link: Otto refused the handshake");
@@ -345,11 +513,11 @@ describe("Link reads", () => {
 		const { fake } = start({ read });
 		fake.last.open();
 		fake.last.receive({ type: "read", requestId: "r1", read: "status" });
-		fake.last.receive({ type: "welcome", protocol: 1 });
+		fake.last.receive({ type: "welcome", protocol: 2 });
 		fake.last.receive({ type: "read", requestId: "r2", read: "status" });
 		await vi.advanceTimersByTimeAsync(0);
 		expect(calls).toEqual([]);
-		expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 2 }]);
+		expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 3 }]);
 	});
 
 	it("drops a read's result when the connection that asked is gone", async () => {

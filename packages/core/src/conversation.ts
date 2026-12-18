@@ -43,3 +43,9 @@ export const Conversation = remote("otto.conversation", {
  * isn't live and how old it is. A client keeps it in view with any of the line's text (`snapshotLabel` makes it).
  */
 export const SNAPSHOT_LABEL = /^\[(?:Not live|Partly live): [^\n]*\]$/;
+
+/**
+ * The headline that starts Otto's post about a judgment event, as its whole first line: the ticket and what happened.
+ * A Snapshot label, when the post has one, is its second line; a client keeps both in view with any of the post's text.
+ */
+export const JUDGMENT_HEADLINE = /^\[Ticket \S+ [^\n]*\]$/;

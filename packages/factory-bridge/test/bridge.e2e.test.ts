@@ -121,7 +121,7 @@ describe("otto link reads the factory for Otto", () => {
 		const report = await status();
 		expect(report).toContain(`factory ${factory.url} as otto (scope read)`);
 
-		expect(factory.requests.map(({ method, path }) => `${method} ${path}`).sort()).toEqual([
+		expect(factory.reads.map(({ method, path }) => `${method} ${path}`).sort()).toEqual([
 			"GET /v1/agents",
 			"GET /v1/me",
 			"GET /v1/tickets?status=open",
@@ -181,18 +181,18 @@ describe("otto link reads the factory for Otto", () => {
 		expect(await read("../v1/me")).toMatchObject({ ok: false, failure: { kind: "refused" } });
 		expect(await read("tickets")).toMatchObject({ ok: false, failure: { kind: "refused" } });
 		expect(await read("status", { ref: "../../v1/me" })).toMatchObject({ ok: false, failure: { kind: "refused" } });
-		expect(factory.requests).toEqual([]);
+		expect(factory.reads).toEqual([]);
 		noTokenAnywhere();
 	});
 
-	it("ignores a read before the v2 welcome, and drops and redials a protocol-1 Otto that refuses its hello", async () => {
-		const { ottoServer, factory, output } = await setUp({ protocol: 1 });
-		expect(output()).toContain("Otto refused a message: protocol 2; Otto speaks 1");
+	it("ignores a read before the v3 welcome, and drops and redials a protocol-2 Otto that refuses its hello", async () => {
+		const { ottoServer, factory, output } = await setUp({ protocol: 2 });
+		expect(output()).toContain("Otto refused a message: protocol 3; Otto speaks 2");
 		expect(output()).not.toContain("linked to Otto");
 		ottoServer.send({ type: "read", requestId: "r1", read: "status" });
 		await vi.waitFor(() => expect(ottoServer.connections).toBeGreaterThan(1), { timeout: 10_000, interval: 50 });
 		expect(ottoServer.received.join("\n")).not.toContain("read_result");
-		expect(factory.requests).toEqual([]);
+		expect(factory.reads).toEqual([]);
 	});
 
 	it("refuses every read without a token, and still serves says", async () => {

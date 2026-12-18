@@ -2,6 +2,12 @@ export { Conversation, OttoHost, type OttoPrincipal } from "./conversation.ts";
 export { ottoExtension } from "./extension.ts";
 export { type FactoryReads, factoryExtension, NO_BRIDGE } from "./factory.ts";
 export {
+	JUDGMENT_ENTRY,
+	judgmentHeadline,
+	judgmentPrompt,
+	judgmentRequestId,
+} from "./judgment.ts";
+export {
 	BridgeLink,
 	type BridgeLinkOptions,
 	type BridgePeer,

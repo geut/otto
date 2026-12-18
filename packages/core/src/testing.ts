@@ -19,6 +19,11 @@ export const ECHO_MODEL: ModelRef = { provider: "faux", modelId: "faux-1" };
 export type EchoModelOptions = {
 	/** Before answering (or calling a tool for) a line that starts with "slow", wait this long (to stop a run midway). */
 	readonly slowMs?: number;
+	/**
+	 * A line starting with "fail" gets a model error instead of an answer (after `slowMs`, when it also starts with
+	 * "fail slow"), so its run fails.
+	 */
+	readonly failLines?: boolean;
 	/** Counts the model's requests. */
 	readonly calls?: { count: number };
 	/**
@@ -55,12 +60,17 @@ const textOf = (content: unknown) =>
 		? content
 		: ((content as Part[] | undefined) ?? []).map((part) => part.text ?? "").join("");
 
+/** The first line of what the model is told about a judgment event: the ticket and the kind. */
+const JUDGMENT = /^A judgment event from the factory on ticket (\S+): (\w+)\./;
+
 /**
  * Answers each line with `heard "<line>" (line <n>)`, where n counts the owner's lines the model can see: a
  * Conversation that carries on shows a growing n.
  *
  * A line matching one of `toolCalls` gets a call of its tool (and its `also` calls) instead, and the tools' results get
  * the answer `<tool> answered: <text>`, or `<tool> failed: <text>` for an error result, one line per result.
+ *
+ * A judgment event gets `Suggestion: look into <ticket> (<kind>) and answer it.`
  */
 export function echoModels(options: EchoModelOptions = {}): Models {
 	const respond: FauxResponseFactory = async (context: TranscriptContext) => {
@@ -80,12 +90,23 @@ export function echoModels(options: EchoModelOptions = {}): Models {
 		const lines = context.messages.filter((message) => message.role === "user");
 		const text = textOf(lines.at(-1)?.content);
 		if (text.startsWith("slow") && options.slowMs) await new Promise((resolve) => setTimeout(resolve, options.slowMs));
+		if (options.failLines && text.startsWith("fail")) {
+			if (text.startsWith("fail slow") && options.slowMs) {
+				await new Promise((resolve) => setTimeout(resolve, options.slowMs));
+			}
+			return fauxAssistantMessage("", { stopReason: "error", errorMessage: "scripted failure" });
+		}
 		const call = options.toolCalls?.find(({ line }) => line.test(text));
 		if (call !== undefined) {
 			const calls = [call, ...(call.also ?? [])].map(({ tool, args }) =>
 				fauxToolCall(tool, typeof args === "function" ? args(text) : (args ?? {})),
 			);
 			return fauxAssistantMessage(calls, { stopReason: "toolUse" });
+		}
+		// A judgment event (see `judgmentPrompt`): a suggestion for the ticket it names.
+		const judged = JUDGMENT.exec(text);
+		if (judged !== null) {
+			return fauxAssistantMessage(`Suggestion: look into ${judged[1]} (${judged[2]}) and answer it.`);
 		}
 		return fauxAssistantMessage(`heard ${JSON.stringify(text)} (line ${lines.length})`);
 	};

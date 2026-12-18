@@ -53,21 +53,21 @@ const s1 = toSayId("s1");
 const STATUS = { tickets: [], more: false, agents: [] };
 
 describe("BridgeLink", () => {
-	it("welcomes a bridge that speaks its protocol, and refuses a protocol-1 bridge", async () => {
+	it("welcomes a bridge that speaks its protocol, and refuses a protocol-2 bridge", async () => {
 		const { link, sent } = await newLink();
 		const current = peer();
-		await link.receive(encode({ type: "hello", protocol: 2 }), current);
+		await link.receive(encode({ type: "hello", protocol: 3 }), current);
 		expect(current.welcomed).toBe(true);
 		const old = peer();
-		await link.receive(encode({ type: "hello", protocol: 1 }), old);
+		await link.receive(encode({ type: "hello", protocol: 2 }), old);
 		expect(old.welcomed).toBe(false);
 		expect(sent).toEqual([
-			{ type: "welcome", protocol: 2 },
-			{ type: "refused", reason: "protocol 1; Otto speaks 2" },
+			{ type: "welcome", protocol: 3 },
+			{ type: "refused", reason: "protocol 2; Otto speaks 3" },
 		]);
 	});
 
-	it("closes a protocol-1 bridge's socket on its hello, so a say it sends next is never submitted", async () => {
+	it("closes a protocol-2 bridge's socket on its hello, so a say it sends next is never submitted", async () => {
 		const calls = { count: 0 };
 		const { link, sent } = await newLink({ calls });
 		const old = peer();
@@ -75,11 +75,11 @@ describe("BridgeLink", () => {
 		const deliver = async (raw: string) => {
 			if (old.closed.length === 0) await link.receive(raw, old);
 		};
-		await deliver(encode({ type: "hello", protocol: 1 }));
-		await deliver(encode({ type: "say", sayId: s1, text: "from v1" }));
+		await deliver(encode({ type: "hello", protocol: 2 }));
+		await deliver(encode({ type: "say", sayId: s1, text: "from v2" }));
 		await new Promise((resolve) => setTimeout(resolve, 50));
 		expect(old.closed).toEqual([[4003, "protocol mismatch"]]);
-		expect(sent).toEqual([{ type: "refused", reason: "protocol 1; Otto speaks 2" }]);
+		expect(sent).toEqual([{ type: "refused", reason: "protocol 2; Otto speaks 3" }]);
 		expect(calls.count).toBe(0);
 	});
 
@@ -133,7 +133,7 @@ describe("BridgeLink", () => {
 			const { requestId } = sent.at(-1) as { requestId: string };
 			// The first socket dropped; the bridge linked again and its result comes on the new one.
 			const newer = peer();
-			await link.receive(encode({ type: "hello", protocol: 2 }), newer);
+			await link.receive(encode({ type: "hello", protocol: 3 }), newer);
 			const failure = { kind: "factory_unreachable" as const };
 			await link.receive(encode({ type: "read_result", requestId, result: { ok: false, failure } }), newer);
 			expect(await reading).toEqual({ ok: false, failure });

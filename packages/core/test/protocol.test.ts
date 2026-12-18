@@ -15,9 +15,9 @@ describe("protocol", () => {
 			sayId: "s1",
 			text: "hi",
 		});
-		expect(parseBridgeMessage(new TextEncoder().encode('{"type":"hello","protocol":2}').buffer)).toEqual({
+		expect(parseBridgeMessage(new TextEncoder().encode('{"type":"hello","protocol":3}').buffer)).toEqual({
 			type: "hello",
-			protocol: 2,
+			protocol: 3,
 		});
 	});
 
@@ -42,7 +42,7 @@ describe("protocol", () => {
 	});
 
 	it("carries Otto's reads and the bridge's results", () => {
-		expect(PROTOCOL_VERSION).toBe(2);
+		expect(PROTOCOL_VERSION).toBe(3);
 		expect(READ_NAMES).toEqual(["status", "ticket", "stats"]);
 		expect(parseOttoMessage('{"type":"read","requestId":"r1","read":"status","params":{}}')).toEqual({
 			type: "read",
@@ -76,6 +76,47 @@ describe("protocol", () => {
 				'{"type":"read_result","requestId":"r1","result":{"ok":false,"failure":{"kind":"factory_error","type":"x"}}}',
 			),
 		).toBeUndefined();
+	});
+
+	it("carries judgment events and Otto's acknowledgment by revision", () => {
+		const data = {
+			ticket: {
+				key: "geut-otto-8-3e8e6d10",
+				title: "Judgment events",
+				stage: "work",
+				status: "failed",
+				statusReason: null,
+				needsUser: true,
+				progress: { done: 0, total: 3, current: null },
+				updatedAt: "2026-12-18T10:00:00.000Z",
+			},
+			attention: [],
+			runs: [],
+			moreRuns: false,
+			newerRuns: false,
+		};
+		const judgment = {
+			type: "judgment",
+			revision: 7,
+			ticket: "geut-otto-8-3e8e6d10",
+			kind: "failure",
+			data,
+			readAt: 1,
+		};
+		expect(parseBridgeMessage(JSON.stringify(judgment))).toEqual(judgment);
+		for (const bad of [
+			{ ...judgment, kind: "gossip" },
+			{ ...judgment, revision: -1 },
+			{ ...judgment, ticket: "" },
+			{ ...judgment, identity: "abc" },
+			{ ...judgment, readAt: undefined },
+			{ ...judgment, data: { ...data, ticket: { ...data.ticket, sessionFile: "/home/owner/x.jsonl" } } },
+		]) {
+			expect(parseBridgeMessage(JSON.stringify(bad))).toBeUndefined();
+		}
+		expect(parseOttoMessage('{"type":"judged","revision":7}')).toEqual({ type: "judged", revision: 7 });
+		expect(parseOttoMessage('{"type":"judged"}')).toBeUndefined();
+		expect(parseBridgeMessage('{"type":"judged","revision":7}')).toBeUndefined();
 	});
 
 	it("makes a say ID only from a string that can be one", () => {
