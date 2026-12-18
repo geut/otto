@@ -37,3 +37,9 @@ export const Conversation = remote("otto.conversation", {
 	state: conversationState,
 	methods: conversationMethods,
 });
+
+/**
+ * The Snapshot label that starts an Otto line answered (in part) from Otto's Snapshot, as its whole first line: what
+ * isn't live and how old it is. A client keeps it in view with any of the line's text (`snapshotLabel` makes it).
+ */
+export const SNAPSHOT_LABEL = /^\[(?:Not live|Partly live): [^\n]*\]$/;

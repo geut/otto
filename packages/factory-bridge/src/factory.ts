@@ -1,0 +1,545 @@
+// The bridge's side of the factory: its configuration, its read-only token, and the GET-only proxy behind Otto's reads.
+//
+// The token never leaves this process except as the `Authorization` header of a request to the configured factory
+// origin. Nothing here puts a configured value in an error message: a message says what is wrong, not what was given.
+// This is apart from `config.ts`'s Access config on purpose: deploy setup rewrites `credentials.json` whole, so the
+// factory token keeps its own file.
+import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
+import { join } from "node:path";
+import { arr, bool, compile, int, nullable, num, obj, oneOf, type Static, str } from "@earendil-works/pi-schema";
+import {
+	type AgentBrief,
+	isoTime,
+	parseJson,
+	READ_NAMES,
+	type ReadFailure,
+	type ReadName,
+	type ReadResult,
+	type RunBrief,
+	type StatsData,
+	type StatusData,
+	type TicketBrief,
+	type TicketData,
+} from "@otto/core/protocol";
+import { Agent as Dispatcher } from "undici";
+import { ConfigError, isLoopback } from "./config.ts";
+import { Redactor, urlHoldsSecret } from "./redact.ts";
+
+export const DEFAULT_FACTORY_URL = "http://127.0.0.1:7731";
+export const TOKEN_FILE = "factory-token";
+export const MAKE_A_TOKEN =
+	"Make one with `factory token create otto --scope read` (run it in the repo that owns .factory/), then set " +
+	`OTTO_FACTORY_TOKEN or write it to $OTTO_HOME/${TOKEN_FILE} with mode 0600.`;
+
+export type FactoryConfig = {
+	/** The factory's origin, such as `http://127.0.0.1:7731`. */
+	readonly url: URL;
+	/** The `otto` client's read token, when one is configured. */
+	readonly token: string | undefined;
+};
+
+/** A token file holds one token (at most 512 characters) and a little whitespace; anything larger isn't read. */
+const MAX_TOKEN_FILE_BYTES = 1024;
+
+/** Tokens are printable and URL-safe, so a token is the same text in a URL, in JSON and on a terminal. */
+const TOKEN = /^[A-Za-z0-9._~+/=-]{16,512}$/;
+
+/** The factory token alone, from `OTTO_FACTORY_TOKEN` or `<home>/factory-token`. See {@link loadFactoryConfig}. */
+export function loadFactoryToken(
+	env: Record<string, string | undefined>,
+	home: string,
+	onToken: (token: string) => void = () => {},
+): string | undefined {
+	const fromEnv = env.OTTO_FACTORY_TOKEN;
+	if (fromEnv !== undefined && fromEnv !== "") {
+		onToken(fromEnv);
+		const token = fromEnv.trim();
+		onToken(token);
+		if (!TOKEN.test(token)) {
+			throw new ConfigError("OTTO_FACTORY_TOKEN isn't a factory token: expected 16 to 512 URL-safe characters.");
+		}
+		return token;
+	}
+	const file = join(home, TOKEN_FILE);
+	// Named, never printed: OTTO_HOME is the owner's to set, and could hold anything.
+	const name = `$OTTO_HOME/${TOKEN_FILE}`;
+	let fd: number;
+	try {
+		// Not through a symlink: the file itself must be the owner's. Nonblocking, so a FIFO can't hold startup up; the
+		// descriptor's own stat then rejects anything but a regular file.
+		fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+	} catch (error) {
+		if (isCode(error, "ENOENT")) return undefined;
+		if (isCode(error, "ELOOP")) {
+			throw new ConfigError(`The factory token file (${name}) is a symlink; use a plain file.`);
+		}
+		throw new ConfigError(`Can't read the factory token file (${name}): ${codeOf(error)}.`);
+	}
+	try {
+		// Everything about the file is checked before a byte of it is read: what is rejected is never read, and a
+		// rejection says nothing of what the file holds.
+		const stat = fstatSync(fd);
+		if (!stat.isFile()) throw new ConfigError(`The factory token file (${name}) isn't a regular file.`);
+		if ((stat.mode & 0o077) !== 0) {
+			throw new ConfigError(
+				`The factory token file (${name}) can be read by others; make it private with \`chmod 600 "${name}"\`.`,
+			);
+		}
+		const uid = process.getuid?.();
+		if (uid !== undefined && stat.uid !== uid) {
+			throw new ConfigError(`The factory token file (${name}) belongs to another user.`);
+		}
+		if (stat.size > MAX_TOKEN_FILE_BYTES) {
+			throw new ConfigError(`The factory token file (${name}) is too large to hold a factory token.`);
+		}
+		// Bounded, whatever the file grows to after the stat.
+		const buffer = Buffer.alloc(MAX_TOKEN_FILE_BYTES + 1);
+		let length = 0;
+		for (let read = -1; read !== 0 && length < buffer.length; length += read) {
+			read = readSync(fd, buffer, length, buffer.length - length, null);
+		}
+		const token = buffer.toString("utf8", 0, Math.min(length, MAX_TOKEN_FILE_BYTES)).trim();
+		if (token !== "") onToken(token);
+		if (length > MAX_TOKEN_FILE_BYTES) {
+			throw new ConfigError(`The factory token file (${name}) is too large to hold a factory token.`);
+		}
+		if (!TOKEN.test(token)) {
+			throw new ConfigError(
+				`The factory token file (${name}) doesn't hold a factory token: expected 16 to 512 URL-safe characters.`,
+			);
+		}
+		return token;
+	} finally {
+		closeSync(fd);
+	}
+}
+
+/**
+ * The bridge's factory settings: `OTTO_FACTORY_URL` and the token from `OTTO_FACTORY_TOKEN` or `<home>/factory-token`.
+ * `onToken` gets the token as soon as it is known, before anything else is checked, so the caller can scrub it from
+ * whatever it prints next.
+ */
+export function loadFactoryConfig(
+	env: Record<string, string | undefined>,
+	home: string,
+	onToken: (token: string) => void = () => {},
+): FactoryConfig {
+	const token = loadFactoryToken(env, home, onToken);
+	const url = factoryUrl(env.OTTO_FACTORY_URL || DEFAULT_FACTORY_URL, token);
+	return { url, token };
+}
+
+function factoryUrl(raw: string, token: string | undefined): URL {
+	if (token !== undefined && urlHoldsSecret(raw, token)) {
+		throw new ConfigError("OTTO_FACTORY_URL contains the factory token. Give the token on its own, never in a URL.");
+	}
+	let url: URL;
+	try {
+		url = new URL(raw);
+	} catch {
+		throw new ConfigError(`OTTO_FACTORY_URL isn't a URL. Give the factory's origin, such as ${DEFAULT_FACTORY_URL}.`);
+	}
+	if (url.protocol !== "http:" && url.protocol !== "https:") {
+		throw new ConfigError("OTTO_FACTORY_URL must be an http or https URL.");
+	}
+	if (url.protocol === "http:" && !isLoopback(url.hostname)) {
+		throw new ConfigError(
+			"OTTO_FACTORY_URL must be https://, or http:// to 127.0.0.1 or [::1]: the bridge sends its token only over TLS or to this machine.",
+		);
+	}
+	if (url.username !== "" || url.password !== "") {
+		throw new ConfigError("OTTO_FACTORY_URL must not carry credentials; the bridge sends its token as a header.");
+	}
+	if ((url.pathname !== "/" && url.pathname !== "") || url.search !== "" || url.hash !== "") {
+		throw new ConfigError(
+			`OTTO_FACTORY_URL must be just the factory's origin, such as ${DEFAULT_FACTORY_URL}: no path, query or fragment.`,
+		);
+	}
+	return new URL(url.origin);
+}
+
+/**
+ * Straight to the address, never through a proxy. Node's own dispatcher may send a request through `HTTP_PROXY`
+ * (`NODE_USE_ENV_PROXY`), and a plaintext request through a proxy shows the token to it: so a plaintext request, allowed
+ * only to a loopback address, always takes this one.
+ */
+let direct: Dispatcher | undefined;
+const directAgent = (): Dispatcher => {
+	direct ??= new Dispatcher();
+	return direct;
+};
+
+const isCode = (error: unknown, code: string) =>
+	typeof error === "object" && error !== null && "code" in error && error.code === code;
+const codeOf = (error: unknown) =>
+	typeof error === "object" && error !== null && "code" in error && typeof error.code === "string"
+		? error.code
+		: "unknown error";
+
+// What the bridge reads of the factory's answers. Open objects: the factory may add fields, and only these leave.
+const Problem = compile(obj({ type: str(), status: int() }, { open: true }));
+/** A ticket key, `<slug>-<hash8>`: the factory's own pattern, so a key is never a path. */
+const TicketKey = str({ pattern: "^[a-z0-9-]+$", minLength: 1, maxLength: 200 });
+const ticketFields = {
+	key: TicketKey,
+	displayRef: str(),
+	title: str(),
+	stage: str(),
+	status: str(),
+	statusReason: nullable(str()),
+	needsUser: bool(),
+	progress: obj(
+		{ done: int(), total: int(), current: nullable(obj({ label: str() }, { open: true })) },
+		{ open: true },
+	),
+	updatedAt: str(),
+};
+const Ticket = obj(ticketFields, { open: true });
+const TicketPage = compile(obj({ items: arr(Ticket), nextCursor: nullable(str()) }, { open: true }));
+const Attention = obj({ kind: str(), status: str(), question: str() }, { open: true });
+const TicketDetail = compile(obj({ ...ticketFields, attention: arr(Attention) }, { open: true }));
+const Run = obj(
+	{
+		id: str(),
+		stage: str(),
+		task: nullable(str()),
+		status: str(),
+		outcomeKind: str(),
+		round: int(),
+		startedAt: nullable(str()),
+		endedAt: nullable(str()),
+	},
+	{ open: true },
+);
+const RunPage = compile(obj({ items: arr(Run), nextCursor: nullable(str()) }, { open: true }));
+const Stats = compile(
+	obj(
+		{ started: int(), handedOff: int(), mergeRate: nullable(num()), costUsd: num(), neededAPerson: int() },
+		{ open: true },
+	),
+);
+const Agent = obj(
+	{
+		runId: str(),
+		ticket: TicketKey,
+		stage: str(),
+		task: nullable(str()),
+		model: str(),
+		startedAt: nullable(str()),
+	},
+	{ open: true },
+);
+const AgentList = compile(obj({ items: arr(Agent) }, { open: true }));
+const Me = obj({ name: str(), scope: oneOf(["read", "act"]) }, { open: true });
+const me = compile(Me);
+export type FactoryClient = { readonly name: string; readonly scope: Static<typeof Me>["scope"] };
+
+/** A problem's `type` passes on only when it looks like one, so nothing else of the answer crosses the link. */
+const PROBLEM_TYPE = /^[a-z][a-z0-9_]{0,63}$/;
+
+export type FactoryOptions = {
+	readonly url: URL;
+	readonly token: string | undefined;
+	/** Each read gives up after this long. */
+	readonly timeoutMs?: number;
+	readonly fetch?: typeof fetch;
+	/**
+	 * The redaction the link applies to each string it sends ({@link Link.redact}), so the projection and the frame share
+	 * one policy: a `displayRef` it would change is left out, since it would no longer be an `owner/repo#n` ref. Defaults
+	 * to redacting this factory's token.
+	 */
+	readonly redact?: (text: string) => string;
+};
+
+type Got<T> = { ok: true; data: T } | { ok: false; failure: ReadFailure };
+
+/**
+ * Otto's reads of the factory, as fixed GET routes on one origin. A read not on the allowlist, a bad parameter, or no
+ * token is refused before the network.
+ */
+export class Factory {
+	readonly #url: URL;
+	readonly #token: string | undefined;
+	readonly #timeoutMs: number;
+	readonly #fetch: typeof fetch;
+	readonly #redact: (text: string) => string;
+
+	constructor(options: FactoryOptions) {
+		this.#url = new URL(options.url.origin);
+		this.#token = options.token;
+		this.#timeoutMs = options.timeoutMs ?? 5_000;
+		this.#fetch = options.fetch ?? fetch;
+		this.#redact = options.redact ?? tokenRedactor(options.token);
+	}
+
+	get url(): string {
+		return this.#url.origin;
+	}
+
+	get hasToken(): boolean {
+		return this.#token !== undefined;
+	}
+
+	/**
+	 * One of Otto's reads by name. Never throws. The whole read, every factory request in it, shares one deadline
+	 * (`timeoutMs`), so it settles well within Otto's own wait for the result.
+	 */
+	async read(name: string, params: unknown): Promise<ReadResult> {
+		if (!isReadName(name)) return refused(`no read named ${JSON.stringify(name.slice(0, 64))}`);
+		const deadline = AbortSignal.timeout(this.#timeoutMs);
+		switch (name) {
+			case "status":
+				if (!isEmpty(params)) return refused("the status read takes no parameters");
+				return this.#status(deadline);
+			case "ticket": {
+				const ticket = onlyParams(params, ["ticket"], ["ticket"])?.ticket;
+				if (ticket === undefined) return refused("the ticket read takes one parameter, ticket: a key or a ref");
+				if (isTicketKey(ticket)) return this.#ticket(ticket, deadline);
+				if (TICKET_REF.test(ticket)) return this.#ticketByRef(ticket, deadline);
+				return refused("ticket must be a ticket key (<slug>-<hash8>) or a ref (owner/repo#n)");
+			}
+			case "stats": {
+				const window = onlyParams(params, ["from", "to"], []);
+				if (window === undefined) return refused("the stats read takes only from and to, as ISO dates");
+				const query = new URLSearchParams();
+				for (const key of ["from", "to"] as const) {
+					const value = window[key];
+					if (value === undefined) continue;
+					const time = isoTime(value);
+					if (time === undefined) return refused(`${key} must be an ISO date, such as 2026-12-01`);
+					query.set(key, time);
+				}
+				return this.#stats(query, deadline);
+			}
+			default: {
+				const _exhaustive: never = name;
+				return refused("unknown read");
+			}
+		}
+	}
+
+	/** Which client the token reads as (`GET /v1/me`). */
+	async me(): Promise<Got<FactoryClient>> {
+		const got = await this.#get("/v1/me", me.check, AbortSignal.timeout(this.#timeoutMs));
+		return got.ok ? { ok: true, data: { name: got.data.name, scope: got.data.scope } } : got;
+	}
+
+	async #status(deadline: AbortSignal): Promise<ReadResult> {
+		const [tickets, agents] = await Promise.all([
+			this.#get("/v1/tickets?status=open", TicketPage.check, deadline),
+			this.#get("/v1/agents", AgentList.check, deadline),
+		]);
+		if (!tickets.ok) return tickets;
+		if (!agents.ok) return agents;
+		const data: StatusData = {
+			tickets: tickets.data.items.map((ticket) => ticketBrief(ticket, this.#redact)),
+			more: tickets.data.nextCursor !== null,
+			agents: agents.data.items.map(agentBrief),
+		};
+		return { ok: true, data };
+	}
+
+	/** A ref's ticket: the factory's search by ref (open or finished), then that ticket by its key. */
+	async #ticketByRef(ref: string, deadline: AbortSignal): Promise<ReadResult> {
+		const query = new URLSearchParams({ ref, status: "all" });
+		const page = await this.#get(`/v1/tickets?${query}`, TicketPage.check, deadline);
+		if (!page.ok) return page;
+		const found = page.data.items.find((ticket) => ticket.displayRef === ref) ?? page.data.items[0];
+		if (found === undefined || !isTicketKey(found.key)) return NO_SUCH_TICKET;
+		return this.#ticket(found.key, deadline);
+	}
+
+	async #ticket(key: string, deadline: AbortSignal): Promise<ReadResult> {
+		const route = `/v1/tickets/${encodeURIComponent(key)}`;
+		const [detail, runs] = await Promise.all([
+			this.#get(route, TicketDetail.check, deadline),
+			this.#runs(`${route}/runs`, deadline),
+		]);
+		if (!detail.ok) return detail;
+		if (!runs.ok) return runs;
+		const latest = runs.data.runs.slice(-MAX_RUNS);
+		const data: TicketData = {
+			ticket: ticketBrief(detail.data, this.#redact),
+			attention: detail.data.attention.map(({ kind, status, question }) => ({ kind, status, question })),
+			runs: latest.map(runBrief),
+			moreRuns: runs.data.runs.length > latest.length,
+			newerRuns: runs.data.newerRuns,
+		};
+		return { ok: true, data };
+	}
+
+	/**
+	 * A ticket's runs, oldest first: every page, up to a bound. `newerRuns` when the bound left a page unread: the factory
+	 * serves runs oldest first, so what it holds back is newer than what was read.
+	 */
+	async #runs(route: string, deadline: AbortSignal): Promise<Got<{ runs: Static<typeof Run>[]; newerRuns: boolean }>> {
+		const runs: Static<typeof Run>[] = [];
+		let cursor: string | null = null;
+		for (let page = 0; page < MAX_RUN_PAGES; page++) {
+			const query = new URLSearchParams({ limit: "200", ...(cursor === null ? {} : { cursor }) });
+			const got = await this.#get(`${route}?${query}`, RunPage.check, deadline);
+			if (!got.ok) return got;
+			runs.push(...got.data.items);
+			cursor = got.data.nextCursor;
+			if (cursor === null) break;
+		}
+		return { ok: true, data: { runs, newerRuns: cursor !== null } };
+	}
+
+	async #stats(query: URLSearchParams, deadline: AbortSignal): Promise<ReadResult> {
+		const search = query.size === 0 ? "" : `?${query}`;
+		const got = await this.#get(`/v1/stats/summary${search}`, Stats.check, deadline);
+		if (!got.ok) return got;
+		const { started, handedOff, mergeRate, costUsd, neededAPerson } = got.data;
+		const data: StatsData = { started, handedOff, mergeRate, costUsd, neededAPerson };
+		return { ok: true, data };
+	}
+
+	/** GET one fixed route on the factory's origin, with the token, following no redirect, by `deadline`. */
+	async #get<T>(route: string, check: (value: unknown) => value is T, deadline: AbortSignal): Promise<Got<T>> {
+		const token = this.#token;
+		if (token === undefined) return refused(`no factory token configured. ${MAKE_A_TOKEN}`);
+		if (deadline.aborted) return unreachable(TOO_LATE);
+		const url = new URL(route, this.#url);
+		if (url.origin !== this.#url.origin) return refused("route leaves the factory's origin");
+		// The token goes only in the Authorization header. A route can hold what the factory answered (a cursor), so one
+		// that would carry the token anywhere else is never sent.
+		if (urlHoldsSecret(url.href, token)) {
+			return { ok: false, failure: { kind: "factory_error", type: "unexpected_response", status: 200 } };
+		}
+		let response: Response;
+		try {
+			const init: RequestInit & { dispatcher?: Dispatcher } = {
+				method: "GET",
+				headers: { authorization: `Bearer ${token}`, accept: "application/json" },
+				redirect: "manual",
+				signal: deadline,
+				...(url.protocol === "http:" ? { dispatcher: directAgent() } : {}),
+			};
+			response = await this.#fetch(url, init);
+		} catch {
+			return unreachable(deadline.aborted ? TOO_LATE : "can't connect to the factory");
+		}
+		let body: string;
+		try {
+			body = await response.text();
+		} catch {
+			return unreachable(deadline.aborted ? TOO_LATE : "the factory's answer broke off");
+		}
+		if (response.status < 200 || response.status >= 300) {
+			const problem = parseJson(body, Problem.check);
+			if (problem !== undefined && PROBLEM_TYPE.test(problem.type)) {
+				return { ok: false, failure: { kind: "factory_error", type: problem.type, status: problem.status } };
+			}
+			return { ok: false, failure: { kind: "factory_error", type: "unexpected_response", status: response.status } };
+		}
+		const data = parseJson(body, check);
+		if (data === undefined) {
+			return { ok: false, failure: { kind: "factory_error", type: "unexpected_response", status: response.status } };
+		}
+		return { ok: true, data };
+	}
+}
+
+const TOO_LATE = "the factory didn't answer in time";
+
+/**
+ * A ticket key as the bridge takes it from Otto: `<slug>-<hash8>`, lower-case letters, digits and hyphens only, so never
+ * a path, a query or anything else. The factory cuts a slug at 48 characters after trimming it, so a slug may end in a
+ * hyphen, and the key then has two before its hash.
+ */
+const TICKET_KEY = /^[a-z0-9][a-z0-9-]*-[0-9a-f]{8}$/;
+const isTicketKey = (key: string) => key.length <= 200 && TICKET_KEY.test(key);
+/** The runs the ticket read gives: the latest few. */
+const MAX_RUNS = 10;
+const MAX_RUN_PAGES = 5;
+/** A ref the factory has no ticket for answers as the factory does for an unknown key. */
+const NO_SUCH_TICKET: { ok: false; failure: ReadFailure } = {
+	ok: false,
+	failure: { kind: "factory_error", type: "ticket_not_found", status: 404 },
+};
+
+/**
+ * `params` as an object of strings with only the `allowed` names (each `required` one present), or undefined when it is
+ * anything else. A missing `params` is an empty object.
+ */
+function onlyParams(params: unknown, allowed: string[], required: string[]): Record<string, string> | undefined {
+	const given = params ?? {};
+	if (typeof given !== "object" || Array.isArray(given)) return undefined;
+	const entries = Object.entries(given);
+	if (entries.some(([name, value]) => !allowed.includes(name) || typeof value !== "string")) return undefined;
+	if (required.some((name) => !Object.hasOwn(given, name))) return undefined;
+	return Object.fromEntries(entries) as Record<string, string>;
+}
+
+const isReadName = (name: string): name is ReadName => (READ_NAMES as readonly string[]).includes(name);
+const isEmpty = (params: unknown) =>
+	params === undefined ||
+	(typeof params === "object" && params !== null && !Array.isArray(params) && Object.keys(params).length === 0);
+const refused = (reason: string): { ok: false; failure: ReadFailure } => ({
+	ok: false,
+	failure: { kind: "refused", reason },
+});
+const unreachable = (detail: string): { ok: false; failure: ReadFailure } => ({
+	ok: false,
+	failure: { kind: "factory_unreachable", detail },
+});
+
+/**
+ * An `owner/repo#n` ticket ref, the only `displayRef` that crosses the link. Anything else (a local JSON ticket's ref can
+ * be a path) is left out. GitHub owners are letters, digits and dashes; repos add `.` and `_`, but are never `.`/`..`.
+ */
+const TICKET_REF = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/(?!\.{1,2}#)[A-Za-z0-9._-]{1,100}#[1-9][0-9]{0,9}$/;
+
+/** Whether `ref` is an `owner/repo#n` ref, and still one as sent: redaction (it holds the token) would leave it whole. */
+const isTicketRef = (ref: string, redact: (text: string) => string) => TICKET_REF.test(ref) && redact(ref) === ref;
+
+function tokenRedactor(token: string | undefined): (text: string) => string {
+	const redactor = new Redactor();
+	redactor.add(token);
+	return redactor.redact;
+}
+
+// The projections are allowlists: each names the fields that cross the link, and nothing else of the factory's answer
+// does. Free text (title, status reason, progress label, task) is the factory's own, passed on as untrusted text.
+const ticketBrief = (ticket: Static<typeof Ticket>, redact: (text: string) => string): TicketBrief => ({
+	key: ticket.key,
+	...(isTicketRef(ticket.displayRef, redact) ? { displayRef: ticket.displayRef } : {}),
+	title: ticket.title,
+	stage: ticket.stage,
+	status: ticket.status,
+	statusReason: ticket.statusReason,
+	needsUser: ticket.needsUser,
+	progress: {
+		done: ticket.progress.done,
+		total: ticket.progress.total,
+		current: ticket.progress.current?.label ?? null,
+	},
+	updatedAt: ticket.updatedAt,
+});
+
+/**
+ * A run ID that crosses the link: opaque letters, digits, `_` and `-` (the factory's are UUIDs). Anything else, such as
+ * a path, is left out.
+ */
+const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+
+const runBrief = (run: Static<typeof Run>): RunBrief => ({
+	...(RUN_ID.test(run.id) ? { id: run.id } : {}),
+	stage: run.stage,
+	task: run.task,
+	status: run.status,
+	outcomeKind: run.outcomeKind,
+	round: run.round,
+	startedAt: run.startedAt,
+	endedAt: run.endedAt,
+});
+
+const agentBrief = (agent: Static<typeof Agent>): AgentBrief => ({
+	...(RUN_ID.test(agent.runId) ? { runId: agent.runId } : {}),
+	ticket: agent.ticket,
+	stage: agent.stage,
+	task: agent.task,
+	model: agent.model,
+	startedAt: agent.startedAt,
+});

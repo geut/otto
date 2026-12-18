@@ -3,16 +3,17 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { CREDENTIALS_FILE, resolveConfig } from "./config.ts";
+import { Factory, loadFactoryConfig, loadFactoryToken, MAKE_A_TOKEN, TOKEN_FILE } from "./factory.ts";
 import { Journal } from "./journal.ts";
 import { Link } from "./link.ts";
 import { checkSocketPath, LinkNotRunning, linkStatus, sayThroughLink, serveLocal } from "./local.ts";
-import { displayUrl, redact } from "./redact.ts";
+import { displayUrl, Redactor, redact, urlHoldsSecret } from "./redact.ts";
 import { ensureTuiNode } from "./tui/node.ts";
 
 const USAGE = `Usage:
   otto link          Link this factory to Otto and keep it linked. Serves \`otto say\` on this machine.
   otto say <text>    Say a line to Otto through the running link, and print its answer.
-  otto status        Show whether the link is up.
+  otto status        Show whether the link is up, and the factory and client the bridge reads it as.
   otto tui           Open the Conversation with Otto in this terminal. Needs Node 26.5.1 or later.
   otto tui --serve   Serve the TUI without opening it, for a Chord client with the owner token (any Node 24).
 
@@ -21,27 +22,79 @@ Environment:
                              links to Otto's Chord endpoint on the same origin (/chord).
   OTTO_ACCESS_CLIENT_ID      The bridge's Cloudflare Access service token: its client ID...
   OTTO_ACCESS_CLIENT_SECRET  ...and its secret. Set both or neither; sent on every connection, over wss:// (or ws:// to 127.0.0.1 or [::1]).
-  OTTO_HOME                  Where the bridge keeps its journal, socket, credentials and TUI data (default ~/.otto)
+  OTTO_HOME                  Where the bridge keeps its journal, socket, credentials, factory token and TUI data
+                             (default ~/.otto)
+  OTTO_FACTORY_URL           The factory API's origin, no path (default http://127.0.0.1:7731)
+  OTTO_FACTORY_TOKEN         The bridge's read token for the factory. Or put it in $OTTO_HOME/${TOKEN_FILE}, a regular
+                             file only you can read (mode 0600).
 
 \`otto link\` and \`otto tui\` read Otto's URL and the service token from $OTTO_HOME/${CREDENTIALS_FILE} (owner-only,
 mode 0600), as setup writes it; the environment variables above override it. With no token, they dial without one.
+
+\`otto link\` reads the factory for Otto with its own read-only token. Make it once, in the repo that owns .factory/:
+  factory token create otto --scope read
+The token stays on this machine: the bridge sends it only as the Authorization header of GET requests to fixed read
+routes on OTTO_FACTORY_URL, never to Otto. Without it, says to Otto still work and factory reads are refused. Otto gets
+an allowlist of the factory's fields and no structured local paths, but the factory's free text (titles, status
+reasons, task labels) crosses as it is and may mention local paths.
 `;
 
 const home = process.env.OTTO_HOME || join(homedir(), ".otto");
 const socketPath = join(home, "link.sock");
 
-const logLine = (line: string) => process.stderr.write(`${new Date().toISOString().slice(11, 19)} ${line}\n`);
+// Every line `otto link`, `say` and `status` print goes through this, so neither the factory token nor the Access
+// secret reaches the terminal once known. Each is added as soon as it is read, before anything else is checked.
+const redactor = new Redactor();
+const print = (stream: NodeJS.WriteStream, text: string) => stream.write(redactor.redact(text));
+const logLine = (line: string) => print(process.stderr, `${new Date().toISOString().slice(11, 19)} ${line}\n`);
 
-async function link(): Promise<void> {
+async function link(): Promise<number> {
+	// Whatever fails later, while it runs, is reported here: scrubbed, and with no stack (it could name paths).
+	const unexpected = (error: unknown) => {
+		logLine(`stopping on an unexpected error: ${error instanceof Error ? error.message : String(error)}`);
+		process.exit(1);
+	};
+	process.on("uncaughtException", unexpected);
+	process.on("unhandledRejection", unexpected);
+	const factoryConfig = loadFactoryConfig(process.env, home, (token) => redactor.add(token));
 	const { url: dial, headers, clientId } = resolveConfig(home);
+	redactor.add(headers["CF-Access-Client-Secret"]);
+	// Checked before anything dials: `nodeSocket` dials the URL as given. Only the factory token is refused here: the
+	// Access secret goes to Otto anyway, and a URL holding it is only hidden when shown.
+	const { token } = factoryConfig;
+	const holdsToken = (url: string) => token !== undefined && urlHoldsSecret(url, token);
+	if (holdsToken(dial)) {
+		logLine("OTTO_URL contains the factory token: not connecting to it. The token never goes to Otto.");
+		return 1;
+	}
+	// The Access headers go to Otto on every upgrade, before any frame is scrubbed: neither may hold the factory token,
+	// and the Access secret may not be part of it (a token pasted into the wrong setting).
 	const secret = headers["CF-Access-Client-Secret"];
-	const log = (line: string) => logLine(secret ? redact(line, [secret]) : line);
+	if (
+		token !== undefined &&
+		(Object.values(headers).some(holdsToken) ||
+			(secret !== undefined && token.toLowerCase().includes(secret.toLowerCase())))
+	) {
+		logLine(
+			"The Access service token and the factory token overlap: not connecting to Otto. Give each its own value; the factory token never goes to Otto.",
+		);
+		return 1;
+	}
+	const log = logLine;
+	if (factoryConfig.token === undefined) {
+		log(`no factory token: Otto's factory reads will be refused until there is one. ${MAKE_A_TOKEN}`);
+		log("Says to Otto still work.");
+	}
 	let reachable = true;
 	const link = new Link({
 		url: dial,
 		headers,
 		journal: new Journal(join(home, "journal.json")),
 		log,
+		redact: redactor.redact,
+		holdsSecret: holdsToken,
+		// Otto reads only once linked, and `factory` is made just below.
+		read: (name, params) => factory.read(name, params),
 		onStatus: (status) => {
 			if (status === "online") {
 				log(`linked to Otto at ${url}`);
@@ -53,9 +106,12 @@ async function link(): Promise<void> {
 			}
 		},
 	});
+	// The link's own redaction (both secrets), which the projection checks a `displayRef` against.
+	const factory = new Factory({ url: factoryConfig.url, token: factoryConfig.token, redact: link.redact });
 	// Otto's URL as it may be shown: no credentials in it.
 	const url = link.url;
-	const server = await serveLocal(link, socketPath);
+	const server = await serveLocal(link, socketPath, { factory, redact: redactor.redact, log });
+	log(`reading the factory at ${factory.url}`);
 	link.start();
 	log(`connecting to ${url}${clientId ? ` with Access service token ${clientId}` : ""}`);
 	const stop = () => {
@@ -65,6 +121,7 @@ async function link(): Promise<void> {
 	};
 	process.once("SIGINT", stop);
 	process.once("SIGTERM", stop);
+	return -1; // keeps running
 }
 
 async function say(text: string): Promise<number> {
@@ -73,21 +130,26 @@ async function say(text: string): Promise<number> {
 		text,
 		onEvent: (event) => {
 			if (event.type === "said" && event.status !== "online") {
-				process.stderr.write("(Otto can't be reached right now; your line waits in the bridge until it can.)\n");
+				print(process.stderr, "(Otto can't be reached right now; your line waits in the bridge until it can.)\n");
 			}
 		},
 	});
 	if (outcome.kind === "answer") {
-		process.stdout.write(`${outcome.text}\n`);
+		print(process.stdout, `${outcome.text}\n`);
 		return 0;
 	}
-	process.stderr.write(`Otto didn't answer: ${outcome.reason}${outcome.detail ? `: ${outcome.detail}` : ""}\n`);
+	print(process.stderr, `Otto didn't answer: ${outcome.reason}${outcome.detail ? `: ${outcome.detail}` : ""}\n`);
 	return 1;
 }
 
 async function status(): Promise<number> {
-	const { status, url, pending } = await linkStatus(socketPath);
-	process.stdout.write(`${status} (${url}), ${pending} unanswered\n`);
+	const { status, url, pending, factory } = await linkStatus(socketPath);
+	let text = `${status} (${url}), ${pending} unanswered\n`;
+	if (factory !== undefined) {
+		const client = factory.client ? `as ${factory.client.name} (scope ${factory.client.scope})` : "";
+		text += `factory ${factory.url} ${[client, factory.problem].filter(Boolean).join(", ")}\n`;
+	}
+	print(process.stdout, text);
 	return status === "online" ? 0 : 1;
 }
 
@@ -146,12 +208,20 @@ async function tui(args: string[]): Promise<number> {
 
 async function main(argv: string[]): Promise<number> {
 	const [command, ...rest] = argv;
-	// `link`, `say` and `status` use the Unix socket; `otto tui` doesn't, so its Node gate is the first thing it checks.
-	if (command === "link" || command === "say" || command === "status") checkSocketPath(socketPath);
+	if (command === "link" || command === "say" || command === "status") {
+		// Know the factory token before anything else can fail, so no message shows it. Its file is opened nonblocking,
+		// so this never waits. `link` stops on a bad setting when it loads its config; `say` and `status` only load the
+		// token to scrub it from what they print. Neither touches the Access credentials: the running link scrubs what it
+		// answers them with, and `link` loads them only after its own factory and socket checks.
+		try {
+			loadFactoryToken(process.env, home, (token) => redactor.add(token));
+		} catch {}
+		// They use the Unix socket; `otto tui` doesn't, so its Node gate is the first thing it checks.
+		checkSocketPath(socketPath);
+	}
 	switch (command) {
 		case "link":
-			await link();
-			return -1; // keeps running
+			return link();
 		case "say": {
 			const text = rest.join(" ").trim();
 			if (text === "") break;
@@ -164,10 +234,10 @@ async function main(argv: string[]): Promise<number> {
 		case "help":
 		case "--help":
 		case "-h":
-			process.stdout.write(USAGE);
+			print(process.stdout, USAGE);
 			return 0;
 	}
-	process.stderr.write(USAGE);
+	print(process.stderr, USAGE);
 	return 2;
 }
 
@@ -176,7 +246,7 @@ main(process.argv.slice(2)).then(
 		if (code >= 0) process.exitCode = code;
 	},
 	(error: unknown) => {
-		process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+		print(process.stderr, `${error instanceof Error ? error.message : String(error)}\n`);
 		process.exitCode = error instanceof LinkNotRunning ? 3 : 1;
 	},
 );

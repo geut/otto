@@ -1,44 +1,113 @@
 // A scripted model for tests: no key, no network.
-import { createModels, type Models } from "@earendil-works/pi-ai";
-import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
+import {
+	createModels,
+	createProvider,
+	type JsonObject,
+	type Models,
+	type TranscriptContext,
+} from "@earendil-works/pi-ai";
+import {
+	createFauxCore,
+	type FauxResponseFactory,
+	fauxAssistantMessage,
+	fauxToolCall,
+} from "@earendil-works/pi-ai/providers/faux";
 import type { ModelRef } from "./model.ts";
 
 export const ECHO_MODEL: ModelRef = { provider: "faux", modelId: "faux-1" };
 
 export type EchoModelOptions = {
-	/** Before answering a line that starts with "slow", wait this long (to stop a run midway). */
+	/** Before answering (or calling a tool for) a line that starts with "slow", wait this long (to stop a run midway). */
 	readonly slowMs?: number;
 	/** Counts the model's requests. */
 	readonly calls?: { count: number };
-	/** Stream each answer at about this many tokens (a token is 4 characters) per second; at once by default. */
+	/**
+	 * Stream each answer to a line at about this many tokens (a token is 4 characters) per second; at once by default.
+	 * An answer with a tool's result comes at once, however long the result, unless `paceResults`.
+	 */
 	readonly tokensPerSecond?: number;
+	/** Stream answers with tools' results at `tokensPerSecond` too (keep them short). */
+	readonly paceResults?: boolean;
+	/** A line matching one of these makes the model call its tool, and then answer with the tool's result. */
+	readonly toolCalls?: readonly ScriptedToolCall[];
+	/**
+	 * How the model answers with a tool's result. By default it repeats the whole result; a test gives its own wording
+	 * (one that drops what the result said, say) to see what Otto adds whatever the model writes.
+	 */
+	readonly answerWith?: (result: ToolResultSeen) => string;
 };
+
+/** A tool's result, as the scripted model sees it. */
+export type ToolResultSeen = { readonly tool: string; readonly text: string; readonly isError: boolean };
+
+export type ScriptedToolCall = {
+	readonly line: RegExp;
+	readonly tool: string;
+	/** The call's arguments, or a function making them from the line. */
+	readonly args?: JsonObject | ((line: string) => JsonObject);
+	/** More calls the model makes in the same turn, for a reply that draws on several reads. */
+	readonly also?: ReadonlyArray<Omit<ScriptedToolCall, "line" | "also">>;
+};
+
+type Part = { type: string; text?: string };
+const textOf = (content: unknown) =>
+	typeof content === "string"
+		? content
+		: ((content as Part[] | undefined) ?? []).map((part) => part.text ?? "").join("");
 
 /**
  * Answers each line with `heard "<line>" (line <n>)`, where n counts the owner's lines the model can see: a
  * Conversation that carries on shows a growing n.
+ *
+ * A line matching one of `toolCalls` gets a call of its tool (and its `also` calls) instead, and the tools' results get
+ * the answer `<tool> answered: <text>`, or `<tool> failed: <text>` for an error result, one line per result.
  */
 export function echoModels(options: EchoModelOptions = {}): Models {
-	const faux = fauxProvider(
-		options.tokensPerSecond ? { tokensPerSecond: options.tokensPerSecond, tokenSize: { min: 1, max: 1 } } : {},
+	const respond: FauxResponseFactory = async (context: TranscriptContext) => {
+		if (options.calls) options.calls.count += 1;
+		// The turn's tool results, oldest first: the model answers with them.
+		const results: ToolResultSeen[] = [];
+		for (let i = context.messages.length - 1; i >= 0; i--) {
+			const message = context.messages[i];
+			if (message?.role !== "toolResult") break;
+			results.unshift({ tool: message.toolName, text: textOf(message.content), isError: message.isError });
+		}
+		if (results.length > 0) {
+			const answer = (result: ToolResultSeen) =>
+				options.answerWith?.(result) ?? `${result.tool} ${result.isError ? "failed" : "answered"}: ${result.text}`;
+			return fauxAssistantMessage(results.map(answer).join("\n"));
+		}
+		const lines = context.messages.filter((message) => message.role === "user");
+		const text = textOf(lines.at(-1)?.content);
+		if (text.startsWith("slow") && options.slowMs) await new Promise((resolve) => setTimeout(resolve, options.slowMs));
+		const call = options.toolCalls?.find(({ line }) => line.test(text));
+		if (call !== undefined) {
+			const calls = [call, ...(call.also ?? [])].map(({ tool, args }) =>
+				fauxToolCall(tool, typeof args === "function" ? args(text) : (args ?? {})),
+			);
+			return fauxAssistantMessage(calls, { stopReason: "toolUse" });
+		}
+		return fauxAssistantMessage(`heard ${JSON.stringify(text)} (line ${lines.length})`);
+	};
+	// One faux provider over two cores: the paced one answers lines, the instant one answers with tools' results.
+	const ids = { api: "faux-echo", provider: ECHO_MODEL.provider };
+	const paced = createFauxCore(
+		options.tokensPerSecond ? { ...ids, tokensPerSecond: options.tokensPerSecond, tokenSize: { min: 1, max: 1 } } : ids,
 	);
-	faux.setResponses(
-		Array.from({ length: 1000 }, () => async (context: { messages: Array<{ role: string; content: unknown }> }) => {
-			if (options.calls) options.calls.count += 1;
-			const lines = context.messages.filter((message) => message.role === "user");
-			const last = lines.at(-1)?.content;
-			const text =
-				typeof last === "string"
-					? last
-					: ((last as Array<{ type: string; text?: string }> | undefined) ?? [])
-							.map((part) => part.text ?? "")
-							.join("");
-			if (text.startsWith("slow") && options.slowMs)
-				await new Promise((resolve) => setTimeout(resolve, options.slowMs));
-			return fauxAssistantMessage(`heard ${JSON.stringify(text)} (line ${lines.length})`);
-		}),
-	);
+	const instant = createFauxCore(ids);
+	for (const core of [paced, instant]) core.setResponses(Array.from({ length: 1000 }, () => respond));
+	const coreFor = (context: TranscriptContext) =>
+		context.messages.at(-1)?.role === "toolResult" && !options.paceResults ? instant : paced;
+	const provider = createProvider({
+		id: ECHO_MODEL.provider,
+		auth: { apiKey: { name: "Faux", resolve: async () => ({ auth: {} }) } },
+		models: paced.models,
+		api: {
+			stream: (model, context, streamOptions) => coreFor(context).stream(model, context, streamOptions),
+			streamSimple: (model, context, streamOptions) => coreFor(context).streamSimple(model, context, streamOptions),
+		},
+	});
 	const models = createModels();
-	models.setProvider(faux.provider);
+	models.setProvider(provider);
 	return models;
 }

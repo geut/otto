@@ -1,5 +1,6 @@
-// Otto's host for the end-to-end tests: the real object and Worker, with a scripted model, a debug route, and a
-// test-only route for the owner.
+// Otto's host for the end-to-end tests: the real object and Worker, with a scripted model, a debug route, and a test-only
+// route for the owner. The model calls `factory_status` for a line about what's running, `factory_ticket` for "why is
+// <ticket> paused?", and `factory_stats` for "how is the factory doing?".
 import type { Models } from "@earendil-works/pi-ai";
 import { echoModels } from "@otto/core/testing";
 import { authorize, withCaller } from "../src/access.ts";
@@ -16,7 +17,28 @@ export class TestOtto extends OttoObject {
 	readonly #modelCalls = { count: 0 };
 
 	protected override async models(): Promise<Models> {
-		return echoModels({ slowMs: 4_000, tokensPerSecond: 10, calls: this.#modelCalls });
+		return echoModels({
+			slowMs: 4_000,
+			tokensPerSecond: 10,
+			calls: this.#modelCalls,
+			toolCalls: [
+				{ line: /what's running/, tool: "factory_status" },
+				{
+					line: /^why is \S+ paused\?/,
+					tool: "factory_ticket",
+					args: (line) => ({ ticket: line.split(" ")[2] ?? "" }),
+				},
+				{ line: /^how is the factory doing\?/, tool: "factory_stats" },
+			],
+		});
+	}
+
+	/** Every message a socket sent this instance, so a test can check what Otto received (none holds the factory token). */
+	readonly #received: string[] = [];
+
+	override async webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer): Promise<void> {
+		this.#received.push(typeof raw === "string" ? raw : new TextDecoder().decode(raw));
+		return super.webSocketMessage(ws, raw);
 	}
 
 	/**
@@ -55,8 +77,18 @@ export class TestOtto extends OttoObject {
 			sockets: this.ctx
 				.getWebSockets()
 				.map((ws) => ({ tags: this.ctx.getTags(ws), caller: this.callerOf(ws) ?? null })),
+			/**
+			 * The same, open ones only. A socket the object closed stays listed, closing, until the peer answers the close,
+			 * which a busy client can take a while to do.
+			 */
+			openSockets: this.ctx
+				.getWebSockets()
+				.filter((ws) => ws.readyState === WebSocket.OPEN)
+				.map((ws) => ({ tags: this.ctx.getTags(ws), caller: this.callerOf(ws) ?? null })),
 			/** How many Chord links (`otto tui`) are open. */
 			chords: this.ctx.getWebSockets(CHORD).length,
+			/** Every message a socket sent this instance (since it last started). */
+			received: this.#received,
 		};
 	}
 }

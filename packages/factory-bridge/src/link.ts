@@ -5,13 +5,14 @@ import {
 	type OttoMessage,
 	PROTOCOL_VERSION,
 	parseOttoMessage,
+	type ReadResult,
 	type SayId,
 	type SayOutcome,
 } from "@otto/core/protocol";
 import { Agent } from "undici";
 import { websocketScheme } from "./config.ts";
 import type { Journal } from "./journal.ts";
-import { displayUrl, redact } from "./redact.ts";
+import { displayUrl, redact, redactStrings } from "./redact.ts";
 
 /** `online` once Otto has welcomed this connection. */
 export type LinkStatus = "connecting" | "online" | "offline" | "stopped";
@@ -62,11 +63,26 @@ const nodeSocket: SocketFactory = (url, headers) => {
 	return socket;
 };
 
+/** Makes one of Otto's reads. Never throws. */
+export type Reader = (name: string, params: unknown) => Promise<ReadResult>;
+
 export type LinkOptions = {
 	readonly url: string;
 	readonly journal: Journal;
 	readonly headers?: Record<string, string>;
 	readonly log?: (line: string) => void;
+	/** Answers Otto's `read` messages. Without one, every read is refused. */
+	readonly read?: Reader;
+	/**
+	 * Scrubs secrets (the factory token) from one string value. The link applies it, after scrubbing its own header
+	 * values, to every string in a message before serializing it, and to every log line.
+	 */
+	readonly redact?: (text: string) => string;
+	/**
+	 * Whether a URL could carry the factory token once a client interprets it; such a URL is never dialled. Defaults to
+	 * whether `redact` would change it.
+	 */
+	readonly holdsSecret?: (url: string) => boolean;
 	readonly onStatus?: (status: LinkStatus) => void;
 	readonly socket?: SocketFactory;
 	/** The runtime answers `ping` with `pong` without waking Otto. */
@@ -85,14 +101,19 @@ export type LinkOptions = {
  * has is the same answer.
  */
 export class Link {
-	readonly #options: Required<Omit<LinkOptions, "headers" | "onStatus">> & Pick<LinkOptions, "onStatus">;
+	readonly #options: Required<Omit<LinkOptions, "headers" | "onStatus" | "holdsSecret">> &
+		Pick<LinkOptions, "onStatus">;
 	readonly #headers: Record<string, string>;
 	readonly #shownUrl: string;
-	/** The header values, which no log line shows. */
-	readonly #secrets: readonly string[];
+	/** Whether a URL holds the factory token, as is or once a client reads it. Such a URL is never dialled. */
+	readonly #holdsToken: (url: string) => boolean;
 	readonly #waiters = new Map<SayId, Set<(outcome: SayOutcome) => void>>();
 	readonly #timers = new Set<ReturnType<typeof setTimeout>>();
 	#socket: LinkSocket | undefined;
+	/** The socket Otto welcomed at this bridge's protocol. Reads are answered only on it. */
+	#welcomed: LinkSocket | undefined;
+	/** The socket being dropped: nothing more it sends is handled, a late welcome included. */
+	#dropping: LinkSocket | undefined;
 	#status: LinkStatus = "stopped";
 	#attempt = 0;
 	#ping: ReturnType<typeof setInterval> | undefined;
@@ -104,20 +125,33 @@ export class Link {
 		// error that quotes a header, or a peer that echoes one back in a close reason or a message).
 		const secrets = Object.values(headers);
 		const log = options.log ?? (() => {});
+		const extra = options.redact ?? ((text: string) => text);
+		// Every secret the bridge holds, together: the Access secret in the headers, and whatever `redact` scrubs.
+		const scrub = (text: string) => extra(redact(text, secrets));
 		this.#options = {
 			socket: nodeSocket,
+			read: async () => ({ ok: false, failure: { kind: "refused", reason: "this bridge makes no factory reads" } }),
 			pingEveryMs: 30_000,
 			pongWithinMs: 10_000,
 			closeWithinMs: 3_000,
 			retryMinMs: 500,
 			retryMaxMs: 30_000,
 			...options,
-			log: (line) => log(redact(line, secrets)),
+			redact: scrub,
+			log: (line) => log(scrub(line)),
 		};
+		// The Access secret may sit in Otto's URL (it is hidden when shown); the factory token never may.
+		// Without a `holdsSecret`, a URL that `redact` would change holds the token.
+		this.#holdsToken = options.holdsSecret ?? ((url) => extra(url) !== url);
 		this.#headers = headers;
-		this.#secrets = secrets;
-		this.#shownUrl = displayUrl(options.url, secrets);
+		this.#shownUrl = scrub(displayUrl(options.url, secrets));
 	}
+
+	/**
+	 * The redaction every string the link sends or logs goes through: its header values and `redact`'s secrets. A
+	 * projection that must survive it unchanged checks against this.
+	 */
+	readonly redact = (text: string): string => this.#options.redact(text);
 
 	get status(): LinkStatus {
 		return this.#status;
@@ -141,6 +175,7 @@ export class Link {
 	stop(): void {
 		const socket = this.#socket;
 		this.#socket = undefined;
+		this.#welcomed = undefined;
 		this.#stopPing();
 		for (const timer of this.#timers) clearTimeout(timer);
 		this.#timers.clear();
@@ -171,9 +206,16 @@ export class Link {
 
 	#connect(): void {
 		this.#setStatus("connecting");
+		const url = this.#options.url;
+		if (this.#holdsToken(url) || Object.values(this.#headers).some(this.#holdsToken)) {
+			// The URL or an Access header holds the factory token: dialling would hand it to whoever answers. Never print it.
+			this.#options.log("won't connect to Otto: its URL or Access service token contains the factory token");
+			this.stop();
+			return;
+		}
 		let socket: LinkSocket;
 		try {
-			socket = this.#options.socket(this.#options.url, this.#headers);
+			socket = this.#options.socket(url, this.#headers);
 		} catch (error) {
 			// The error may quote a header it refused: the log redacts it.
 			this.#options.log(
@@ -195,7 +237,7 @@ export class Link {
 	}
 
 	#receive(socket: LinkSocket, data: unknown): void {
-		if (socket !== this.#socket) return;
+		if (socket !== this.#socket || socket === this.#dropping) return;
 		const raw =
 			typeof data === "string" ? data : data instanceof ArrayBuffer ? new TextDecoder().decode(data) : undefined;
 		if (raw === undefined) {
@@ -210,13 +252,21 @@ export class Link {
 		const message = parseOttoMessage(raw);
 		// Redacted before it is cut short: a cut could split a secret, and its prefix would then go unredacted.
 		if (message === undefined)
-			this.#options.log(`ignored a message that isn't Otto's: ${redact(raw, this.#secrets).slice(0, 120)}`);
-		else this.#handle(message);
+			// A fixed line, without the payload: escapes in it (JSON's \u, say) could hide a secret from redaction.
+			this.#options.log(`ignored a message that isn't Otto's (${raw.length} characters)`);
+		else this.#handle(socket, message);
 	}
 
-	#handle(message: OttoMessage): void {
+	#handle(socket: LinkSocket, message: OttoMessage): void {
 		switch (message.type) {
 			case "welcome": {
+				if (message.protocol !== PROTOCOL_VERSION) {
+					// An Otto of another version: stay offline, and try again later (it may be upgraded meanwhile).
+					this.#options.log(`Otto speaks protocol ${message.protocol}; this bridge speaks ${PROTOCOL_VERSION}`);
+					this.#drop(socket, "protocol mismatch");
+					return;
+				}
+				this.#welcomed = socket;
 				this.#attempt = 0;
 				this.#setStatus("online");
 				const pending = this.#options.journal.pending();
@@ -230,7 +280,27 @@ export class Link {
 				return;
 			case "refused":
 				this.#options.log(`Otto refused a message: ${message.reason}`);
+				// Before a welcome, a refusal is of the hello: the handshake failed (an Otto of another protocol, say).
+				// Drop the connection and try again later, as for a welcome at another version.
+				if (socket !== this.#welcomed) this.#drop(socket, "Otto refused the handshake");
 				return;
+			case "read": {
+				// Only a connection Otto welcomed at this protocol may make the bridge read the factory.
+				if (socket !== this.#welcomed) {
+					this.#options.log("ignored a read before Otto's welcome");
+					return;
+				}
+				const { requestId, read, params } = message;
+				void this.#options
+					.read(read, params)
+					.catch((): ReadResult => ({ ok: false, failure: { kind: "factory_unreachable" } }))
+					.then((result) => {
+						// The connection that asked is gone: its result goes nowhere else.
+						if (socket !== this.#socket || socket !== this.#welcomed) return;
+						this.#send({ type: "read_result", requestId, result });
+					});
+				return;
+			}
 			default: {
 				const _exhaustive: never = message;
 			}
@@ -239,7 +309,12 @@ export class Link {
 
 	#settle(sayId: SayId, outcome: SayOutcome): void {
 		// An answer to a say already answered (it was sent twice) finds nothing.
-		this.#options.journal.remove(sayId);
+		try {
+			this.#options.journal.remove(sayId);
+		} catch (error) {
+			// Still answered: it may be sent again after a restart, and Otto's answer to it is the same.
+			this.#options.log(error instanceof Error ? error.message : "the journal can't be written");
+		}
 		const waiters = this.#waiters.get(sayId);
 		this.#waiters.delete(sayId);
 		for (const resolve of waiters ?? []) resolve(outcome);
@@ -247,7 +322,9 @@ export class Link {
 
 	#send(message: Parameters<typeof encode>[0]): void {
 		try {
-			this.#socket?.send(encode(message));
+			// Whatever the message holds, no secret crosses the link. Each string is scrubbed before the message is
+			// serialized, so the frame stays valid JSON.
+			this.#socket?.send(encode(redactStrings(message, this.#options.redact)));
 		} catch {
 			// Closing: the next connection sends the journal again.
 		}
@@ -257,6 +334,8 @@ export class Link {
 	#drop(socket: LinkSocket, why: string): void {
 		if (socket !== this.#socket) return;
 		this.#options.log(`dropping the link: ${why}`);
+		this.#dropping = socket;
+		this.#welcomed = undefined;
 		this.#stopPing();
 		try {
 			socket.close(4001, why);
@@ -269,6 +348,7 @@ export class Link {
 		if (socket !== this.#socket) return;
 		Link.#detach(socket);
 		this.#socket = undefined;
+		this.#welcomed = undefined;
 		this.#stopPing();
 		// A failed attempt closes too: say so only when a link that was up went down.
 		if (this.#status === "online") this.#options.log(`link ${why}`);

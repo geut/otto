@@ -1,6 +1,7 @@
 // What the TUI draws, as lines: Otto's Conversation (its newest lines that fit), the answer streaming in, and the
 // prompt. Pure, so it is tested without a terminal.
 
+import { SNAPSHOT_LABEL } from "@otto/core/conversation";
 import stringWidth from "string-width";
 
 export type ScreenLine = { readonly id: string; readonly who: "owner" | "otto"; readonly text: string };
@@ -89,6 +90,65 @@ function said(who: ScreenLine["who"], text: string, width: number): string[] {
 	return wrap(text, Math.max(1, width - LABEL[who].length)).map((row, i) => (i === 0 ? LABEL[who] : INDENT) + row);
 }
 
+/** A labelled line's block: its rows, how many of them its label takes, and its label compacted, for a short pane. */
+type Block = { rows: string[]; label: number; compact?: string[] };
+
+/**
+ * A Snapshot label shortened to what must stay in view: whether the reply is not live or partly live, and the time and
+ * age of every part from the Snapshot ("[Partly live; Snapshot as of 14:02 UTC (12 minutes ago)]"), or that there is no
+ * Snapshot to answer from.
+ */
+function compactLabel(label: string): string {
+	const kind = label.startsWith("[Partly live") ? "Partly live" : "Not live";
+	const ages = [...label.matchAll(/ as of ((?:\d{4}-\d\d-\d\d )?\d\d:\d\d UTC \([^)]*\))/g)].map((match) => match[1]);
+	const none = label.includes("there is no Snapshot of") ? "; some parts have no Snapshot" : "";
+	return ages.length === 0 ? `[${kind}; no Snapshot]` : `[${kind}; Snapshot as of ${ages.join(", ")}${none}]`;
+}
+
+/**
+ * One said line's rows, and the rows of its Snapshot label (its first line, when an Otto line has one): what isn't
+ * live and how old it is, which stays in view with any of the line's text.
+ */
+function block(line: ScreenLine, width: number): Block {
+	const rows = said(line.who, line.text, width);
+	const first = line.text.split("\n", 1)[0] ?? "";
+	if (line.who !== "otto" || !SNAPSHOT_LABEL.test(first)) return { rows, label: 0 };
+	return {
+		rows,
+		label: Math.min(said("otto", first, width).length, rows.length - 1),
+		compact: said("otto", compactLabel(first), width),
+	};
+}
+
+/**
+ * The newest `room` rows of the blocks. Newer blocks show whole; only the oldest block in view can be cut. When that
+ * block is a labelled line cut in its middle, its label takes its top rows instead of its older text, so no answer from
+ * the Snapshot shows without its label: whole when it fits above a row of the text, else compacted to its ages. When
+ * not even that fits in the rows it has, its text is withheld: the compact label alone when it is the only block in
+ * view, else the cut block is left out and the newer ones show.
+ */
+function newest(blocks: readonly Block[], room: number): string[] {
+	const rows = blocks.flatMap((b, i) => b.rows.map((row, at) => ({ row, block: i, at })));
+	const shown = rows.slice(Math.max(0, rows.length - room));
+	const top = shown[0];
+	if (room === 0 || top === undefined) return shown.map(({ row }) => row);
+	const cut = blocks[top.block];
+	if (cut === undefined || cut.label === 0 || top.at === 0) return shown.map(({ row }) => row);
+	// The newer blocks, whole, and the rows left for the cut one above them.
+	const newer = shown.filter(({ block }) => block !== top.block).map(({ row }) => row);
+	const space = room - newer.length;
+	const tail = (from: number, count: number) => cut.rows.slice(Math.max(from, cut.rows.length - count));
+	let head: string[];
+	if (cut.label < space) {
+		head = [...cut.rows.slice(0, cut.label), ...tail(cut.label, space - cut.label)];
+	} else {
+		const compact = cut.compact ?? [];
+		if (compact.length < space) head = [...compact, ...tail(cut.label, space - compact.length)];
+		else head = newer.length === 0 ? compact.slice(0, space) : [];
+	}
+	return [...head, ...newer];
+}
+
 export function screen(input: ScreenInput, options: ScreenOptions): string[] {
 	const accent = options.accent ?? ((text) => text);
 	const muted = options.muted ?? ((text) => text);
@@ -109,9 +169,12 @@ export function screen(input: ScreenInput, options: ScreenOptions): string[] {
 	const [first = "", ...more] = wrap(`Otto${status === "" ? "" : ` · ${status}`}`, width);
 	const header = [accent("Otto") + muted(first.slice(4)), ...more.map((row) => muted(row))];
 
-	const body = input.entries.flatMap((line) => said(line.who, line.text, width));
-	if (input.answering && reach === "up") body.push(...said("otto", input.answer === "" ? "…" : input.answer, width));
-	if (input.live && reach === "up" && body.length === 0) body.push(muted("Say something to Otto."));
+	const blocks = input.entries.map((line) => block(line, width));
+	if (input.answering && reach === "up") {
+		blocks.push(block({ id: "answer", who: "otto", text: input.answer === "" ? "…" : input.answer }, width));
+	}
+	if (input.live && reach === "up" && blocks.length === 0)
+		blocks.push({ rows: [muted("Say something to Otto.")], label: 0 });
 
 	// User-supplied line breaks in notices and the prompt show as `^J`.
 	const row = (text: string) => literal(text).replaceAll("\n", "^J");
@@ -142,5 +205,5 @@ export function screen(input: ScreenInput, options: ScreenOptions): string[] {
 	const footer = [...note, prompt];
 	// The newest lines that fit between the header (all its rows) and the footer.
 	const room = Math.max(0, options.rows - header.length - 1 - footer.length);
-	return [...header, "", ...body.slice(Math.max(0, body.length - room)), ...footer];
+	return [...header, "", ...newest(blocks, room), ...footer];
 }

@@ -5,7 +5,7 @@ import { createModels, InMemoryCredentialStore, type Models } from "@earendil-wo
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import type { Report, Wake } from "@earendil-works/pi-durable";
 import { openDurableObjectSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
-import { BridgeLink, Otto, type OttoPrincipal, parseModelRef } from "@otto/core";
+import { BridgeLink, type FactoryReads, Otto, type OttoPrincipal, parseModelRef } from "@otto/core";
 import { encode, type OttoMessage } from "@otto/core/protocol";
 import { type AccessEnv, type Caller, callerFrom } from "./access.ts";
 import { alarmTime, EXPIRED, isExpired, socketDue } from "./expiry.ts";
@@ -16,6 +16,12 @@ const HEARTBEAT_MS = 60_000;
 const BRIDGE = "bridge";
 /** The tag of Chord sockets (`/chord`): a Chord link is open only while `otto tui` runs, as it keeps the object awake. */
 export const CHORD = "chord";
+
+/**
+ * What a socket keeps across hibernation: its Access caller, and for a bridge socket whether Otto welcomed it at its
+ * protocol. The welcome sits beside the caller, never in its place.
+ */
+type Attachment = Caller & { readonly welcomed?: true };
 
 export type Env = AccessEnv & {
 	readonly OTTO: DurableObjectNamespace<OttoObject>;
@@ -49,7 +55,10 @@ export class OttoObject extends DurableObject<Env> {
 			const current = await ctx.storage.getAlarm();
 			if (current === null || current > fallback) await ctx.storage.setAlarm(fallback);
 
+			// The factory read tools read through the bridge's link, which exists only once Otto is open.
+			const factory: FactoryReads = { read: (name, params) => this.#link.read(name, params) };
 			this.#otto = await Otto.open({
+				factory,
 				storage: await openDurableObjectSqliteStorage(ctx.storage),
 				models: await this.models(),
 				model: parseModelRef(env.OTTO_MODEL),
@@ -61,7 +70,9 @@ export class OttoObject extends DurableObject<Env> {
 					}),
 				onReport: (report) => this.#report(report),
 			});
-			this.#link = new BridgeLink(this.#otto, (message) => this.#sendToBridge(message));
+			this.#link = new BridgeLink(this.#otto, (message) => this.#sendToBridge(message), {
+				linked: () => this.ctx.getWebSockets(BRIDGE).some((ws) => this.#readable(ws)),
+			});
 			this.#chord = await this.#otto.serveConversation({
 				onError: (error) => console.error("otto: chord", JSON.stringify(error, errorFields)),
 			});
@@ -108,7 +119,16 @@ export class OttoObject extends DurableObject<Env> {
 		const expired = this.#closeIfExpired(server);
 		// One bridge per Otto: a new connection means the old one is stale. The owner's sockets stay.
 		if (caller.role === BRIDGE && !expired) {
-			for (const old of older) old.close(4000, "replaced by a newer bridge connection");
+			for (const old of older) {
+				// Its welcome goes now, its caller stays: a socket still closing takes no read.
+				const oldCaller = this.callerOf(old);
+				if (oldCaller !== undefined) old.serializeAttachment(oldCaller);
+				try {
+					old.close(4000, "replaced by a newer bridge connection");
+				} catch {
+					// Closing already.
+				}
+			}
 		}
 		// The alarm comes back when this login ends, so the socket closes then even if it stays idle.
 		await this.#setAlarm();
@@ -117,7 +137,34 @@ export class OttoObject extends DurableObject<Env> {
 
 	/** Who holds a socket and when their Access login ends, as the Worker verified it on connect. */
 	protected callerOf(ws: WebSocket): Caller | undefined {
-		return (ws.deserializeAttachment() as Caller | null) ?? undefined;
+		const attachment = ws.deserializeAttachment() as Attachment | null;
+		return attachment === null ? undefined : { role: attachment.role, expiresAt: attachment.expiresAt };
+	}
+
+	/** Whether Otto welcomed this bridge socket at its protocol. Kept with the socket, so it outlives hibernation. */
+	#welcomed(ws: WebSocket): boolean {
+		return (ws.deserializeAttachment() as Attachment | null)?.welcomed === true;
+	}
+
+	/** Mark this socket welcomed, keeping its caller. */
+	#welcome(ws: WebSocket): void {
+		const caller = this.callerOf(ws);
+		if (caller !== undefined) ws.serializeAttachment({ ...caller, welcomed: true } satisfies Attachment);
+	}
+
+	/**
+	 * Whether a factory read may go to this socket: the bridge's (never an owner's or a Chord link), open (not replaced or
+	 * closing), welcomed at Otto's protocol, and on a login that hasn't expired.
+	 */
+	#readable(ws: WebSocket): boolean {
+		const caller = this.callerOf(ws);
+		return (
+			this.ctx.getTags(ws).includes(BRIDGE) &&
+			caller?.role === BRIDGE &&
+			ws.readyState === WebSocket.OPEN &&
+			this.#welcomed(ws) &&
+			!isExpired(caller, Date.now())
+		);
 	}
 
 	override async webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer): Promise<void> {
@@ -131,7 +178,22 @@ export class OttoObject extends DurableObject<Env> {
 		}
 		// Only the bridge speaks the link's protocol; the owner's clients (TUI, phone) bring their own later.
 		if (this.callerOf(ws)?.role !== BRIDGE) return;
-		await this.#link.receive(raw);
+		// A socket closing already (refused for its protocol, say) has nothing more admitted.
+		if (ws.readyState !== WebSocket.OPEN) return;
+		const welcomed = () => this.#welcomed(ws);
+		await this.#link.receive(raw, {
+			get welcomed() {
+				return welcomed();
+			},
+			welcome: () => this.#welcome(ws),
+			close: (code, reason) => {
+				try {
+					ws.close(code, reason);
+				} catch {
+					// Closing already.
+				}
+			},
+		});
 	}
 
 	override async webSocketClose(ws: WebSocket, code: number): Promise<void> {
@@ -193,6 +255,8 @@ export class OttoObject extends DurableObject<Env> {
 	#sendToBridge(message: OttoMessage): void {
 		const text = encode(message);
 		for (const ws of this.ctx.getWebSockets(BRIDGE)) {
+			// A read goes only where it can be answered; an answer or a refusal to whichever bridge socket is there.
+			if (message.type === "read" && !this.#readable(ws)) continue;
 			// Never on an expired login: the bridge sends the say again once it has reconnected, and gets this answer.
 			if (this.#closeIfExpired(ws)) continue;
 			try {

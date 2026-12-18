@@ -3,7 +3,9 @@ import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context"
 import type { Models } from "@earendil-works/pi-ai";
 import {
 	type Conversation,
+	type Cursor,
 	createRegistry,
+	type EntryId,
 	Harness,
 	type Report,
 	type Storage,
@@ -11,9 +13,11 @@ import {
 } from "@earendil-works/pi-durable";
 import type { OttoPrincipal } from "./conversation.ts";
 import { ottoExtension } from "./extension.ts";
+import { type FactoryReads, factoryExtension, NO_BRIDGE } from "./factory.ts";
 import type { ModelRef } from "./model.ts";
 import type { SayId, SayOutcome } from "./protocol.ts";
 import { type ServeOptions, serveConversation } from "./serve.ts";
+import { labelled, type ReadSource, readSources } from "./snapshot.ts";
 
 const context = BACKGROUND_CONTEXT;
 
@@ -28,6 +32,8 @@ export type OttoOptions = {
 	 */
 	readonly wakeHost: (wake: Wake) => Promise<void>;
 	readonly onReport?: (report: Report) => void;
+	/** Where Otto's factory read tools read (the bridge's link, in a host). Without one, every read fails at once. */
+	readonly factory?: FactoryReads;
 };
 
 /** Otto over one Harness: the Conversation with its owner. */
@@ -49,6 +55,7 @@ export class Otto {
 	static async open(options: OttoOptions): Promise<Otto> {
 		const registry = createRegistry();
 		registry.install(ottoExtension);
+		registry.install(factoryExtension(options.factory ?? NO_BRIDGE));
 		const harness = await Harness.open(
 			options.storage,
 			{
@@ -98,12 +105,37 @@ export class Otto {
 			};
 		}
 		if (settled.type !== "input") return { kind: "unanswered", reason: "not_input" };
-		const entry = await this.#root.commit((tx) => tx.entry(settled.answer), context);
-		const answer = (entry?.model ?? [])
-			.flatMap((message) => (message.role === "assistant" ? message.content : []))
+		const { entry: first, answer: last } = settled;
+		const entry = await this.#root.commit((tx) => tx.entry(last), context);
+		const messages = (entry?.model ?? []).flatMap((message) => (message.role === "assistant" ? [message] : []));
+		const answer = messages
+			.flatMap((message) => message.content)
 			.map((part) => (part.type === "text" ? part.text : ""))
 			.join("");
-		return { kind: "answer", text: answer };
+		// A read answered from the Snapshot labels the reply itself: the model may word it as it likes, but never as live.
+		// Its age is as of the answer, as the TUI shows it.
+		const at = messages[0]?.timestamp ?? Date.now();
+		return { kind: "answer", text: labelled(answer, await this.#readSources(first, last), at) };
+	}
+
+	/** Where the read tools' results between `first` and `last` (one say's run) came from: live or the Snapshot. */
+	async #readSources(first: EntryId, last: EntryId): Promise<ReadSource[]> {
+		const sources: ReadSource[] = [];
+		let cursor: Cursor | undefined;
+		do {
+			const page = await this.#root.commit(
+				(tx) =>
+					tx.scanEntries(
+						{ conversationId: this.#root.id, minEntryId: first, maxEntryId: last, order: "ascending" },
+						100,
+						cursor,
+					),
+				context,
+			);
+			for (const entry of page.items) sources.push(...readSources(entry));
+			cursor = page.next;
+		} while (cursor !== undefined);
+		return sources;
 	}
 
 	/**

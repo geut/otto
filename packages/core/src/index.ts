@@ -1,6 +1,13 @@
 export { Conversation, OttoHost, type OttoPrincipal } from "./conversation.ts";
 export { ottoExtension } from "./extension.ts";
-export { BridgeLink } from "./link.ts";
+export { type FactoryReads, factoryExtension, NO_BRIDGE } from "./factory.ts";
+export {
+	BridgeLink,
+	type BridgeLinkOptions,
+	type BridgePeer,
+	PROTOCOL_MISMATCH_CODE,
+	READ_TIMEOUT_MS,
+} from "./link.ts";
 export { DEFAULT_MODEL, type ModelRef, parseModelRef } from "./model.ts";
 export { Otto, type OttoOptions } from "./otto.ts";
 export { isSayId, newSayId, type SayId, SayOutcome, toSayId } from "./protocol.ts";

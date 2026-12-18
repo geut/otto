@@ -86,7 +86,7 @@ function pair(id: string | undefined, secret: string | undefined, names: [id: st
  * This machine by address: 127.0.0.0/8 or ::1. Only a numeric address is taken, never a name such as `localhost`,
  * which resolution could send anywhere; so a token sent here never crosses a network.
  */
-function isLoopback(hostname: string): boolean {
+export function isLoopback(hostname: string): boolean {
 	return hostname === "[::1]" || /^127\.\d+\.\d+\.\d+$/.test(hostname);
 }
 

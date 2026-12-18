@@ -1,10 +1,13 @@
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { toSayId } from "@otto/core/protocol";
+import { type ReadResult, toSayId } from "@otto/core/protocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { Factory } from "../src/factory.ts";
 import { Journal } from "../src/journal.ts";
-import { Link, type LinkStatus } from "../src/link.ts";
+import { Link, type LinkStatus, type Reader } from "../src/link.ts";
+import { Redactor } from "../src/redact.ts";
+import { startFakeFactory } from "./fake-factory.ts";
 import { fakeSockets } from "./fake-socket.ts";
 
 const journalFile = () => join(mkdtempSync(join(tmpdir(), "otto-link-")), "journal.json");
@@ -17,29 +20,43 @@ afterEach(() => {
 	vi.useRealTimers();
 });
 
-function start(options: { journal?: Journal; headers?: Record<string, string> } = {}) {
+function start(
+	options: {
+		journal?: Journal;
+		headers?: Record<string, string>;
+		url?: string;
+		read?: Reader;
+		redact?: (text: string) => string;
+		holdsSecret?: (url: string) => boolean;
+		log?: (line: string) => void;
+	} = {},
+) {
 	const fake = fakeSockets();
 	const statuses: LinkStatus[] = [];
 	const journal = options.journal ?? new Journal(journalFile());
 	link = new Link({
-		url: "ws://otto.test/bridge",
+		url: options.url ?? "ws://otto.test/bridge",
 		journal,
 		socket: fake.factory,
 		onStatus: (status) => statuses.push(status),
 		...(options.headers ? { headers: options.headers } : {}),
+		...(options.read ? { read: options.read } : {}),
+		...(options.redact ? { redact: options.redact } : {}),
+		...(options.holdsSecret ? { holdsSecret: options.holdsSecret } : {}),
+		...(options.log ? { log: options.log } : {}),
 	});
 	link.start();
 	return { link, fake, statuses, journal };
 }
 
-const welcome = { type: "welcome", protocol: 1 };
+const welcome = { type: "welcome", protocol: 2 };
 
 describe("Link", () => {
 	it("says hello on connect, and is online once welcomed", () => {
 		const { fake, statuses } = start({ headers: { "CF-Access-Client-Id": "id" } });
 		expect(fake.last.headers).toEqual({ "CF-Access-Client-Id": "id" });
 		fake.last.open();
-		expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 1 }]);
+		expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 2 }]);
 		expect(statuses).toEqual(["connecting"]);
 		fake.last.receive(welcome);
 		expect(statuses).toEqual(["connecting", "online"]);
@@ -68,7 +85,7 @@ describe("Link", () => {
 		await vi.advanceTimersByTimeAsync(1_000);
 		expect(fake.sockets).toHaveLength(2);
 		fake.last.open();
-		expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 1 }]);
+		expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 2 }]);
 		fake.last.receive(welcome);
 		expect(fake.last.messages().at(-1)).toEqual({ type: "say", sayId, text: "hello" });
 
@@ -124,9 +141,9 @@ describe("Link", () => {
 		link.start();
 		expect(link.url).toBe("wss://otto.test/bridge");
 		fake.last.open();
+		fake.last.receive(welcome);
 		fake.last.receive("you sent the-secret");
 		fake.last.receive({ type: "refused", reason: "bad token the-secret" });
-		fake.last.receive(welcome);
 		fake.last.onclose?.({ code: 4000, reason: "echo the-secret" });
 		expect(lines.length).toBeGreaterThanOrEqual(3);
 		for (const line of lines) expect(line).not.toContain("the-secret");
@@ -153,7 +170,21 @@ describe("Link", () => {
 		for (const line of lines) {
 			for (let length = 4; length <= secret.length; length++) expect(line).not.toContain(secret.slice(0, length));
 		}
-		expect(lines[0]).toBe(`ignored a message that isn't Otto's: ${"x".repeat(100)}[redacted] trailing`);
+		expect(lines[0]).toBe(`ignored a message that isn't Otto's (${100 + secret.length + 9} characters)`);
+	});
+
+	it("logs a rejected frame without its payload, so a token hidden in JSON escapes never shows", () => {
+		const lines: string[] = [];
+		const redactor = new Redactor();
+		const token = "fct_escaped-token-0123456789";
+		redactor.add(token);
+		const { fake } = start({ redact: redactor.redact, log: (line) => lines.push(line) });
+		fake.last.open();
+		const escaped = [...token].map((c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`).join("");
+		// Valid JSON that fails Otto's schema, its token spelled in \u escapes.
+		fake.last.receive(`{"type":"welcome","protocol":"${escaped}"}`);
+		expect(lines).toEqual([expect.stringMatching(/^ignored a message that isn't Otto's \(\d+ characters\)$/)]);
+		expect(JSON.parse(`"${escaped}"`)).toBe(token);
 	});
 
 	it("sends says left by an earlier bridge process", () => {
@@ -169,7 +200,7 @@ describe("Link", () => {
 		const { link, fake } = start();
 		fake.last.open();
 		const { sayId } = link.say("early");
-		expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 1 }]);
+		expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 2 }]);
 		fake.last.receive(welcome);
 		expect(fake.last.messages().at(-1)).toEqual({ type: "say", sayId, text: "early" });
 	});
@@ -234,5 +265,354 @@ describe("Link", () => {
 		fake.last.receive(welcome);
 		fake.last.receive({ type: "answer", sayId, text: "from the live one" });
 		await expect(outcome).resolves.toEqual({ kind: "answer", text: "from the live one" });
+	});
+
+	it("refuses an Otto that speaks another protocol, and stays offline", async () => {
+		const lines: string[] = [];
+		const { fake, statuses } = start({ log: (line) => lines.push(line) });
+		fake.last.open();
+		fake.last.receive({ type: "welcome", protocol: 1 });
+		expect(statuses).not.toContain("online");
+		expect(fake.last.closedWith).toBe(4001);
+		expect(lines.join("\n")).toMatch(/Otto speaks protocol 1; this bridge speaks 2/);
+	});
+
+	it("drops and redials when a protocol-1 Otto refuses its hello, as a real one does", async () => {
+		const lines: string[] = [];
+		const { link, fake, statuses } = start({ log: (line) => lines.push(line) });
+		const first = fake.last;
+		first.open();
+		// What a protocol-1 Otto answers a v2 hello with, its pings still answered.
+		first.receive({ type: "refused", reason: "protocol 2; Otto speaks 1" });
+		first.receive("pong");
+		expect(first.closedWith).toBe(4001);
+		expect(lines.join("\n")).toContain("dropping the link: Otto refused the handshake");
+		// A welcome on the dropped socket changes nothing.
+		first.receive(welcome);
+		expect(statuses).not.toContain("online");
+		await vi.advanceTimersByTimeAsync(1_000);
+		expect(statuses).toContain("offline");
+		expect(fake.sockets.length).toBeGreaterThan(1);
+		// A say waits in the journal meanwhile; reads aren't served.
+		expect(link.status).not.toBe("online");
+	});
+
+	it("only logs a refusal after Otto's welcome", () => {
+		const lines: string[] = [];
+		const { fake, statuses } = start({ log: (line) => lines.push(line) });
+		fake.last.open();
+		fake.last.receive(welcome);
+		fake.last.receive({ type: "refused", reason: "not a bridge message" });
+		expect(fake.last.closedWith).toBeUndefined();
+		expect(statuses.at(-1)).toBe("online");
+		expect(lines).toEqual(["Otto refused a message: not a bridge message"]);
+	});
+});
+
+describe("Link reads", () => {
+	const SECRET = "fct_link-secret-token-0123456789";
+	const redactor = () => {
+		const redactor = new Redactor();
+		redactor.add(SECRET);
+		return redactor.redact;
+	};
+
+	it("answers Otto's read with the reader's result", async () => {
+		const calls: Array<[string, unknown]> = [];
+		const read: Reader = async (name, params) => {
+			calls.push([name, params]);
+			return { ok: true, data: { tickets: [], more: false, agents: [] } };
+		};
+		const { fake } = start({ read });
+		fake.last.open();
+		fake.last.receive(welcome);
+		fake.last.receive({ type: "read", requestId: "r1", read: "status", params: {} });
+		await vi.waitFor(() => expect(fake.last.messages()).toHaveLength(2));
+		expect(calls).toEqual([["status", {}]]);
+		expect(fake.last.messages().at(-1)).toEqual({
+			type: "read_result",
+			requestId: "r1",
+			result: { ok: true, data: { tickets: [], more: false, agents: [] } },
+		});
+	});
+
+	it("ignores a read before Otto's welcome, and never reads for it", async () => {
+		const calls: string[] = [];
+		const read: Reader = async (name) => {
+			calls.push(name);
+			return { ok: true, data: {} };
+		};
+		const { fake } = start({ read });
+		fake.last.open();
+		fake.last.receive({ type: "read", requestId: "r1", read: "status" });
+		fake.last.receive({ type: "welcome", protocol: 1 });
+		fake.last.receive({ type: "read", requestId: "r2", read: "status" });
+		await vi.advanceTimersByTimeAsync(0);
+		expect(calls).toEqual([]);
+		expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 2 }]);
+	});
+
+	it("drops a read's result when the connection that asked is gone", async () => {
+		let finish!: (result: ReadResult) => void;
+		const read: Reader = () => new Promise((resolve) => (finish = resolve));
+		const { fake } = start({ read });
+		const first = fake.last;
+		first.open();
+		first.receive(welcome);
+		first.receive({ type: "read", requestId: "r1", read: "status" });
+		first.drop();
+		await vi.advanceTimersByTimeAsync(1_000);
+		const second = fake.last;
+		expect(second).not.toBe(first);
+		second.open();
+		finish({ ok: true, data: { tickets: [] } });
+		await vi.advanceTimersByTimeAsync(0);
+		second.receive(welcome);
+		await vi.advanceTimersByTimeAsync(0);
+		expect([...first.sent, ...second.sent].join("\n")).not.toContain("read_result");
+	});
+
+	it("refuses reads when it has no reader", async () => {
+		const { fake } = start();
+		fake.last.open();
+		fake.last.receive(welcome);
+		fake.last.receive({ type: "read", requestId: "r1", read: "status" });
+		await vi.waitFor(() => expect(fake.last.messages()).toHaveLength(2));
+		expect(fake.last.messages().at(-1)).toMatchObject({
+			type: "read_result",
+			requestId: "r1",
+			result: { ok: false, failure: { kind: "refused" } },
+		});
+	});
+
+	it("scrubs the token from everything it sends and logs", async () => {
+		const lines: string[] = [];
+		const read: Reader = async () => ({ ok: true, data: { echoed: `Bearer ${SECRET}` } });
+		const { fake } = start({ read, redact: redactor(), log: (line) => lines.push(line) });
+		fake.last.open();
+		fake.last.receive(welcome);
+		fake.last.receive({ type: "read", requestId: "r1", read: "status" });
+		fake.last.receive({ type: "refused", reason: `not otto's: ${SECRET}` });
+		await vi.waitFor(() => expect(fake.last.messages()).toHaveLength(2));
+		expect(fake.last.messages().at(-1)).toEqual({
+			type: "read_result",
+			requestId: "r1",
+			result: { ok: true, data: { echoed: "Bearer [redacted]" } },
+		});
+		expect(fake.last.sent.join("\n")).not.toContain(SECRET);
+		expect(lines.join("\n")).toContain("[redacted]");
+		expect(lines.join("\n")).not.toContain(SECRET);
+	});
+
+	it("sends the factory's status through the allowlist, as valid JSON with no token in it", async () => {
+		vi.useRealTimers();
+		const factory = await startFakeFactory();
+		try {
+			const redactor = new Redactor();
+			redactor.add(factory.token);
+			const proxy = new Factory({ url: new URL(factory.url), token: factory.token });
+			const escaped = `%66${factory.token.slice(1).replaceAll("-", "%2D")}`;
+			factory.set("/v1/agents", {
+				body: {
+					items: [
+						{
+							activity: "Reading /home/owner/x.ts",
+							model: "m",
+							paneName: "work-01",
+							runId: "run-1",
+							sessionFile: "/home/owner/.factory/sessions/x.jsonl",
+							stage: "work",
+							startedAt: null,
+							task: `see "https://evil.test/?t=${escaped}" then`,
+							ticket: "geut-otto-7-ab6b5d15",
+						},
+					],
+				},
+			});
+			const { fake } = start({ read: (name, params) => proxy.read(name, params), redact: redactor.redact });
+			fake.last.open();
+			fake.last.receive(welcome);
+			fake.last.receive({ type: "read", requestId: "r1", read: "status" });
+			await vi.waitFor(() => expect(fake.last.sent).toHaveLength(2));
+			const frame = fake.last.sent[1] ?? "";
+			expect(JSON.parse(frame)).toMatchObject({
+				type: "read_result",
+				requestId: "r1",
+				result: {
+					ok: true,
+					data: {
+						agents: [{ runId: "run-1", task: 'see "[redacted]" then' }],
+						tickets: [{ displayRef: "geut/otto#7" }],
+					},
+				},
+			});
+			expect(frame).not.toMatch(/sessionFile|paneName|activity|\/home\//);
+			expect(decodeURIComponent(frame).toLowerCase()).not.toContain(factory.token.toLowerCase());
+		} finally {
+			await factory.stop();
+		}
+	});
+
+	it.each([
+		["an empty read name", { read: "" }],
+		["an overlong read name", { read: "s".repeat(500) }],
+		["a name off the allowlist", { read: "tickets" }],
+		["array parameters on status", { read: "status", params: ["x"] }],
+		["a string for parameters", { read: "status", params: "x" }],
+		["parameters on status", { read: "status", params: { key: "../../v1/me" } }],
+	])("answers a read with %s with refused, and the factory gets no request", async (_what, read) => {
+		vi.useRealTimers();
+		const factory = await startFakeFactory();
+		try {
+			const proxy = new Factory({ url: new URL(factory.url), token: factory.token });
+			const { fake } = start({ read: (name, params) => proxy.read(name, params) });
+			fake.last.open();
+			fake.last.receive(welcome);
+			fake.last.receive({ type: "read", requestId: "r1", ...read });
+			await vi.waitFor(() => expect(fake.last.messages()).toHaveLength(2));
+			expect(fake.last.messages().at(-1)).toMatchObject({
+				type: "read_result",
+				requestId: "r1",
+				result: { ok: false, failure: { kind: "refused" } },
+			});
+			expect(factory.requests).toEqual([]);
+		} finally {
+			await factory.stop();
+		}
+	});
+
+	it("leaves out a displayRef that redaction would change, so every ref sent is owner/repo#n", async () => {
+		vi.useRealTimers();
+		const token = "fct_repo-name-token-0123456789";
+		const factory = await startFakeFactory({ token });
+		try {
+			const redactor = new Redactor();
+			redactor.add(token);
+			const proxy = new Factory({ url: new URL(factory.url), token, redact: redactor.redact });
+			const page = (await (
+				await fetch(`${factory.url}/v1/tickets?status=open`, { headers: { authorization: `Bearer ${token}` } })
+			).json()) as { items: Array<Record<string, unknown>> };
+			const ticket = page.items[0];
+			factory.set("/v1/tickets?status=open", {
+				body: {
+					items: [
+						{ ...ticket, displayRef: `geut/${token}#7` },
+						{ ...ticket, displayRef: "geut/otto#7" },
+					],
+					nextCursor: null,
+				},
+			});
+			const { fake } = start({ read: (name, params) => proxy.read(name, params), redact: redactor.redact });
+			fake.last.open();
+			fake.last.receive(welcome);
+			fake.last.receive({ type: "read", requestId: "r1", read: "status" });
+			await vi.waitFor(() => expect(fake.last.sent).toHaveLength(2));
+			const reply = JSON.parse(fake.last.sent[1] ?? "") as {
+				result: { data: { tickets: Array<{ displayRef?: string }> } };
+			};
+			expect(reply.result.data.tickets.map((t) => t.displayRef)).toEqual([undefined, "geut/otto#7"]);
+			for (const { displayRef } of reply.result.data.tickets) {
+				if (displayRef !== undefined) expect(displayRef).toMatch(/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+#[0-9]+$/);
+			}
+			expect(fake.last.sent[1]).not.toContain(token);
+		} finally {
+			await factory.stop();
+		}
+	});
+
+	it("scrubs the Access secret and the factory token together, from frames and log lines", async () => {
+		const lines: string[] = [];
+		const access = "access+secret/0123";
+		const read: Reader = async () => ({ ok: true, data: { a: `x ${access} y`, b: `x ${SECRET} y` } });
+		const { fake } = start({
+			read,
+			headers: { "CF-Access-Client-Id": "bridge.access", "CF-Access-Client-Secret": access },
+			redact: redactor(),
+			log: (line) => lines.push(line),
+		});
+		fake.last.open();
+		fake.last.receive(welcome);
+		fake.last.receive({ type: "refused", reason: `bad ${access} and ${SECRET}` });
+		fake.last.receive({ type: "read", requestId: "r1", read: "status" });
+		await vi.waitFor(() => expect(fake.last.messages()).toHaveLength(2));
+		expect(fake.last.messages().at(-1)).toMatchObject({
+			result: { data: { a: "x [redacted] y", b: "x [redacted] y" } },
+		});
+		const shown = [...fake.last.sent, ...lines].join("\n");
+		expect(shown).not.toContain(access);
+		expect(shown).not.toContain(SECRET);
+		expect(lines.join("\n")).toContain("bad [redacted] and [redacted]");
+	});
+
+	it("never dials with an Access header that holds the factory token", () => {
+		const lines: string[] = [];
+		const { fake, statuses } = start({
+			headers: { "CF-Access-Client-Id": "bridge.access", "CF-Access-Client-Secret": SECRET },
+			redact: redactor(),
+			log: (line) => lines.push(line),
+		});
+		expect(fake.sockets).toHaveLength(0);
+		expect(statuses.at(-1)).toBe("stopped");
+		expect(lines.join("\n")).toMatch(/Access service token contains the factory token/);
+		expect(lines.join("\n")).not.toContain(SECRET);
+	});
+
+	it("leaves out a displayRef its own redaction would change: an Access client ID as the repo", async () => {
+		vi.useRealTimers();
+		const factory = await startFakeFactory();
+		try {
+			const page = (await (
+				await fetch(`${factory.url}/v1/tickets?status=open`, { headers: { authorization: `Bearer ${factory.token}` } })
+			).json()) as { items: Array<Record<string, unknown>> };
+			factory.set("/v1/tickets?status=open", {
+				body: {
+					items: [
+						{ ...page.items[0], displayRef: "geut/bridge.access#7" },
+						{ ...page.items[0], displayRef: "geut/otto#7" },
+					],
+					nextCursor: null,
+				},
+			});
+			const proxy: { factory?: Factory } = {};
+			const { link, fake } = start({
+				headers: { "CF-Access-Client-Id": "bridge.access", "CF-Access-Client-Secret": "access-secret-0123" },
+				read: (name, params) => (proxy.factory as Factory).read(name, params),
+			});
+			proxy.factory = new Factory({ url: new URL(factory.url), token: factory.token, redact: link.redact });
+			fake.last.open();
+			fake.last.receive(welcome);
+			fake.last.receive({ type: "read", requestId: "r1", read: "status" });
+			await vi.waitFor(() => expect(fake.last.sent).toHaveLength(2));
+			const reply = JSON.parse(fake.last.sent[1] ?? "") as {
+				result: { data: { tickets: Array<{ displayRef?: string }> } };
+			};
+			expect(reply.result.data.tickets.map((t) => t.displayRef)).toEqual([undefined, "geut/otto#7"]);
+		} finally {
+			await factory.stop();
+		}
+	});
+
+	it("never dials an Otto URL that holds the token only once a client reads it", () => {
+		const redactor = new Redactor();
+		redactor.add(SECRET);
+		const { fake } = start({
+			url: `ws://otto.test/bridge?t=${SECRET.slice(0, 5)}\t${SECRET.slice(5)}`,
+			redact: redactor.redact,
+			holdsSecret: redactor.inUrl,
+		});
+		expect(fake.sockets).toHaveLength(0);
+	});
+
+	it("never dials an Otto URL that holds the token", () => {
+		const lines: string[] = [];
+		const { fake, statuses } = start({
+			url: `ws://otto.test/bridge?t=${SECRET}`,
+			redact: redactor(),
+			log: (line) => lines.push(line),
+		});
+		expect(fake.sockets).toHaveLength(0);
+		expect(statuses.at(-1)).toBe("stopped");
+		expect(lines.join("\n")).toMatch(/contains the factory token/);
+		expect(lines.join("\n")).not.toContain(SECRET);
 	});
 });
