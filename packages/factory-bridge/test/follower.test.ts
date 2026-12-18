@@ -299,9 +299,11 @@ describe("following the factory's events", () => {
 		await until(() =>
 			expect(lines).toContain("can't read a ticket to judge an event: the factory can't be reached; trying again"),
 		);
-		await new Promise((resolve) => setTimeout(resolve, 200));
+		// It keeps reconnecting after revision 1 (its status flips between reconnecting and following as it does, so the
+		// stream's requests are what's checked), and the revision stays put meanwhile.
+		const resumes = () => factory.requests.filter(({ path }) => path === "/v1/events?since=1").length;
+		await until(() => expect(resumes()).toBeGreaterThanOrEqual(3));
 		expect(file().revision).toBe(1);
-		expect(follower.status).toBe("reconnecting");
 		setTicket(factory, KEY, { status: "failed" });
 		await until(() => expect(file().revision).toBe(2));
 		expect(file().judgments.map(({ kind }: { kind: string }) => kind)).toEqual(["failure"]);
