@@ -69,6 +69,22 @@ export function judgmentHeadlineOf(entry: EntryRecord): string | undefined {
 	return typeof headline === "string" ? headline : undefined;
 }
 
+/**
+ * The entry kind a judgment event past the daily budget is placed as: a write the model never sees and that starts no
+ * run, shown as Otto's line with its headline and a note that it was held. Same data as a judgment entry.
+ */
+export const HELD_JUDGMENT_ENTRY = "otto.judgment-held";
+
+/** The note under a held judgment event's headline. */
+export const HELD_NOTE = "Held for today's budget: Otto didn't look into it. Ask about it if you want it looked into.";
+
+/** Otto's line for a held judgment entry: its headline and the note; undefined for any other entry. */
+export function heldJudgmentOf(entry: EntryRecord): string | undefined {
+	if (entry.kind !== HELD_JUDGMENT_ENTRY) return undefined;
+	const headline = (entry.data as { headline?: unknown } | undefined)?.headline;
+	return typeof headline === "string" ? posted(headline, HELD_NOTE) : undefined;
+}
+
 /** Whether an entry starts a run: the owner's line, or a judgment event. */
 export const isInputEntry = (entry: EntryRecord) => entry.kind === "pi.user" || entry.kind === JUDGMENT_ENTRY;
 

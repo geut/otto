@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Caller } from "../src/access.ts";
-import { alarmTime, EXPIRED, isExpired, socketDue } from "../src/expiry.ts";
+import { alarmTime, EXPIRED, isExpired, resetDue, socketDue } from "../src/expiry.ts";
 
 const now = 1_000_000;
 const recheck = 60_000;
@@ -68,6 +68,45 @@ describe("alarmTime", () => {
 	it("keeps a socket whose login already ended due now, even when the Harness sets its wake-up later", () => {
 		const due = socketDue(bridge(now - 1), now, yes, recheck);
 		expect(alarmTime(now + 60_000, [due])).toBe(now);
+	});
+});
+
+describe("resetDue", () => {
+	const midnight = Date.UTC(2026, 11, 19);
+	const morning = Date.UTC(2026, 11, 18, 10);
+
+	it("is the ledger's midnight while that is ahead", () => {
+		expect(resetDue(morning, midnight)).toBe(midnight);
+		expect(resetDue(midnight - 1, midnight)).toBe(midnight);
+	});
+
+	it("is now when the ledger's midnight has passed and it hasn't moved on: re-arming after midnight skips nothing", () => {
+		expect(resetDue(midnight + 1_000, midnight)).toBe(midnight + 1_000);
+		expect(resetDue(midnight + 3_600_000, midnight)).toBe(midnight + 3_600_000);
+	});
+
+	it("is the next 00:00 UTC before Otto has read its ledger", () => {
+		expect(resetDue(morning, undefined)).toBe(midnight);
+		expect(resetDue(midnight, undefined)).toBe(midnight + 86_400_000);
+	});
+
+	it("is as far from now as the budget's clock is from its midnight, when that clock runs ahead (tests)", () => {
+		expect(resetDue(now, midnight, midnight - 2_000 - now)).toBe(now + 2_000);
+		expect(resetDue(now, undefined, midnight - 2_000 - now)).toBe(now + 2_000);
+	});
+
+	it("keeps an idle object's alarm no later than the next 00:00 UTC, and leaves earlier dues first", () => {
+		const at = Date.UTC(2026, 11, 18, 10);
+		// Idle: no Harness wake-up and no socket due; the day's end is the alarm.
+		expect(alarmTime(undefined, [undefined, resetDue(at, midnight)])).toBe(midnight);
+		// A heartbeat or a login's end before midnight comes first.
+		expect(alarmTime(at + 60_000, [resetDue(at, midnight)])).toBe(at + 60_000);
+		expect(alarmTime(undefined, [at + 5_000, resetDue(at, midnight)])).toBe(at + 5_000);
+		// A Harness sleep past midnight waits behind it.
+		expect(alarmTime(midnight + 3_600_000, [resetDue(at, midnight)])).toBe(midnight);
+		// Armed again just after midnight, before the ledger moved on: at once, not tomorrow's midnight.
+		const late = midnight + 500;
+		expect(alarmTime(undefined, [resetDue(late, midnight)])).toBe(late);
 	});
 });
 

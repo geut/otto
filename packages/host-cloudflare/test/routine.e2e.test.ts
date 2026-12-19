@@ -20,7 +20,7 @@ import {
 	setTicket,
 	startFakeFactory,
 } from "../../factory-bridge/test/fake-factory.ts";
-import { cli, config, freePort, root, sleep, start, wranglerBin } from "./processes.ts";
+import { cli, config, freePort, idleAlarm, root, sleep, start, wranglerBin } from "./processes.ts";
 
 const EVERY_MS = 8_000;
 const ACTIVE = "geut-otto-5-12345678";
@@ -156,7 +156,7 @@ describe("routine events refresh Otto's Snapshot, at most once an interval", () 
 		expect(second.data.tickets[0].title).toBe("Second status");
 		// No model ran, no work is due, and nothing else crossed for the routine events.
 		const after = await debug();
-		expect(after).toMatchObject({ modelCalls: 0, alarm: null, bridges: 1 });
+		expect(after).toMatchObject({ modelCalls: 0, alarm: idleAlarm(), bridges: 1 });
 		expect(after.received.join("\n")).not.toContain(FACTORY_TOKEN);
 		expect(after.received.map(typeOf)).toEqual(["hello", "status", "status"]);
 		expect((await otto("status")).stdout).toMatch(/^snapshot last updated \d{4}-\d\d-\d\dT[\d:.]+Z$/m);
@@ -167,13 +167,13 @@ describe("routine events refresh Otto's Snapshot, at most once an interval", () 
 
 	it("hibernates between events while `otto link` follows the event stream", async () => {
 		const before = await debug();
-		expect(before).toMatchObject({ bridges: 1, alarm: null });
+		expect(before).toMatchObject({ bridges: 1, alarm: idleAlarm() });
 		expect(factory.streams).toBe(1);
 		await sleep(20_000);
 		const after = await debug();
 		// A new instance on the same socket: the object hibernated, so no timer was left pending.
 		expect(after.instance).not.toBe(before.instance);
-		expect(after).toMatchObject({ bridges: 1, alarm: null });
+		expect(after).toMatchObject({ bridges: 1, alarm: idleAlarm() });
 		expect(factory.streams).toBe(1);
 	});
 

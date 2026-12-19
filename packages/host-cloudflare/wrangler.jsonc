@@ -13,5 +13,7 @@
 	// (`wrangler secret put ANTHROPIC_API_KEY`, or `.dev.vars` for `wrangler dev`).
 	// Access (ACCESS_ISSUER, ACCESS_AUD, OTTO_OWNER_EMAIL, OTTO_BRIDGE_CLIENT_ID) is set at deploy with `--var`.
 	// Without it the Worker refuses everything; OTTO_LOCAL_DEV=true (in `.dev.vars` only, never here) skips the check.
-	"vars": { "OTTO_MODEL": "anthropic/claude-sonnet-5-5" }
+	// OTTO_DAILY_BUDGET_TOKENS: the tokens all of Otto's model spend may use per UTC day (input, output, and cache reads
+	// and writes), until the owner sets their own with `/budget <n>` in the Conversation.
+	"vars": { "OTTO_MODEL": "anthropic/claude-sonnet-5-5", "OTTO_DAILY_BUDGET_TOKENS": "2000000" }
 }

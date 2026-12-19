@@ -283,7 +283,7 @@ describe("Otto behind Cloudflare Access", () => {
 		const exp = inSeconds(4);
 		access.loginExp = exp;
 		const { link, events, links } = await startLink(token.headers);
-		// Nothing else is due: the alarm is the login's end, hours before nothing.
+		// Nothing else is due before it: the alarm is the login's end, not the budget's next 00:00 UTC, hours away.
 		expect((await debug()).alarm).toBe(exp * 1000);
 		// The next login Access hands out lasts an hour.
 		access.loginExp = inSeconds(3_600);
