@@ -1,4 +1,4 @@
-import { parseModelRef } from "@otto/core";
+import { parseDailyBudget, parseModelRef } from "@otto/core";
 import { authorize, withCaller } from "./access.ts";
 import type { Env } from "./object.ts";
 
@@ -20,6 +20,12 @@ export default {
 			parseModelRef(env.OTTO_MODEL);
 		} catch (error) {
 			return new Response(`OTTO_MODEL: ${error instanceof Error ? error.message : String(error)}\n`, { status: 500 });
+		}
+		try {
+			parseDailyBudget(env.OTTO_DAILY_BUDGET_TOKENS);
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			return new Response(`OTTO_DAILY_BUDGET_TOKENS: ${message}\n`, { status: 500 });
 		}
 		// Each owner hosts their own Otto: one object per deployment.
 		return env.OTTO.get(env.OTTO.idFromName("otto")).fetch(withCaller(request, who.caller));

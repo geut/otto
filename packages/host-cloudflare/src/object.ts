@@ -5,10 +5,10 @@ import { createModels, InMemoryCredentialStore, type Models } from "@earendil-wo
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import type { Report, Wake } from "@earendil-works/pi-durable";
 import { openDurableObjectSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
-import { BridgeLink, type FactoryReads, Otto, type OttoPrincipal, parseModelRef } from "@otto/core";
+import { BridgeLink, type FactoryReads, Otto, type OttoPrincipal, parseDailyBudget, parseModelRef } from "@otto/core";
 import { encode, type OttoMessage } from "@otto/core/protocol";
 import { type AccessEnv, type Caller, callerFrom } from "./access.ts";
-import { alarmTime, EXPIRED, isExpired, socketDue } from "./expiry.ts";
+import { alarmTime, EXPIRED, isExpired, resetDue, socketDue } from "./expiry.ts";
 import { HibernatingLink } from "./hibernating-link.ts";
 
 /** While the Harness has work, the alarm comes back this often, so work a lost instance left is picked up. */
@@ -27,6 +27,8 @@ export type Env = AccessEnv & {
 	readonly OTTO: DurableObjectNamespace<OttoObject>;
 	/** `provider/model-id`; default Sonnet 5.5. */
 	readonly OTTO_MODEL?: string;
+	/** Otto's daily budget in tokens until the owner sets one with `/budget <n>`; default 2,000,000. */
+	readonly OTTO_DAILY_BUDGET_TOKENS?: string;
 	/** A secret: the owner's Anthropic key. */
 	readonly ANTHROPIC_API_KEY?: string;
 };
@@ -35,6 +37,7 @@ export type Env = AccessEnv & {
  * Otto, hosted in a Durable Object. The factory bridge holds a hibernatable WebSocket to it; the runtime answers the
  * bridge's pings, so an idle Otto hibernates with the socket open. Its alarm wakes it when the Harness has work, and
  * when an open socket's Access login ends: Access checks a socket only when it opens, so the object closes it (ADR-0001).
+ * It also wakes it at 00:00 UTC to start the daily budget's new day, once, and the object hibernates again.
  * `otto tui` holds Otto's Conversation over a Chord link at `/chord` while it runs; the same login rules apply to it.
  */
 export class OttoObject extends DurableObject<Env> {
@@ -62,6 +65,8 @@ export class OttoObject extends DurableObject<Env> {
 				storage: await openDurableObjectSqliteStorage(ctx.storage),
 				models: await this.models(),
 				model: parseModelRef(env.OTTO_MODEL),
+				dailyBudgetTokens: parseDailyBudget(env.OTTO_DAILY_BUDGET_TOKENS),
+				now: () => Date.now() + this.clockOffset(),
 				wakeHost: (wake) =>
 					this.#arm(wake).catch((error: unknown) => {
 						// A missing alarm could strand work: reset, and arm again on the next start.
@@ -76,7 +81,14 @@ export class OttoObject extends DurableObject<Env> {
 			this.#chord = await this.#otto.serveConversation({
 				onError: (error) => console.error("otto: chord", JSON.stringify(error, errorFields)),
 			});
+			// Armed while Otto opened, before it read its budget's day: now the reset it next needs is known.
+			await this.#setAlarm();
 		});
+	}
+
+	/** Otto, once the object has opened it. */
+	protected get otto(): Otto {
+		return this.#otto;
 	}
 
 	/** The models Otto can use. Tests replace them. */
@@ -87,6 +99,14 @@ export class OttoObject extends DurableObject<Env> {
 		const models = createModels({ credentials });
 		models.setProvider(anthropicProvider());
 		return models;
+	}
+
+	/**
+	 * How far ahead of the object's clock Otto's daily budget reads its UTC day: none. Tests move it ahead, to reach
+	 * midnight without waiting.
+	 */
+	protected clockOffset(): number {
+		return 0;
 	}
 
 	override async fetch(request: Request): Promise<Response> {
@@ -216,6 +236,9 @@ export class OttoObject extends DurableObject<Env> {
 
 	override async alarm(): Promise<void> {
 		for (const ws of this.ctx.getWebSockets()) this.#closeIfExpired(ws);
+		// At 00:00 UTC the budget's new day starts (a no-op on any other alarm the same day). It runs no model and arms no
+		// wake-up: the Harness's own wake-up decides below whether it runs.
+		await this.#otto.resetIfDue();
 		// The Harness's own wake-up runs it, and it arms the alarm again. One only for sockets doesn't wake the Harness:
 		// `resume()` arms its heartbeat, which would keep an idle object coming back.
 		if (this.#harnessAt !== undefined && this.#harnessAt <= Date.now()) await this.#otto.resume();
@@ -281,18 +304,21 @@ export class OttoObject extends DurableObject<Env> {
 	}
 
 	/**
-	 * The alarm at the earliest of the Harness's wake-up and the open sockets' login ends. An open socket whose login
-	 * has already ended keeps it: the alarm comes back at once to close it, or, if the bridge keeps it open for now, a
+	 * The alarm at the earliest of the Harness's wake-up, the open sockets' login ends, and the daily budget's reset: the
+	 * 00:00 UTC ending the ledger's day, at once if that has passed and the ledger hasn't moved on (so an idle object
+	 * wakes once a day for it, and an arming just after midnight never skips it). An open socket whose login has already
+	 * ended keeps it: the alarm comes back at once to close it, or, if the bridge keeps it open for now, a
 	 * heartbeat later to ask again. Never postponed to the Harness's wake-up.
 	 */
 	async #setAlarm(): Promise<void> {
 		const now = Date.now();
 		// A socket closing already (by us or by the other side) is done with.
 		const open = this.ctx.getWebSockets().filter((ws) => ws.readyState === WebSocket.OPEN);
-		const at = alarmTime(
-			this.#harnessAt,
-			open.map((ws) => socketDue(this.callerOf(ws), now, () => this.#mayClose(ws), HEARTBEAT_MS)),
-		);
+		const at = alarmTime(this.#harnessAt, [
+			...open.map((ws) => socketDue(this.callerOf(ws), now, () => this.#mayClose(ws), HEARTBEAT_MS)),
+			// `#otto` is unset while it opens (its first wake-up comes before): the next midnight until then.
+			resetDue(now, this.#otto?.nextReset(), this.clockOffset()),
+		]);
 		if (at === undefined) await this.ctx.storage.deleteAlarm();
 		else await this.ctx.storage.setAlarm(at);
 	}

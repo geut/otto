@@ -10,7 +10,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { Conversation, type OttoPrincipal } from "@otto/core/conversation";
 import { type BridgePrincipal, OttoView } from "@otto/factory-bridge/v1";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFailed } from "vitest";
-import { cli, config, freePort, root, sleep, start, wranglerBin } from "./processes.ts";
+import { cli, config, freePort, idleAlarm, root, sleep, start, wranglerBin } from "./processes.ts";
 
 /** `wrangler dev` with the test Worker on `port`, persisting to `state`; `extra` adds arguments (such as `--var`). */
 async function startWrangler(port: number, state: string, extra: string[] = []) {
@@ -136,12 +136,12 @@ describe("Otto in its Durable Object, through the factory bridge", () => {
 
 	it("hibernates while the bridge is linked and nothing is to do", async () => {
 		const before = await debug();
-		expect(before).toMatchObject({ bridges: 1, alarm: null });
+		expect(before).toMatchObject({ bridges: 1, alarm: idleAlarm() });
 		await sleep(20_000);
 		const after = await debug();
 		// A new instance on the same socket: the object hibernated, so no timer was left pending.
 		expect(after.instance).not.toBe(before.instance);
-		expect(after).toMatchObject({ bridges: 1, alarm: null });
+		expect(after).toMatchObject({ bridges: 1, alarm: idleAlarm() });
 	});
 
 	it("carries the Conversation on after the runtime is killed mid-run", async () => {
@@ -213,7 +213,7 @@ describe("Otto in its Durable Object, through the factory bridge", () => {
 		await sleep(20_000);
 		const after = await debug();
 		expect(after.instance).not.toBe(before.instance);
-		expect(after).toMatchObject({ chords: 0, bridges: 1, alarm: null });
+		expect(after).toMatchObject({ chords: 0, bridges: 1, alarm: idleAlarm() });
 		// The bridge's own socket stayed open throughout: the same connection, and the bridge never linked again.
 		expect(after.bridgeIds).toEqual(open.bridgeIds);
 		expect(linkedTimes()).toBe(linked);
@@ -328,7 +328,7 @@ describe("Otto in its Durable Object, through the factory bridge", () => {
 		await sleep(20_000);
 		const after = await debug();
 		expect(after.instance).not.toBe(before.instance);
-		expect(after).toMatchObject({ chords: 0, alarm: null });
+		expect(after).toMatchObject({ chords: 0, alarm: idleAlarm() });
 	});
 
 	it("shows in the TUI when Otto can't be reached, and is live again once Otto is back", async () => {

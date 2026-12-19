@@ -48,7 +48,11 @@ const question = (revision: number): JudgmentEvent => ({
 	readAt: Date.now(),
 });
 
-async function linked(options: Parameters<typeof echoModels>[0] = {}, factory?: FactoryReads) {
+async function linked(
+	options: Parameters<typeof echoModels>[0] = {},
+	factory?: FactoryReads,
+	dailyBudgetTokens?: number,
+) {
 	const errors: unknown[] = [];
 	const otto = await Otto.open({
 		storage: new MemoryStorage(),
@@ -56,6 +60,7 @@ async function linked(options: Parameters<typeof echoModels>[0] = {}, factory?: 
 		model: ECHO_MODEL,
 		wakeHost: async () => {},
 		...(factory === undefined ? {} : { factory }),
+		...(dailyBudgetTokens === undefined ? {} : { dailyBudgetTokens }),
 	});
 	cleanup.push(() => otto.close());
 	const server = await otto.serveConversation({ onError: (error) => errors.push(error) });
@@ -275,6 +280,53 @@ describe("a delayed judgment event and the Snapshot", () => {
 			const answer = await otto.say({ sayId: toSayId(`d${n}`), text: `why is ${ref(n)} paused? (down)` });
 			expect(answer.kind === "answer" && answer.text).toContain(`Otto's Snapshot (ticket ${ref(n)} as of`);
 		}
+	});
+});
+
+describe("judgment events past the daily budget", () => {
+	it("shows a held event's headline and note, and the notice once, over Chord, with no model run for it", async () => {
+		const calls = { count: 0 };
+		const { otto, conversation } = await linked({ calls }, undefined, 1);
+		await otto.say({ sayId: toSayId("s1"), text: "hello" });
+		await otto.judge(question(5));
+		await otto.judge(question(5));
+		await conversation.say({ text: "and now?", waitForAnswer: true }, context);
+		const lines = await until(
+			() => texts(conversation),
+			(seen) => seen.length === 6,
+		);
+		expect(lines).toEqual([
+			"owner: hello",
+			'otto: heard "hello" (line 1)',
+			expect.stringMatching(
+				/^otto: Otto reached today's budget: .* paused until 00:00 UTC\. Your messages are still answered\.$/,
+			),
+			"otto: [Ticket geut/otto#9 an agent asks a question: \"USD or tokens?\".]\nHeld for today's budget: Otto didn't look into it. Ask about it if you want it looked into.",
+			"owner: and now?",
+			'otto: heard "and now?" (line 2)',
+		]);
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		expect(texts(conversation)).toHaveLength(6);
+		expect(calls.count).toBe(2);
+	});
+
+	it("acknowledges a held event, so the bridge doesn't send it again", async () => {
+		const calls = { count: 0 };
+		const otto = await Otto.open({
+			storage: new MemoryStorage(),
+			models: echoModels({ calls }),
+			model: ECHO_MODEL,
+			wakeHost: async () => {},
+			dailyBudgetTokens: 1,
+		});
+		cleanup.push(() => otto.close());
+		await otto.say({ sayId: toSayId("s1"), text: "hello" });
+		const sent: OttoMessage[] = [];
+		const link = new BridgeLink(otto, (message) => sent.push(message), { linked: () => true });
+		await link.receive(encode({ type: "judgment", ...question(5) }), welcomed());
+		expect(sent).toEqual([{ type: "judged", revision: 5 }]);
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		expect(calls.count).toBe(1);
 	});
 });
 

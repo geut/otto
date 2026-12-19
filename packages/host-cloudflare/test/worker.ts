@@ -4,11 +4,13 @@
 import type { Models } from "@earendil-works/pi-ai";
 import { echoModels } from "@otto/core/testing";
 import { authorize, withCaller } from "../src/access.ts";
+import { resetDue } from "../src/expiry.ts";
 import { CHORD, type Env, OttoObject } from "../src/object.ts";
 import worker from "../src/worker.ts";
 
 const FETCHES = "test:fetches";
 const HOLD_ALARM = "test:hold-alarm";
+const CLOCK_OFFSET = "test:clock-offset";
 
 export class TestOtto extends OttoObject {
 	/** Changes whenever the object starts again: after eviction, or after hibernating. */
@@ -58,6 +60,30 @@ export class TestOtto extends OttoObject {
 		return super.alarm();
 	}
 
+	/**
+	 * The budget's clock, moved ahead by the test's offset (`/debug/clock`), so a test reaches 00:00 UTC without waiting a
+	 * day. Kept across hibernation. Read synchronously: the budget asks for it inside its commits.
+	 */
+	protected override clockOffset(): number {
+		return this.ctx.storage.kv.get<number>(CLOCK_OFFSET) ?? 0;
+	}
+
+	/**
+	 * Set the budget's clock to `at`, and bring the alarm forward to that clock's next 00:00 UTC, as the object would on
+	 * its next arming: on a clock just short of the ledger's midnight it fires in moments.
+	 */
+	async setClock(at: number): Promise<{ instance: string; alarm: number | null; budgetDay: string | null }> {
+		this.ctx.storage.kv.put(CLOCK_OFFSET, at - Date.now());
+		const end = resetDue(Date.now(), this.otto.nextReset(), this.clockOffset());
+		const current = await this.ctx.storage.getAlarm();
+		if (current === null || end < current) await this.ctx.storage.setAlarm(end);
+		return {
+			instance: this.instance,
+			alarm: await this.ctx.storage.getAlarm(),
+			budgetDay: await this.otto.budgetDay(),
+		};
+	}
+
 	/** Hold the alarm back, or let it go (it runs again from the next time it is armed). */
 	async holdAlarm(hold: boolean): Promise<void> {
 		await this.ctx.storage.put(HOLD_ALARM, hold);
@@ -68,6 +94,10 @@ export class TestOtto extends OttoObject {
 		return {
 			instance: this.instance,
 			alarm: await this.ctx.storage.getAlarm(),
+			/** The budget's clock (see `/debug/clock`). */
+			clock: Date.now() + this.clockOffset(),
+			/** The UTC day the budget's stored ledger is on, read without starting a new one. */
+			budgetDay: await this.otto.budgetDay(),
 			bridges: this.ctx.getWebSockets("bridge").length,
 			/** How many times the model has started answering, since this instance started. */
 			modelCalls: this.#modelCalls.count,
@@ -103,6 +133,8 @@ export default {
 			await otto().holdAlarm(url.searchParams.get("hold") === "true");
 			return new Response(null, { status: 204 });
 		}
+		// `?at=<epoch ms>`: the budget's clock reads that time now, and runs on from there.
+		if (pathname === "/debug/clock") return Response.json(await otto().setClock(Number(url.searchParams.get("at"))));
 		// The owner has no route yet (the phone, #15, adds one): this one verifies an owner's Access login the way the
 		// Worker does and hands the upgrade to the real object, so a test can hold an owner socket next to the bridge's.
 		if (pathname === "/test/owner") {

@@ -10,8 +10,9 @@ import {
 	ROOT_CONVERSATION_ID,
 	type Conversation as Transcript,
 } from "@earendil-works/pi-durable";
+import { budgetNoticeOf, ownerCommandOf } from "./budget.ts";
 import { Conversation, OttoHost, type OttoPrincipal } from "./conversation.ts";
-import { isInputEntry, judgmentHeadlineOf, posted } from "./judgment.ts";
+import { heldJudgmentOf, isInputEntry, judgmentHeadlineOf, posted } from "./judgment.ts";
 import { labelled, type ReadSource, readSources } from "./snapshot.ts";
 
 /** How many of the newest entries the served Conversation holds at least (the view's window). */
@@ -90,9 +91,30 @@ const labelledFor = (origin: Origin, text: string, now: number) =>
 const isOttoLine = (entry: EntryRecord) => entry.kind === "pi.assistant" && textOf(entry.model?.[0]?.content) !== "";
 
 /**
- * The line for an entry: the owner's, or Otto's labelled from its reads (and headed, for a judgment event's post);
- * undefined for an entry that is no line (a judgment event included), or whose origin isn't known yet.
+ * The lines for an entry: the owner's, or Otto's labelled from its reads (and headed, for a judgment event's post), or
+ * both for a line Otto answered itself (`/budget`), or Otto's for a line it wrote without the model (a judgment event
+ * held for the budget, the budget notice); none for an entry that is no line (a judgment event included), or
+ * whose origin isn't known yet.
  */
+function linesOf(entry: EntryRecord, provenance: Provenance): Line[] {
+	const command = ownerCommandOf(entry);
+	if (command !== undefined) {
+		return [
+			{ id: String(entry.id), who: "owner", text: command.text },
+			{ id: `${entry.id}:reply`, who: "otto", text: command.reply },
+			// The budget notice, when this line first saw the spend at or over the budget.
+			...(command.notice === undefined
+				? []
+				: [{ id: `${entry.id}:notice`, who: "otto" as const, text: command.notice }]),
+		];
+	}
+	const written = heldJudgmentOf(entry) ?? budgetNoticeOf(entry);
+	if (written !== undefined) return [{ id: String(entry.id), who: "otto", text: written }];
+	const line = lineOf(entry, provenance);
+	return line === undefined ? [] : [line];
+}
+
+/** The line for a model's entry, as `linesOf`. */
 function lineOf(entry: EntryRecord, provenance: Provenance): Line | undefined {
 	const who = entry.kind === "pi.user" ? "owner" : entry.kind === "pi.assistant" ? "otto" : undefined;
 	const message = entry.model?.[0];
@@ -145,7 +167,7 @@ export async function serveConversation(options: ServeOptions, context: Context)
 				provenance.set({ lines, ...(running ? { live: { after: newest, ...origin } } : {}) });
 			});
 			return {
-				entries: self.derive([view, provenance], ([v, p]) => v.entries.flatMap((entry) => lineOf(entry, p) ?? [])),
+				entries: self.derive([view, provenance], ([v, p]) => v.entries.flatMap((entry) => linesOf(entry, p))),
 				answering: self.derive([view], ([v]) => live(v).run !== undefined),
 				// The answer being written carries the label too, from the reads its run made so far: until they are known
 				// for the run as it stands, it shows nothing yet.

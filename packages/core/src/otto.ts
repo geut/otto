@@ -9,12 +9,38 @@ import {
 	Harness,
 	type Report,
 	type Storage,
+	type SubmissionId,
+	type Tx,
+	UsageDoc,
+	type UsageState,
 	type Wake,
 } from "@earendil-works/pi-durable";
+import {
+	BUDGET_NOTICE_ENTRY,
+	Budget,
+	type BudgetNoticeData,
+	type BudgetValue,
+	budgetCommand,
+	budgetNotice,
+	budgetSetText,
+	budgetText,
+	budgetUsage,
+	DEFAULT_DAILY_BUDGET_TOKENS,
+	dayEndOf,
+	OWNER_COMMAND_ENTRY,
+	type OwnerCommandData,
+	ownerCommandOf,
+	reached,
+	rebase,
+	spentToday,
+	totalTokens,
+	utcDay,
+} from "./budget.ts";
 import type { OttoPrincipal } from "./conversation.ts";
 import { ottoExtension } from "./extension.ts";
 import { type FactoryReads, factoryExtension, NO_BRIDGE } from "./factory.ts";
 import {
+	HELD_JUDGMENT_ENTRY,
 	isInputEntry,
 	JUDGMENT_ENTRY,
 	type JudgmentEntryData,
@@ -29,6 +55,9 @@ import { labelled, type ReadSource, readSources, Snapshot, type SnapshotValue, w
 
 const context = BACKGROUND_CONTEXT;
 
+/** Today's spend against the budget, as of one commit. */
+type Spend = { day: string; spent: number; limit: number; budget: BudgetValue };
+
 export type OttoOptions = {
 	readonly storage: Storage;
 	readonly models: Models;
@@ -42,6 +71,10 @@ export type OttoOptions = {
 	readonly onReport?: (report: Report) => void;
 	/** Where Otto's factory read tools read (the bridge's link, in a host). Without one, every read fails at once. */
 	readonly factory?: FactoryReads;
+	/** The daily budget in tokens until the owner sets one with `/budget <n>`; default 2,000,000. */
+	readonly dailyBudgetTokens?: number;
+	/** The clock the budget's UTC day is read from, epoch milliseconds; default `Date.now`. */
+	readonly now?: () => number;
 };
 
 /** Otto over one Harness: the Conversation with its owner. */
@@ -49,11 +82,17 @@ export class Otto {
 	readonly #harness: Harness;
 	readonly #wakeHost: (wake: Wake) => Promise<void>;
 	readonly #root: Conversation;
+	readonly #dailyBudget: number;
+	readonly #now: () => number;
+	/** The UTC day the budget's ledger is on, as this process last read or rebased it; null before the first check. */
+	#budgetDay: string | null = null;
 
-	private constructor(harness: Harness, root: Conversation, wakeHost: (wake: Wake) => Promise<void>) {
+	private constructor(harness: Harness, root: Conversation, options: OttoOptions) {
 		this.#harness = harness;
 		this.#root = root;
-		this.#wakeHost = wakeHost;
+		this.#wakeHost = options.wakeHost;
+		this.#dailyBudget = options.dailyBudgetTokens ?? DEFAULT_DAILY_BUDGET_TOKENS;
+		this.#now = options.now ?? Date.now;
 	}
 
 	/**
@@ -84,8 +123,11 @@ export class Otto {
 		if (model?.provider !== options.model.provider || model.modelId !== options.model.modelId) {
 			await root.configure({ model: options.model }, context);
 		}
+		const otto = new Otto(harness, root, options);
+		// Today's spend counts from here when Otto has no day yet, or from now when its day is past.
+		await otto.#startDay();
 		harness.resume();
-		return new Otto(harness, root, options.wakeHost);
+		return otto;
 	}
 
 	/** When the Harness next needs a running process. */
@@ -104,9 +146,16 @@ export class Otto {
 	 * finds the same line and its answer instead of saying it twice.
 	 */
 	async say({ sayId, text }: { sayId: SayId; text: string }): Promise<SayOutcome> {
+		if (budgetCommand(text) !== undefined) {
+			return { kind: "answer", text: await this.#ownerCommand(text, `say:${sayId}`) };
+		}
 		await this.#wakeHost({ ...this.#harness.wake(), active: true });
+		// A new UTC day starts its spend before this work spends anything.
+		await this.#startDay();
 		const submission = await this.#root.submit({ type: "input", content: text, requestId: `say:${sayId}` }, context);
 		const settled = await submission.wait(context);
+		// The answer may have crossed the budget: the notice goes in before the answer is returned.
+		await this.#checkBudget();
 		if (settled.status === "unanswered") {
 			const { detail } = settled;
 			return {
@@ -134,10 +183,13 @@ export class Otto {
 	 * again (a drop before the acknowledgment, a bridge restart) finds the same submission. It is placed as its own entry
 	 * (no owner line), the model looks into it, and Otto's post about it starts with the ticket and what happened (see
 	 * `serve.ts`). The judged ticket's details refresh the Snapshot when it is first admitted. Resolves once the event is
-	 * stored, not once it is answered.
+	 * stored, not once it is answered. Past the daily budget (`mayWorkUnprompted`) it is held: written as Otto's line with
+	 * its headline and a note, under the same request ID, and nothing runs for it.
 	 */
 	async judge(event: JudgmentEvent): Promise<void> {
-		await this.#wakeHost({ ...this.#harness.wake(), active: true });
+		// Armed ahead when it looks like the event will run; whether it does is decided at admission, below.
+		let armed = await this.mayWorkUnprompted();
+		if (armed) await this.#wakeHost({ ...this.#harness.wake(), active: true });
 		const requestId = judgmentRequestId(event.revision);
 		const data: JudgmentEntryData = {
 			revision: event.revision,
@@ -145,21 +197,55 @@ export class Otto {
 			kind: event.kind,
 			headline: judgmentHeadline(event),
 		};
-		await this.#root.commit(async (tx) => {
-			// Admitted already: the Snapshot isn't set back to what this older copy of the ticket says.
-			if ((await tx.submissionByRequest(this.#root.id, requestId)) !== undefined) return;
-			await this.#root.admit(tx, {
-				type: "input",
-				content: judgmentPrompt(event),
-				requestId,
-				entry: { kind: JUDGMENT_ENTRY, data },
-			});
-			const snapshot = (await tx.doc(Snapshot)) as SnapshotValue;
-			// As old as the bridge's read of it, never newer than now (the bridge's clock may run ahead), and never over
-			// details read later.
-			const at = Math.min(event.readAt, Date.now());
-			snapshot.tickets = withTicket(snapshot.tickets, { at, data: event.data });
-		}, context);
+		for (;;) {
+			const outcome = await this.#root.commit(
+				async (tx): Promise<{ again: true } | { id?: SubmissionId; held: boolean }> => {
+					// Admitted already: the Snapshot isn't set back to what this older copy of the ticket says.
+					if ((await tx.submissionByRequest(this.#root.id, requestId)) !== undefined) return { held: true };
+					// Hold or run, decided on the spend as of this commit: an answer that crossed the budget since the check
+					// above is counted.
+					const state = await this.#spendIn(tx);
+					const held = reached(state.spent, state.limit);
+					// The notice comes first, in a commit of its own (one admission per commit); then this one again.
+					if (held && (await this.#notice(tx, state))) return { again: true };
+					// Runnable, but the host's wake-up wasn't armed: nothing is admitted until it is, then this is decided again.
+					if (!held && !armed) return { again: true };
+					const id = await this.#root.admit(
+						tx,
+						held
+							? { type: "write", requestId, entry: { kind: HELD_JUDGMENT_ENTRY, data } }
+							: { type: "input", content: judgmentPrompt(event), requestId, entry: { kind: JUDGMENT_ENTRY, data } },
+					);
+					const snapshot = (await tx.doc(Snapshot)) as SnapshotValue;
+					// As old as the bridge's read of it, never newer than now (the bridge's clock may run ahead), and never over
+					// details read later.
+					const at = Math.min(event.readAt, Date.now());
+					snapshot.tickets = withTicket(snapshot.tickets, { at, data: event.data });
+					return { id, held };
+				},
+				context,
+			);
+			if ("again" in outcome) {
+				if (!armed) {
+					await this.#wakeHost({ ...this.#harness.wake(), active: true });
+					armed = true;
+				}
+				continue;
+			}
+			if (outcome.id !== undefined && !outcome.held) this.#checkAfter(outcome.id);
+			return;
+		}
+	}
+
+	/**
+	 * Check the budget once a run's input is settled, in the background: a run can cross the budget, and the notice is
+	 * posted when that is seen. A process that stops first leaves it to the next check.
+	 */
+	#checkAfter(id: SubmissionId): void {
+		void (async () => {
+			await (await this.#harness.submission(id, context))?.wait(context);
+			await this.#checkBudget();
+		})().catch(() => {});
 	}
 
 	/**
@@ -214,14 +300,148 @@ export class Otto {
 	}
 
 	async #sayOverChord(text: string, waitForAnswer: boolean, ctx: Context): Promise<void> {
+		// Answered at once, in the Conversation: there is no answer to wait for.
+		if (budgetCommand(text) !== undefined) {
+			await this.#ownerCommand(text, undefined);
+			return;
+		}
 		await this.#wakeHost({ ...this.#harness.wake(), active: true });
+		// A new UTC day starts its spend before this work spends anything.
+		await this.#startDay();
 		// No requestId: a Chord call is not resent, so each one is a new line (and never collides with `say:<sayId>`).
 		const submission = await this.#root.submit({ type: "input", content: text }, ctx);
+		this.#checkAfter(submission.id);
 		if (!waitForAnswer) return;
 		const settled = await submission.wait(ctx);
 		if (settled.status === "unanswered") {
 			throw new PluginError("unanswered", `Otto did not answer: ${settled.reason}`);
 		}
+	}
+
+	/**
+	 * Check the budget in a commit of its own: start today's when its day is past (see `rebase`), and, when today's
+	 * spend is first seen at or over the budget, post the notice in the Conversation, once a UTC day. Resolves to whether
+	 * the spend reached it.
+	 */
+	async #checkBudget(): Promise<boolean> {
+		return this.#root.commit(async (tx) => {
+			const state = await this.#spendIn(tx);
+			if (!reached(state.spent, state.limit)) return false;
+			await this.#notice(tx, state);
+			return true;
+		}, context);
+	}
+
+	/**
+	 * Today's spend as of the commit `tx`, from the usage records it sees, after starting today's budget when its day is
+	 * past (see `rebase`).
+	 */
+	async #spendIn(tx: Tx): Promise<Spend> {
+		let total = 0;
+		let cursor: Cursor | undefined;
+		do {
+			const page = await tx.scanConversations({}, 100, cursor);
+			for (const { id } of page.items) total += totalTokens((await tx.doc(UsageDoc, id)) as UsageState);
+			cursor = page.next;
+		} while (cursor !== undefined);
+		const day = utcDay(this.#now());
+		const budget = (await tx.doc(Budget)) as BudgetValue;
+		rebase(budget, day, total);
+		// Only forward: a commit that read an older day (one in flight across midnight) doesn't set it back.
+		if (budget.day !== null && (this.#budgetDay === null || budget.day > this.#budgetDay)) this.#budgetDay = budget.day;
+		return { day, spent: spentToday(budget, total), limit: budget.limit ?? this.#dailyBudget, budget };
+	}
+
+	/**
+	 * Post the budget notice in `tx` when the owner wasn't told today; whether it did. It admits, so it is the commit's
+	 * only admission.
+	 */
+	async #notice(tx: Tx, { day, spent, limit, budget }: Spend): Promise<boolean> {
+		if (budget.notified) return false;
+		budget.notified = true;
+		const data: BudgetNoticeData = { text: budgetNotice(day, spent, limit) };
+		await this.#root.admit(tx, { type: "write", entry: { kind: BUDGET_NOTICE_ENTRY, data } });
+		return true;
+	}
+
+	/**
+	 * Start today's budget when its day is past, so work about to start (an owner's line, a judgment event) counts toward
+	 * the new day: the baseline is the total before it, not after. Posts the budget notice when spend reached it.
+	 */
+	async #startDay(): Promise<void> {
+		await this.#checkBudget();
+	}
+
+	/**
+	 * Whether Otto may start model work nobody asked for (a judgment event; later Digests and Second opinions): only
+	 * while today's spend is under the daily budget. The owner's own lines are answered either way. Checking it starts a
+	 * new day when the old one is past, and posts the once-a-day notice when the spend first reached the budget.
+	 */
+	async mayWorkUnprompted(): Promise<boolean> {
+		return !(await this.#checkBudget());
+	}
+
+	/**
+	 * The host's reset is due (its alarm at 00:00 UTC, see `nextUtcMidnight`): start the new UTC day's budget when the
+	 * old day is past, so today's spend counts from here, the notice may be posted again, and unprompted work runs again.
+	 * A no-op on the same day. It runs no model and starts no Harness work, so it never arms the host's wake-up.
+	 */
+	async resetIfDue(): Promise<void> {
+		await this.#checkBudget();
+	}
+
+	/**
+	 * When the host must next call `resetIfDue`, on the budget's clock: the 00:00 UTC that ends the ledger's day. Until
+	 * the ledger moves on, a midnight already past stays due (the host calls it at once), so no rollover is skipped.
+	 */
+	nextReset(): number {
+		return this.#budgetDay === null ? this.#now() : dayEndOf(this.#budgetDay);
+	}
+
+	/** The UTC day the budget's stored ledger is on (`YYYY-MM-DD`), read as is: reading it never starts a new day. */
+	async budgetDay(): Promise<string | null> {
+		return this.#root.commit(async (tx) => ((await tx.doc(Budget)) as BudgetValue).day, context);
+	}
+
+	/**
+	 * Answer a `/budget` line without the model: the line and Otto's reply go in the Conversation as one entry (an owner
+	 * line and Otto's), in the commit that reads or sets the budget. Nothing runs, so the host's wake-up isn't armed. A
+	 * `requestId` seen before finds the reply given then instead.
+	 */
+	async #ownerCommand(text: string, requestId: string | undefined): Promise<string> {
+		const command = budgetCommand(text);
+		if (command === undefined) throw new Error(`not an owner command: ${text}`);
+		const reply = await this.#root.commit(async (tx) => {
+			if (requestId !== undefined) {
+				const known = await tx.submissionByRequest(this.#root.id, requestId);
+				const entry = known?.entry === undefined ? undefined : await tx.entry(known.entry);
+				const data = entry === undefined ? undefined : ownerCommandOf(entry);
+				if (data !== undefined) return data.reply;
+			}
+			const state = await this.#spendIn(tx);
+			const { day: today, spent, budget } = state;
+			let reply: string;
+			if (command.kind === "set") {
+				budget.limit = command.tokens;
+				reply = budgetSetText(today, spent, command.tokens);
+			} else {
+				const limit = budget.limit ?? this.#dailyBudget;
+				reply = command.kind === "show" ? budgetText(today, spent, limit) : budgetUsage(limit);
+			}
+			// The first to see today's spend at or over the budget (a lowered limit, say) records it here, with the notice in
+			// this entry: a limit changed later can't take it back.
+			const limit = budget.limit ?? this.#dailyBudget;
+			const notify = reached(spent, limit) && !budget.notified;
+			if (notify) budget.notified = true;
+			const data: OwnerCommandData = { text, reply, ...(notify ? { notice: budgetNotice(today, spent, limit) } : {}) };
+			await this.#root.admit(tx, {
+				type: "write",
+				entry: { kind: OWNER_COMMAND_ENTRY, data },
+				...(requestId === undefined ? {} : { requestId }),
+			});
+			return reply;
+		}, context);
+		return reply;
 	}
 
 	async close(): Promise<void> {
