@@ -16,6 +16,10 @@ describe("the deploy config", () => {
 		expect(config.preview_urls).toBe(false);
 	});
 
+	it("gives Otto a daily budget of 2,000,000 tokens until the owner sets one", () => {
+		expect(config.vars?.OTTO_DAILY_BUDGET_TOKENS).toBe("2000000");
+	});
+
 	it("never lets requests through without Access", () => {
 		expect(config.vars?.OTTO_LOCAL_DEV).toBeUndefined();
 	});

@@ -3,6 +3,7 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { nextUtcMidnight } from "@otto/core";
 
 export const root = fileURLToPath(new URL("../../../", import.meta.url));
 export const wranglerBin = join(root, "node_modules/wrangler/bin/wrangler.js");
@@ -45,3 +46,9 @@ export function start({ name, args, env }: { name: string; args: string[]; env: 
 		},
 	};
 }
+
+/**
+ * An idle object's alarm: the next 00:00 UTC, when the daily budget's new day starts. Nothing else is due, so it is the
+ * only alarm, and it doesn't keep the object from hibernating.
+ */
+export const idleAlarm = () => nextUtcMidnight(Date.now());

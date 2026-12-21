@@ -23,7 +23,7 @@ import {
 	SESSION_FILE,
 	startFakeFactory,
 } from "../../factory-bridge/test/fake-factory.ts";
-import { cli, config, freePort, root, sleep, start, wranglerBin } from "./processes.ts";
+import { cli, config, freePort, idleAlarm, root, sleep, start, wranglerBin } from "./processes.ts";
 
 /** The factory token with its first letter percent-escaped and `control` (an escaped tab, say) in its middle. */
 const tabbed = (control: string) =>
@@ -472,12 +472,12 @@ describe("Otto answers what's running from the factory", () => {
 	it("hibernates while the bridge is linked and idle after a read", async () => {
 		await sleep(1_000);
 		const before = await debug();
-		expect(before).toMatchObject({ bridges: 1, chords: 0, alarm: null });
+		expect(before).toMatchObject({ bridges: 1, chords: 0, alarm: idleAlarm() });
 		await sleep(20_000);
 		const after = await debug();
 		// A new instance on the same socket: no read left a timer pending.
 		expect(after.instance).not.toBe(before.instance);
-		expect(after).toMatchObject({ bridges: 1, alarm: null });
+		expect(after).toMatchObject({ bridges: 1, alarm: idleAlarm() });
 		// Woken from hibernation, the bridge's welcome is still there: a read goes through it.
 		expect((await otto("say", "what's running after hibernating?")).stdout).toContain(TICKET_LINE);
 	});

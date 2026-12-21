@@ -78,6 +78,28 @@ describe("Otto's Conversation over Chord", () => {
 		);
 	});
 
+	it("shows /budget lines and Otto's replies, said over Chord or through `say`, without the model", async () => {
+		const calls = { count: 0 };
+		const { otto, conversation } = await linked({ calls });
+		await conversation.say({ text: "/budget 50000", waitForAnswer: true }, context);
+		await otto.say({ sayId: toSayId("b1"), text: "/budget" });
+		await conversation.say({ text: "/budget nope" }, context);
+		const lines = await until(
+			() => texts(conversation),
+			(seen) => seen.length === 6,
+		);
+		expect(lines[0]).toBe("owner: /budget 50000");
+		expect(lines[1]).toMatch(/^otto: Daily budget set to 50,000 tokens\. Today \(\d{4}-\d{2}-\d{2}, UTC\)/);
+		expect(lines[2]).toBe("owner: /budget");
+		expect(lines[3]).toMatch(
+			/^otto: Today \(\d{4}-\d{2}-\d{2}, UTC\) Otto has spent 0 tokens of its daily budget of 50,000/,
+		);
+		expect(lines[4]).toBe("owner: /budget nope");
+		expect(lines[5]).toMatch(/^otto: Usage: \/budget/);
+		expect(calls.count).toBe(0);
+		expect(conversation.answering.value).toBe(false);
+	});
+
 	it("answers a line said over Chord, in the Conversation `say` continues", async () => {
 		const { otto, conversation } = await linked();
 		await otto.say({ sayId: toSayId("s1"), text: "one" });
