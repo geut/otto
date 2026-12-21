@@ -126,7 +126,13 @@ async function link(): Promise<number> {
 		},
 	});
 	// The link's own redaction (both secrets), which the projection checks a `displayRef` against.
-	const factory = new Factory({ url: factoryConfig.url, token: factoryConfig.token, redact: link.redact });
+	const factory = new Factory({
+		url: factoryConfig.url,
+		token: factoryConfig.token,
+		redact: link.redact,
+		// What the bridge's reads and its follower learn of the factory goes to Otto: now if linked, else after the welcome.
+		onReach: (reachable) => link.factoryReach(reachable),
+	});
 	// Otto's URL as it may be shown: no credentials in it.
 	const url = link.url;
 	// Routine events refresh Otto's Snapshot of the factory's status, at most once an interval.

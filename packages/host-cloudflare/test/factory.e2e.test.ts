@@ -10,6 +10,7 @@ import { promisify } from "node:util";
 import { createHost, webSocketLink } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { Conversation, type OttoPrincipal } from "@otto/core/conversation";
+import { FactoryReach } from "@otto/core/factory-reach";
 import { type BridgePrincipal, OttoView } from "@otto/factory-bridge/v1";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFailed } from "vitest";
 import { screen } from "../../factory-bridge/src/tui/screen.ts";
@@ -150,6 +151,34 @@ describe("Otto answers what's running from the factory", () => {
 		}
 	};
 
+	/**
+	 * A Chord client on `/chord` holding `FactoryReach`, as the phone does: what it says now, and a wait for what it says
+	 * next, live (no reload).
+	 */
+	const holdReach = async () => {
+		const client = createHost<OttoPrincipal>({ onError: (error) => console.error("chord client", error) });
+		await client.load([], BACKGROUND_CONTEXT);
+		const socket = new WebSocket(`ws://127.0.0.1:${port}/chord`);
+		client.connect(webSocketLink(socket as never), { principal: { kind: "otto" } }, BACKGROUND_CONTEXT);
+		const reach = await client.get(FactoryReach, {}, BACKGROUND_CONTEXT);
+		const now = () => ({ reachable: reach.reachable.value, snapshotAt: reach.snapshotAt.value });
+		return {
+			now,
+			async until(check: (value: ReturnType<typeof now>) => boolean, timeoutMs = 15_000) {
+				const deadline = Date.now() + timeoutMs;
+				while (!check(now())) {
+					if (Date.now() > deadline) throw new Error(`FactoryReach never matched; last ${JSON.stringify(now())}`);
+					await sleep(50);
+				}
+				return now();
+			},
+			async close() {
+				reach.release();
+				await client.close(BACKGROUND_CONTEXT);
+			},
+		};
+	};
+
 	beforeAll(async () => {
 		port = await freePort();
 		state = mkdtempSync(join(tmpdir(), "otto-e2e-state-"));
@@ -213,9 +242,18 @@ describe("Otto answers what's running from the factory", () => {
 		expect(factory.requests).toEqual([]);
 	});
 
+	it("serves FactoryReach: with no bridge linked, the factory can't be reached, and there is no Snapshot yet", async () => {
+		const reach = await holdReach();
+		try {
+			expect(await reach.until(() => true)).toEqual({ reachable: false, snapshotAt: null });
+		} finally {
+			await reach.close();
+		}
+	});
+
 	it("answers at once when the only welcomed bridge was replaced, and the new one isn't welcomed yet", async () => {
 		const first = await rawBridge(bridgeUrl());
-		first.send({ type: "hello", protocol: 3 });
+		first.send({ type: "hello", protocol: 4 });
 		await first.next("welcome");
 		// A newer connection replaces it, and says nothing yet: neither can take a read.
 		const second = await rawBridge(bridgeUrl());
@@ -229,7 +267,7 @@ describe("Otto answers what's running from the factory", () => {
 
 	it("with the bridge linked but not answering a read, says within seconds that the bridge can't be reached", async () => {
 		const silent = await rawBridge(bridgeUrl());
-		silent.send({ type: "hello", protocol: 3 });
+		silent.send({ type: "hello", protocol: 4 });
 		await silent.next("welcome");
 		const sent = Date.now();
 		silent.send({ type: "say", sayId: "silent-bridge", text: "what's running, silent bridge?" });
@@ -244,9 +282,23 @@ describe("Otto answers what's running from the factory", () => {
 		await silent.close();
 	});
 
+	it("serves FactoryReach: one held reference turns reachable as the bridge links and reports the factory up", async () => {
+		expect((await debug()).bridges).toBe(0);
+		// Held from before the bridge dials, through its welcome and its report: no reload in between.
+		const reach = await holdReach();
+		try {
+			expect((await reach.until(() => true)).reachable).toBe(false);
+			bridge = start({ name: "otto link", args: [cli, "link"], env });
+			children.push(bridge);
+			await bridge.until("linked to Otto");
+			await reach.until(({ reachable }) => reachable);
+			expect((await debug()).received).toContain('{"type":"factory_reach","reachable":true}');
+		} finally {
+			await reach.close();
+		}
+	});
+
 	it("with the bridge linked to a reachable factory, answers with its open tickets and running agents", async () => {
-		bridge = start({ name: "otto link", args: [cli, "link"], env });
-		children.push(bridge);
 		await bridge.until("linked to Otto");
 		const before = factory.reads.length;
 		const { stdout } = await otto("say", "what's running?");
@@ -269,6 +321,19 @@ describe("Otto answers what's running from the factory", () => {
 		expect(received.some((frame) => frame.includes('"read_result"'))).toBe(true);
 		// Decoded as a URL reader would: a raw frame (a Chord one, say) may hold a bare `%` that `decodeURIComponent` rejects.
 		expect(recoverable(received.join("\n") + stdout)).toBe(false);
+	});
+
+	it("serves FactoryReach: with the bridge linked and the factory up, reachable, with the Snapshot's time", async () => {
+		// The bridge told Otto after its welcome, once its follower or a read reached the factory.
+		expect((await debug()).received.some((frame) => frame === '{"type":"factory_reach","reachable":true}')).toBe(true);
+		const reach = await holdReach();
+		try {
+			const seen = await reach.until(({ reachable }) => reachable);
+			// The status read just before refreshed the Snapshot.
+			expect(seen.snapshotAt).toBeGreaterThan(Date.now() - 60_000);
+		} finally {
+			await reach.close();
+		}
 	});
 
 	it("never shows a running agent's run ID that is a path, in a frame or the answer", async () => {
@@ -478,8 +543,30 @@ describe("Otto answers what's running from the factory", () => {
 		// A new instance on the same socket: no read left a timer pending.
 		expect(after.instance).not.toBe(before.instance);
 		expect(after).toMatchObject({ bridges: 1, alarm: idleAlarm() });
+		// Woken from hibernation, what the bridge last said of the factory is still kept with its socket.
+		const reach = await holdReach();
+		try {
+			expect((await reach.until(() => true)).reachable).toBe(true);
+		} finally {
+			await reach.close();
+		}
 		// Woken from hibernation, the bridge's welcome is still there: a read goes through it.
 		expect((await otto("say", "what's running after hibernating?")).stdout).toContain(TICKET_LINE);
+	});
+
+	it("serves FactoryReach: the factory can't be reached once it stops behind the linked bridge, live", async () => {
+		const reach = await holdReach();
+		try {
+			await reach.until(({ reachable }) => reachable);
+			const { snapshotAt } = reach.now();
+			await factory.stop();
+			// The bridge's follower loses the stream, can't open it again, and tells Otto.
+			const down = await reach.until(({ reachable }) => !reachable, 30_000);
+			expect(down.snapshotAt).toBe(snapshotAt);
+			expect((await debug()).bridges).toBe(1);
+		} finally {
+			await reach.close();
+		}
 	});
 
 	it("answers what's running from its Snapshot, with its age, when the factory is down behind the linked bridge", async () => {
@@ -538,7 +625,26 @@ describe("Otto answers what's running from the factory", () => {
 		expect(rows.join("")).not.toContain("Quoted strings below");
 	});
 
+	it("serves FactoryReach: reachable again once the factory is back, and the Snapshot's time follows a read", async () => {
+		const reach = await holdReach();
+		try {
+			expect(reach.now().reachable).toBe(false);
+			const before = reach.now().snapshotAt ?? 0;
+			// The factory comes back where the bridge looks for it.
+			factory = await startFakeFactory({ port: Number(new URL(factory.url).port) });
+			// A live read reaches it at once (the follower would too, after its backoff), and refreshes the Snapshot.
+			const asked = Date.now();
+			expect((await otto("say", "what's running now the factory is back?")).stdout).toContain(TICKET_LINE);
+			const back = await reach.until(({ reachable, snapshotAt }) => reachable && (snapshotAt ?? 0) > before);
+			expect(back.snapshotAt).toBeGreaterThanOrEqual(asked - 1_000);
+		} finally {
+			await reach.close();
+		}
+	});
+
 	it("answers what's running from its Snapshot, with its age, after `otto link` exits", async () => {
+		const reach = await holdReach();
+		await reach.until(({ reachable }) => reachable);
 		const exited = new Promise((resolve) => bridge.child.once("exit", resolve));
 		bridge.kill("SIGTERM");
 		await exited;
@@ -546,6 +652,12 @@ describe("Otto answers what's running from the factory", () => {
 		while ((await debug()).bridges !== 0) {
 			if (Date.now() > deadline) throw new Error("the bridge never left");
 			await sleep(100);
+		}
+		// No bridge linked: the factory can't be reached, as far as Otto knows, live for the holder.
+		try {
+			await reach.until(({ reachable }) => !reachable);
+		} finally {
+			await reach.close();
 		}
 		const { text } = await sayOverChord("what's running with no bridge?");
 		expect(text).toMatch(STATUS_LABEL);

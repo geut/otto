@@ -50,7 +50,7 @@ import {
 } from "./judgment.ts";
 import type { ModelRef } from "./model.ts";
 import type { JudgmentEvent, SayId, SayOutcome, StatusData } from "./protocol.ts";
-import { type ServeOptions, serveConversation } from "./serve.ts";
+import { Reach, type ServeOptions, serveConversation } from "./serve.ts";
 import { labelled, type ReadSource, readSources, Snapshot, type SnapshotValue, withTicket } from "./snapshot.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -86,6 +86,7 @@ export class Otto {
 	readonly #now: () => number;
 	/** The UTC day the budget's ledger is on, as this process last read or rebased it; null before the first check. */
 	#budgetDay: string | null = null;
+	readonly #reach = new Reach();
 
 	private constructor(harness: Harness, root: Conversation, options: OttoOptions) {
 		this.#harness = harness;
@@ -260,6 +261,15 @@ export class Otto {
 		}, context);
 	}
 
+	/**
+	 * Say whether the factory can be reached now: a welcomed bridge is linked and it last said it reaches the factory. The
+	 * host says so whenever that changes (a welcome, a report, a close, a replacement, a login's end) and when it starts;
+	 * the `FactoryReach` contract's holders see it. In memory only: nothing is stored, nothing runs.
+	 */
+	setFactoryReachable(reachable: boolean): void {
+		this.#reach.set(reachable);
+	}
+
 	/** Where the read tools' results between `first` and `last` (one say's run) came from: live or the Snapshot. */
 	async #readSources(first: EntryId, last: EntryId): Promise<ReadSource[]> {
 		const sources: ReadSource[] = [];
@@ -286,14 +296,18 @@ export class Otto {
 
 	/**
 	 * A Chord host serving Otto's Conversation (`Conversation` in `./conversation.ts`): the host accepts Chord links. Its
-	 * says go to the same root Conversation as `say`, behind a running answer.
+	 * says go to the same root Conversation as `say`, behind a running answer. The same host serves `FactoryReach`
+	 * (`./factory-reach.ts`): whether the factory can be reached (`setFactoryReachable`) and when the Snapshot was taken.
 	 */
-	serveConversation(options: Pick<ServeOptions, "onError">): Promise<Host<OttoPrincipal>> {
+	async serveConversation(options: Pick<ServeOptions, "onError">): Promise<Host<OttoPrincipal>> {
+		// The Snapshot document exists from here on (its initial value, with no part yet), so it can be followed.
+		await this.#root.commit(async (tx) => void (await tx.doc(Snapshot)), context);
 		return serveConversation(
 			{
 				harness: this.#harness,
 				say: (text, waitForAnswer, ctx) => this.#sayOverChord(text, waitForAnswer, ctx),
 				onError: options.onError,
+				reach: this.#reach,
 			},
 			context,
 		);

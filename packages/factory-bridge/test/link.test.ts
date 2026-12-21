@@ -49,14 +49,14 @@ function start(
 	return { link, fake, statuses, journal };
 }
 
-const welcome = { type: "welcome", protocol: 3 };
+const welcome = { type: "welcome", protocol: 4 };
 
 describe("Link", () => {
 	it("says hello on connect, and is online once welcomed", () => {
 		const { fake, statuses } = start({ headers: { "CF-Access-Client-Id": "id" } });
 		expect(fake.last.headers).toEqual({ "CF-Access-Client-Id": "id" });
 		fake.last.open();
-		expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 3 }]);
+		expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 4 }]);
 		expect(statuses).toEqual(["connecting"]);
 		fake.last.receive(welcome);
 		expect(statuses).toEqual(["connecting", "online"]);
@@ -85,7 +85,7 @@ describe("Link", () => {
 		await vi.advanceTimersByTimeAsync(1_000);
 		expect(fake.sockets).toHaveLength(2);
 		fake.last.open();
-		expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 3 }]);
+		expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 4 }]);
 		fake.last.receive(welcome);
 		expect(fake.last.messages().at(-1)).toEqual({ type: "say", sayId, text: "hello" });
 
@@ -199,7 +199,7 @@ describe("Link", () => {
 			link.start();
 			fake.last.open();
 			link.judgment(event(3));
-			expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 3 }]);
+			expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 4 }]);
 		});
 
 		it("sends a status update only while Otto is linked, with every string redacted", () => {
@@ -368,7 +368,7 @@ describe("Link", () => {
 		const { link, fake } = start();
 		fake.last.open();
 		const { sayId } = link.say("early");
-		expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 3 }]);
+		expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 4 }]);
 		fake.last.receive(welcome);
 		expect(fake.last.messages().at(-1)).toEqual({ type: "say", sayId, text: "early" });
 	});
@@ -439,19 +439,19 @@ describe("Link", () => {
 		const lines: string[] = [];
 		const { fake, statuses } = start({ log: (line) => lines.push(line) });
 		fake.last.open();
-		fake.last.receive({ type: "welcome", protocol: 2 });
+		fake.last.receive({ type: "welcome", protocol: 3 });
 		expect(statuses).not.toContain("online");
 		expect(fake.last.closedWith).toBe(4001);
-		expect(lines.join("\n")).toMatch(/Otto speaks protocol 2; this bridge speaks 3/);
+		expect(lines.join("\n")).toMatch(/Otto speaks protocol 3; this bridge speaks 4/);
 	});
 
-	it("drops and redials when a protocol-2 Otto refuses its hello, as a real one does", async () => {
+	it("drops and redials when a protocol-3 Otto refuses its hello, as a real one does", async () => {
 		const lines: string[] = [];
 		const { link, fake, statuses } = start({ log: (line) => lines.push(line) });
 		const first = fake.last;
 		first.open();
-		// What a protocol-2 Otto answers a v3 hello with, its pings still answered.
-		first.receive({ type: "refused", reason: "protocol 3; Otto speaks 2" });
+		// What a protocol-3 Otto answers a v3 hello with, its pings still answered.
+		first.receive({ type: "refused", reason: "protocol 4; Otto speaks 3" });
 		first.receive("pong");
 		expect(first.closedWith).toBe(4001);
 		expect(lines.join("\n")).toContain("dropping the link: Otto refused the handshake");
@@ -474,6 +474,67 @@ describe("Link", () => {
 		expect(fake.last.closedWith).toBeUndefined();
 		expect(statuses.at(-1)).toBe("online");
 		expect(lines).toEqual(["Otto refused a message: not a bridge message"]);
+	});
+});
+
+describe("Link factory reach", () => {
+	it("tells Otto whether it reaches the factory after each welcome, first, and on each change while linked", async () => {
+		const { link, fake } = start();
+		fake.last.open();
+		fake.last.receive(welcome);
+		// Nothing known yet: the factory can't be reached, as far as the bridge knows.
+		expect(fake.last.reaches()).toEqual([false]);
+		expect(JSON.parse(fake.last.sent[1] ?? "")).toEqual({ type: "factory_reach", reachable: false });
+		link.factoryReach(true);
+		link.factoryReach(true);
+		link.factoryReach(false);
+		link.factoryReach(true);
+		expect(fake.last.reaches()).toEqual([false, true, false, true]);
+
+		// A change while offline goes after the next welcome, as the bridge knows it then.
+		fake.last.drop();
+		link.factoryReach(false);
+		await vi.advanceTimersByTimeAsync(1_000);
+		fake.last.open();
+		expect(fake.last.reaches()).toEqual([]);
+		fake.last.receive(welcome);
+		expect(fake.last.reaches()).toEqual([false]);
+	});
+
+	it("sends nothing of the factory before Otto's welcome", () => {
+		const { link, fake } = start();
+		fake.last.open();
+		link.factoryReach(true);
+		expect(fake.last.reaches()).toEqual([]);
+		fake.last.receive(welcome);
+		expect(fake.last.reaches()).toEqual([true]);
+	});
+
+	it("follows the factory through its reads: reachable while it answers, not once it stops", async () => {
+		vi.useRealTimers();
+		const factory = await startFakeFactory();
+		const reaches: boolean[] = [];
+		try {
+			const proxy = new Factory({
+				url: new URL(factory.url),
+				token: factory.token,
+				timeoutMs: 500,
+				onReach: (reachable) => reaches.push(reachable),
+			});
+			expect(proxy.reachable).toBeUndefined();
+			expect((await proxy.read("status", undefined)).ok).toBe(true);
+			// An error answer is still the factory answering.
+			factory.set("/v1/agents", { status: 500, body: { type: "internal", status: 500 } });
+			expect((await proxy.read("status", undefined)).ok).toBe(false);
+			expect(reaches).toEqual([true]);
+			await factory.stop();
+			const down = await proxy.read("status", undefined);
+			expect(down).toMatchObject({ ok: false, failure: { kind: "factory_unreachable" } });
+			expect(reaches).toEqual([true, false]);
+			expect(proxy.reachable).toBe(false);
+		} finally {
+			await factory.stop();
+		}
 	});
 });
 
@@ -513,11 +574,11 @@ describe("Link reads", () => {
 		const { fake } = start({ read });
 		fake.last.open();
 		fake.last.receive({ type: "read", requestId: "r1", read: "status" });
-		fake.last.receive({ type: "welcome", protocol: 2 });
+		fake.last.receive({ type: "welcome", protocol: 3 });
 		fake.last.receive({ type: "read", requestId: "r2", read: "status" });
 		await vi.advanceTimersByTimeAsync(0);
 		expect(calls).toEqual([]);
-		expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 3 }]);
+		expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 4 }]);
 	});
 
 	it("drops a read's result when the connection that asked is gone", async () => {
@@ -601,8 +662,9 @@ describe("Link reads", () => {
 			fake.last.open();
 			fake.last.receive(welcome);
 			fake.last.receive({ type: "read", requestId: "r1", read: "status" });
-			await vi.waitFor(() => expect(fake.last.sent).toHaveLength(2));
-			const frame = fake.last.sent[1] ?? "";
+			// The hello, the factory reach after the welcome, then the reply.
+			await vi.waitFor(() => expect(fake.last.sent).toHaveLength(3));
+			const frame = fake.last.sent[2] ?? "";
 			expect(JSON.parse(frame)).toMatchObject({
 				type: "read_result",
 				requestId: "r1",
@@ -674,15 +736,16 @@ describe("Link reads", () => {
 			fake.last.open();
 			fake.last.receive(welcome);
 			fake.last.receive({ type: "read", requestId: "r1", read: "status" });
-			await vi.waitFor(() => expect(fake.last.sent).toHaveLength(2));
-			const reply = JSON.parse(fake.last.sent[1] ?? "") as {
+			// The hello, the factory reach after the welcome, then the reply.
+			await vi.waitFor(() => expect(fake.last.sent).toHaveLength(3));
+			const reply = JSON.parse(fake.last.sent[2] ?? "") as {
 				result: { data: { tickets: Array<{ displayRef?: string }> } };
 			};
 			expect(reply.result.data.tickets.map((t) => t.displayRef)).toEqual([undefined, "geut/otto#7"]);
 			for (const { displayRef } of reply.result.data.tickets) {
 				if (displayRef !== undefined) expect(displayRef).toMatch(/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+#[0-9]+$/);
 			}
-			expect(fake.last.sent[1]).not.toContain(token);
+			expect(fake.last.sent[2]).not.toContain(token);
 		} finally {
 			await factory.stop();
 		}
@@ -750,8 +813,9 @@ describe("Link reads", () => {
 			fake.last.open();
 			fake.last.receive(welcome);
 			fake.last.receive({ type: "read", requestId: "r1", read: "status" });
-			await vi.waitFor(() => expect(fake.last.sent).toHaveLength(2));
-			const reply = JSON.parse(fake.last.sent[1] ?? "") as {
+			// The hello, the factory reach after the welcome, then the reply.
+			await vi.waitFor(() => expect(fake.last.sent).toHaveLength(3));
+			const reply = JSON.parse(fake.last.sent[2] ?? "") as {
 				result: { data: { tickets: Array<{ displayRef?: string }> } };
 			};
 			expect(reply.result.data.tickets.map((t) => t.displayRef)).toEqual([undefined, "geut/otto#7"]);

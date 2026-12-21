@@ -2,6 +2,7 @@ export { DEFAULT_DAILY_BUDGET_TOKENS, nextUtcMidnight, parseDailyBudget, utcDay 
 export { Conversation, OttoHost, type OttoPrincipal } from "./conversation.ts";
 export { ottoExtension } from "./extension.ts";
 export { type FactoryReads, factoryExtension, NO_BRIDGE } from "./factory.ts";
+export { FactoryReach } from "./factory-reach.ts";
 export {
 	JUDGMENT_ENTRY,
 	judgmentHeadline,

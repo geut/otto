@@ -20,11 +20,14 @@ async function setUp(options: { token?: boolean; home?: string; factory?: FakeFa
 	if (options.factory === undefined) cleanup.push(() => factory.stop());
 	const home = options.home ?? mkdtempSync(join(tmpdir(), "otto-follow-"));
 	const lines: string[] = [];
+	/** Each time the bridge's factory reach changed, as the follower's factory reported it. */
+	const reaches: boolean[] = [];
 	const follow = (extra: Partial<FollowerOptions> = {}) => {
 		const follower = new EventFollower({
 			factory: new Factory({
 				url: new URL(factory.url),
 				token: options.token === false ? undefined : FACTORY_TOKEN,
+				onReach: (reachable) => reaches.push(reachable),
 			}),
 			state: new EventState(join(home, "events.json")),
 			log: (line) => lines.push(line),
@@ -39,7 +42,7 @@ async function setUp(options: { token?: boolean; home?: string; factory?: FakeFa
 	const file = () => JSON.parse(readFileSync(join(home, "events.json"), "utf8"));
 	const ticketReads = () => factory.requests.filter(({ path }) => /^\/v1\/tickets\/[^/?]+$/.test(path)).length;
 	const until = (check: () => void) => vi.waitFor(check, { timeout: 5_000, interval: 10 });
-	return { factory, home, lines, follow, file, ticketReads, until };
+	return { factory, home, lines, reaches, follow, file, ticketReads, until };
 }
 
 const state = (status: string, attention: TicketState["attention"] = [], updatedAt = "t1"): TicketState => ({
@@ -442,6 +445,49 @@ describe("following the factory's events", () => {
 			expect(lines).toContain("can't follow the factory's events: the factory can't be reached; trying again"),
 		);
 		await until(() => expect(factory.requests.filter(({ path }) => path === "/v1/events").length).toBeGreaterThan(1));
+	});
+
+	it("reports the factory unreachable when its stream sends headers and then nothing, and reachable once it streams", async () => {
+		const { factory, follow, lines, reaches, until } = await setUp();
+		// Every connection gets its headers, then silence: no heartbeat, no event, no end.
+		factory.set("/v1/events", { status: 200, hang: true, headers: { "content-type": "text/event-stream" } });
+		const follower = follow({ silenceMs: 300 });
+		follower.start();
+		await until(() => expect(lines).toContain("the factory's event stream went silent; reconnecting"));
+		await until(() => expect(factory.requests.filter(({ path }) => path === "/v1/events").length).toBeGreaterThan(1));
+		// Headers alone never counted as reaching it: down, and said once across the reconnects.
+		expect(reaches).toEqual([false]);
+		// The factory streams again: its opening comment is the factory reaching the bridge.
+		factory.unset("/v1/events");
+		await until(() => expect(reaches).toEqual([false, true]));
+	});
+
+	it("counts a whole error answer from the event stream as the factory reaching the bridge, unlike headers alone", async () => {
+		const { factory, follow, lines, reaches, until } = await setUp();
+		// Down first: headers, then nothing.
+		factory.set("/v1/events", { status: 200, hang: true, headers: { "content-type": "text/event-stream" } });
+		const follower = follow({ silenceMs: 300 });
+		follower.start();
+		await until(() => expect(reaches).toEqual([false]));
+		// Then a whole 403 problem on every retry, and no other read: the factory answers, so it is reachable.
+		factory.set("/v1/events", { status: 403, body: { type: "forbidden", status: 403, title: "Forbidden" } });
+		await until(() => expect(lines.some((line) => line.includes("the factory answered 403 forbidden"))).toBe(true));
+		await until(() => expect(reaches).toEqual([false, true]));
+		expect(factory.reads).toEqual([]);
+	});
+
+	it("reports the factory unreachable when its stream ends or breaks off, and nothing more while it streams", async () => {
+		const { factory, follow, reaches, until } = await setUp();
+		const follower = follow();
+		follower.start();
+		await until(() => expect(reaches).toEqual([true]));
+		factory.heartbeat();
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		expect(reaches).toEqual([true]);
+		factory.dropStreams();
+		await until(() => expect(reaches.slice(0, 2)).toEqual([true, false]));
+		// It reconnects to a factory that is still up: reachable again.
+		await until(() => expect(reaches).toEqual([true, false, true]));
 	});
 
 	it("writes nothing once stopped with a ticket read in flight, so the next owner's state stands", async () => {

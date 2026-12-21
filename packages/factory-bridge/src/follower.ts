@@ -231,11 +231,19 @@ export class EventFollower {
 		try {
 			for (;;) {
 				const read = await this.#nextChunk(reader, connection);
-				if (read === "silent") throw new Reconnect("the factory's event stream went silent; reconnecting", true);
+				if (read === "silent") {
+					this.#factory.streamed(false);
+					throw new Reconnect("the factory's event stream went silent; reconnecting", true);
+				}
 				if (read.done) {
-					if (!this.#stopped.signal.aborted) this.#trouble("the factory's event stream ended; reconnecting");
+					if (!this.#stopped.signal.aborted) {
+						this.#factory.streamed(false);
+						this.#trouble("the factory's event stream ended; reconnecting");
+					}
 					return progressed;
 				}
+				// Anything on the stream, a heartbeat included, is the factory reaching the bridge.
+				this.#factory.streamed(true);
 				let items: ReturnType<SseParser["push"]>;
 				try {
 					items = parser.push(decoder.decode(read.value, { stream: true }));
@@ -255,6 +263,7 @@ export class EventFollower {
 		} catch (error) {
 			if (error instanceof Reconnect || error instanceof EventStateError) throw error;
 			if (this.#stopped.signal.aborted) return progressed;
+			this.#factory.streamed(false);
 			this.#trouble("the factory's event stream broke off; reconnecting");
 			return progressed;
 		} finally {

@@ -6,7 +6,9 @@
 	"type": "module",
 	"exports": {
 		".": "./src/index.ts",
+		"./age": "./src/age.ts",
 		"./conversation": "./src/conversation.ts",
+		"./factory-reach": "./src/factory-reach.ts",
 		"./protocol": "./src/protocol.ts",
 		"./testing": "./src/testing.ts"
 	},

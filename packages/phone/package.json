@@ -1,0 +1,18 @@
+{
+	"name": "@otto/phone",
+	"version": "0.0.0",
+	"private": true,
+	"description": "Otto's phone app: the Conversation in a browser, served by Otto's Worker behind Access.",
+	"type": "module",
+	"scripts": {
+		"build": "node build.ts",
+		"typecheck": "tsc -p ."
+	},
+	"dependencies": {
+		"@earendil-works/chord": "1.8.0",
+		"@otto/core": "0.0.0"
+	},
+	"devDependencies": {
+		"esbuild": "0.28.2"
+	}
+}

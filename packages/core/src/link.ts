@@ -29,6 +29,11 @@ export interface BridgePeer {
 	readonly welcomed: boolean;
 	/** Mark this connection welcomed. */
 	welcome(): void;
+	/**
+	 * Keep what this connection's bridge last said of the factory: whether it reaches it. The host keeps it with the
+	 * socket, beside its welcome, so it outlives hibernation, and tells Otto (`Otto.setFactoryReachable`).
+	 */
+	reportFactory(reachable: boolean): void;
 	/** Close this connection. */
 	close(code: number, reason: string): void;
 }
@@ -106,10 +111,10 @@ export class BridgeLink implements FactoryReads {
 			return this.#send({ type: "welcome", protocol: PROTOCOL_VERSION });
 		}
 		if (!peer.welcomed) return this.#send({ type: "refused", reason: "not welcomed: say hello first" });
-		return this.#handle(message);
+		return this.#handle(message, peer);
 	}
 
-	async #handle(message: Exclude<BridgeMessage, { type: "hello" }>): Promise<void> {
+	async #handle(message: Exclude<BridgeMessage, { type: "hello" }>, peer: BridgePeer): Promise<void> {
 		switch (message.type) {
 			case "say": {
 				const { sayId, text } = message;
@@ -142,6 +147,9 @@ export class BridgeLink implements FactoryReads {
 				// Routine: written into the Snapshot and nothing more. No answer (the bridge sends a newer one after later
 				// events), and a failed write is dropped the same way.
 				await this.#otto.refreshStatus(message.data).catch(() => {});
+				return;
+			case "factory_reach":
+				peer.reportFactory(message.reachable);
 				return;
 			case "read_result":
 				// A result nothing waits on (it came too late, or twice) is dropped.

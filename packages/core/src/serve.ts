@@ -1,6 +1,7 @@
 // Otto's side of the Chord Conversation: the contract's object over the Harness's root Conversation view.
 import { createHost, defineFacet, type Host, type HostError } from "@earendil-works/chord";
 import type { Context } from "@earendil-works/chord/context";
+import type { WatchCall } from "@earendil-works/chord/watch";
 import {
 	type ConversationView,
 	type Cursor,
@@ -12,8 +13,9 @@ import {
 } from "@earendil-works/pi-durable";
 import { budgetNoticeOf, ownerCommandOf } from "./budget.ts";
 import { Conversation, OttoHost, type OttoPrincipal } from "./conversation.ts";
+import { FactoryReach } from "./factory-reach.ts";
 import { heldJudgmentOf, isInputEntry, judgmentHeadlineOf, posted } from "./judgment.ts";
-import { labelled, type ReadSource, readSources } from "./snapshot.ts";
+import { labelled, type ReadSource, readSources, Snapshot, type SnapshotValue } from "./snapshot.ts";
 
 /** How many of the newest entries the served Conversation holds at least (the view's window). */
 const WINDOW = 50;
@@ -23,7 +25,44 @@ export type ServeOptions = {
 	/** Say a line to the root Conversation, optionally waiting for its own answer. */
 	readonly say: (text: string, waitForAnswer: boolean, context: Context) => Promise<void>;
 	readonly onError: (error: HostError) => void;
+	/** Whether the factory can be reached, as the host last said: the `FactoryReach` contract's `reachable`. */
+	readonly reach: Reach;
 };
+
+/**
+ * Whether the factory can be reached, as the host sets it: in memory, with no timer. The host sets it from what it keeps
+ * with its sockets (a welcomed bridge, and what that bridge last said), so it is set again when the host starts.
+ */
+export class Reach {
+	#value = false;
+	readonly #observers = new Set<(value: boolean) => void>();
+
+	get value(): boolean {
+		return this.#value;
+	}
+
+	set(value: boolean): void {
+		if (value === this.#value) return;
+		this.#value = value;
+		for (const observer of this.#observers) observer(value);
+	}
+
+	/** Follow it as a Chord source: the value now, and each change. */
+	observe(observer: { advance(call: WatchCall<boolean>, context: Context): void }, context: Context) {
+		const listener = (value: boolean) =>
+			observer.advance({ kind: "value", value, ops: [["r", value]], retired: false }, context);
+		this.#observers.add(listener);
+		return { value: this.#value, detach: () => void this.#observers.delete(listener) };
+	}
+}
+
+/** When the newest part of the Snapshot was taken, or null when it has none. */
+export function snapshotAt(snapshot: Readonly<SnapshotValue>): number | null {
+	const stamps = [snapshot.status?.at, snapshot.stats?.at, ...snapshot.tickets.map((ticket) => ticket.at)].filter(
+		(at): at is number => at !== undefined,
+	);
+	return stamps.length === 0 ? null : Math.max(...stamps);
+}
 
 type Line = { id: string; who: "owner" | "otto"; text: string };
 
@@ -185,11 +224,31 @@ export async function serveConversation(options: ServeOptions, context: Context)
 			};
 		});
 	});
+	// Whether the factory can be reached, and the Snapshot's time: both pushed by what changes them (the host's sockets,
+	// a Snapshot commit), so nothing here wakes the host.
+	const reach = defineFacet<OttoPrincipal>((host) => {
+		host.serve(FactoryReach, (_params, _principal, self) => {
+			const reachable = self.follow<boolean>(async (observer, ctx) => options.reach.observe(observer, ctx));
+			const snapshot = self.follow<Readonly<SnapshotValue>>((observer, ctx) =>
+				harness.observeDoc(Snapshot, observer, ctx),
+			);
+			return {
+				reachable,
+				snapshotAt: self.derive([snapshot], ([value]) => snapshotAt(value)),
+			};
+		});
+	});
 	const host = createHost<OttoPrincipal>({
 		address: OttoHost(),
 		principal: { kind: "otto" },
 		onError: options.onError,
 	});
-	await host.load([{ name: "otto.conversation", facet }], context);
+	await host.load(
+		[
+			{ name: "otto.conversation", facet },
+			{ name: "otto.factory_reach", facet: reach },
+		],
+		context,
+	);
 	return host;
 }

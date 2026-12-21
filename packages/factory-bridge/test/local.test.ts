@@ -48,7 +48,7 @@ describe("otto say through the running link", () => {
 	it("says a line and gets Otto's answer", async () => {
 		const { fake, socketPath } = await serve();
 		fake.last.open();
-		fake.last.receive({ type: "welcome", protocol: 3 });
+		fake.last.receive({ type: "welcome", protocol: 4 });
 
 		const events: SayEvent[] = [];
 		const outcome = sayThroughLink({ socketPath, text: "hello", onEvent: (event) => events.push(event) });

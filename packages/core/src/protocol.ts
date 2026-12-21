@@ -24,7 +24,7 @@ import {
 	unsafe,
 } from "@earendil-works/pi-schema";
 
-export const PROTOCOL_VERSION = 3;
+export const PROTOCOL_VERSION = 4;
 
 /** The ID the bridge gives a say. Made only by {@link toSayId}, {@link newSayId} or a checked message. */
 export type SayId = string & { readonly __brand: "SayId" };
@@ -200,6 +200,11 @@ const ReadResultMessage = obj({ type: lit("read_result"), requestId: RequestId, 
  * it into its Snapshot, stamped with its own clock, with no model run and no answer.
  */
 const StatusUpdate = obj({ type: lit("status"), data: StatusData });
+/**
+ * Whether the bridge reaches the factory now, as its reads and its follower of the event stream last found it: sent
+ * after each welcome and whenever that changes. Otto keeps the latest with the bridge's socket.
+ */
+const FactoryReach = obj({ type: lit("factory_reach"), reachable: bool() });
 
 const Welcome = obj({ type: lit("welcome"), protocol: int() });
 const Answer = obj({ type: lit("answer"), sayId: SayId, text: str() });
@@ -216,7 +221,7 @@ const Read = obj({ type: lit("read"), requestId: RequestId, read: str(), params:
 /** Otto admitted the judgment event at this revision durably: the bridge may forget it. */
 const Judged = obj({ type: lit("judged"), revision: int({ minimum: 0 }) });
 
-export const BridgeMessage = union([Hello, Say, ReadResultMessage, Judgment, StatusUpdate]);
+export const BridgeMessage = union([Hello, Say, ReadResultMessage, Judgment, StatusUpdate, FactoryReach]);
 export type BridgeMessage = Static<typeof BridgeMessage>;
 export const OttoMessage = union([Welcome, Answer, Unanswered, Refused, Read, Judged]);
 export type OttoMessage = Static<typeof OttoMessage>;

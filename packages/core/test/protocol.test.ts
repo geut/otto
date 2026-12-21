@@ -15,9 +15,9 @@ describe("protocol", () => {
 			sayId: "s1",
 			text: "hi",
 		});
-		expect(parseBridgeMessage(new TextEncoder().encode('{"type":"hello","protocol":3}').buffer)).toEqual({
+		expect(parseBridgeMessage(new TextEncoder().encode('{"type":"hello","protocol":4}').buffer)).toEqual({
 			type: "hello",
-			protocol: 3,
+			protocol: 4,
 		});
 	});
 
@@ -32,6 +32,22 @@ describe("protocol", () => {
 		expect(parseBridgeMessage(raw)).toBeUndefined();
 	});
 
+	it("carries the bridge's factory reach, a boolean and nothing else", () => {
+		expect(parseBridgeMessage('{"type":"factory_reach","reachable":false}')).toEqual({
+			type: "factory_reach",
+			reachable: false,
+		});
+		expect(parseBridgeMessage('{"type":"factory_reach","reachable":true}')).toEqual({
+			type: "factory_reach",
+			reachable: true,
+		});
+		expect(parseBridgeMessage('{"type":"factory_reach"}')).toBeUndefined();
+		expect(parseBridgeMessage('{"type":"factory_reach","reachable":"yes"}')).toBeUndefined();
+		expect(parseBridgeMessage('{"type":"factory_reach","reachable":true,"detail":"x"}')).toBeUndefined();
+		// Otto never sends it.
+		expect(parseOttoMessage('{"type":"factory_reach","reachable":true}')).toBeUndefined();
+	});
+
 	it("reads Otto's messages", () => {
 		expect(parseOttoMessage('{"type":"unanswered","sayId":"s1","reason":"model_error"}')).toEqual({
 			type: "unanswered",
@@ -42,7 +58,7 @@ describe("protocol", () => {
 	});
 
 	it("carries Otto's reads and the bridge's results", () => {
-		expect(PROTOCOL_VERSION).toBe(3);
+		expect(PROTOCOL_VERSION).toBe(4);
 		expect(READ_NAMES).toEqual(["status", "ticket", "stats"]);
 		expect(parseOttoMessage('{"type":"read","requestId":"r1","read":"status","params":{}}')).toEqual({
 			type: "read",

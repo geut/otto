@@ -27,8 +27,17 @@ export class FakeSocket implements LinkSocket {
 		if (this.answersClose) queueMicrotask(() => this.onclose?.({ code, reason: "" }));
 	}
 
-	/** Bridge messages sent so far, pings left out. */
+	/** Bridge messages sent so far, pings and factory reach reports left out (`reaches()` has those). */
 	messages() {
+		return this.#parsed().filter((message) => message?.type !== "factory_reach");
+	}
+
+	/** What the bridge said of the factory so far, each `factory_reach` in order. */
+	reaches(): boolean[] {
+		return this.#parsed().flatMap((message) => (message?.type === "factory_reach" ? [message.reachable] : []));
+	}
+
+	#parsed() {
 		return this.sent.filter((data) => data !== "ping").map((data) => parseBridgeMessage(data));
 	}
 

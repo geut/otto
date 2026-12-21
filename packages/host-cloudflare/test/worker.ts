@@ -135,7 +135,7 @@ export default {
 		}
 		// `?at=<epoch ms>`: the budget's clock reads that time now, and runs on from there.
 		if (pathname === "/debug/clock") return Response.json(await otto().setClock(Number(url.searchParams.get("at"))));
-		// The owner has no route yet (the phone, #15, adds one): this one verifies an owner's Access login the way the
+		// A raw owner socket, no Chord link (the phone's is `/chord`): this verifies an owner's Access login the way the
 		// Worker does and hands the upgrade to the real object, so a test can hold an owner socket next to the bridge's.
 		if (pathname === "/test/owner") {
 			const who = await authorize(request, env);
