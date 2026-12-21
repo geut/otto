@@ -12,19 +12,22 @@ afterEach(async () => {
 	otto = undefined;
 });
 
-/** A bridge connection as a host keeps it: its welcome, and whether it was closed. */
+/** A bridge connection as a host keeps it: its welcome, what it said of the factory, and whether it was closed. */
 function peer(welcomed = false) {
 	const closed: Array<[number, string]> = [];
+	const reports: boolean[] = [];
 	const state = { welcomed };
-	const value: BridgePeer & { closed: typeof closed } = {
+	const value: BridgePeer & { closed: typeof closed; reports: typeof reports } = {
 		get welcomed() {
 			return state.welcomed;
 		},
 		welcome: () => {
 			state.welcomed = true;
 		},
+		reportFactory: (reachable) => void reports.push(reachable),
 		close: (code, reason) => void closed.push([code, reason]),
 		closed,
+		reports,
 	};
 	return value;
 }
@@ -53,21 +56,21 @@ const s1 = toSayId("s1");
 const STATUS = { tickets: [], more: false, agents: [] };
 
 describe("BridgeLink", () => {
-	it("welcomes a bridge that speaks its protocol, and refuses a protocol-2 bridge", async () => {
+	it("welcomes a bridge that speaks its protocol, and refuses a protocol-3 bridge", async () => {
 		const { link, sent } = await newLink();
 		const current = peer();
-		await link.receive(encode({ type: "hello", protocol: 3 }), current);
+		await link.receive(encode({ type: "hello", protocol: 4 }), current);
 		expect(current.welcomed).toBe(true);
 		const old = peer();
-		await link.receive(encode({ type: "hello", protocol: 2 }), old);
+		await link.receive(encode({ type: "hello", protocol: 3 }), old);
 		expect(old.welcomed).toBe(false);
 		expect(sent).toEqual([
-			{ type: "welcome", protocol: 3 },
-			{ type: "refused", reason: "protocol 2; Otto speaks 3" },
+			{ type: "welcome", protocol: 4 },
+			{ type: "refused", reason: "protocol 3; Otto speaks 4" },
 		]);
 	});
 
-	it("closes a protocol-2 bridge's socket on its hello, so a say it sends next is never submitted", async () => {
+	it("closes a protocol-3 bridge's socket on its hello, so a say it sends next is never submitted", async () => {
 		const calls = { count: 0 };
 		const { link, sent } = await newLink({ calls });
 		const old = peer();
@@ -75,12 +78,29 @@ describe("BridgeLink", () => {
 		const deliver = async (raw: string) => {
 			if (old.closed.length === 0) await link.receive(raw, old);
 		};
-		await deliver(encode({ type: "hello", protocol: 2 }));
+		await deliver(encode({ type: "hello", protocol: 3 }));
 		await deliver(encode({ type: "say", sayId: s1, text: "from v2" }));
 		await new Promise((resolve) => setTimeout(resolve, 50));
 		expect(old.closed).toEqual([[4003, "protocol mismatch"]]);
-		expect(sent).toEqual([{ type: "refused", reason: "protocol 2; Otto speaks 3" }]);
+		expect(sent).toEqual([{ type: "refused", reason: "protocol 3; Otto speaks 4" }]);
 		expect(calls.count).toBe(0);
+	});
+
+	it("keeps what a welcomed bridge says of the factory with its peer, and answers nothing", async () => {
+		const { link, sent } = await newLink();
+		const bridge = peer(true);
+		await link.receive(encode({ type: "factory_reach", reachable: true }), bridge);
+		await link.receive(encode({ type: "factory_reach", reachable: false }), bridge);
+		expect(bridge.reports).toEqual([true, false]);
+		expect(sent).toEqual([]);
+	});
+
+	it("takes no factory reach from a bridge it hasn't welcomed", async () => {
+		const { link, sent } = await newLink();
+		const early = peer();
+		await link.receive(encode({ type: "factory_reach", reachable: true }), early);
+		expect(early.reports).toEqual([]);
+		expect(sent).toEqual([{ type: "refused", reason: "not welcomed: say hello first" }]);
 	});
 
 	it("admits says only from a welcomed peer", async () => {
@@ -133,7 +153,7 @@ describe("BridgeLink", () => {
 			const { requestId } = sent.at(-1) as { requestId: string };
 			// The first socket dropped; the bridge linked again and its result comes on the new one.
 			const newer = peer();
-			await link.receive(encode({ type: "hello", protocol: 3 }), newer);
+			await link.receive(encode({ type: "hello", protocol: 4 }), newer);
 			const failure = { kind: "factory_unreachable" as const };
 			await link.receive(encode({ type: "read_result", requestId, result: { ok: false, failure } }), newer);
 			expect(await reading).toEqual({ ok: false, failure });

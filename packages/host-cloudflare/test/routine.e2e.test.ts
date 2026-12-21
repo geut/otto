@@ -158,7 +158,12 @@ describe("routine events refresh Otto's Snapshot, at most once an interval", () 
 		const after = await debug();
 		expect(after).toMatchObject({ modelCalls: 0, alarm: idleAlarm(), bridges: 1 });
 		expect(after.received.join("\n")).not.toContain(FACTORY_TOKEN);
-		expect(after.received.map(typeOf)).toEqual(["hello", "status", "status"]);
+		// Besides what the bridge says of the factory (after its welcome, and when that changes), which no event causes.
+		expect(after.received.map(typeOf).filter((type) => type !== "factory_reach")).toEqual([
+			"hello",
+			"status",
+			"status",
+		]);
 		expect((await otto("status")).stdout).toMatch(/^snapshot last updated \d{4}-\d\d-\d\dT[\d:.]+Z$/m);
 		// No events, no updates.
 		await sleep(EVERY_MS + 1_000);

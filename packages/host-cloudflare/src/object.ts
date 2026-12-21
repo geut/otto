@@ -14,14 +14,17 @@ import { HibernatingLink } from "./hibernating-link.ts";
 /** While the Harness has work, the alarm comes back this often, so work a lost instance left is picked up. */
 const HEARTBEAT_MS = 60_000;
 const BRIDGE = "bridge";
-/** The tag of Chord sockets (`/chord`): a Chord link is open only while `otto tui` runs, as it keeps the object awake. */
+/**
+ * The tag of Chord sockets (`/chord`): a Chord link is open only while `otto tui` runs or the phone app is open, as it
+ * keeps the object awake.
+ */
 export const CHORD = "chord";
 
 /**
  * What a socket keeps across hibernation: its Access caller, and for a bridge socket whether Otto welcomed it at its
- * protocol. The welcome sits beside the caller, never in its place.
+ * protocol and whether its bridge last said it reaches the factory. Both sit beside the caller, never in its place.
  */
-type Attachment = Caller & { readonly welcomed?: true };
+type Attachment = Caller & { readonly welcomed?: true; readonly factoryReachable?: boolean };
 
 export type Env = AccessEnv & {
 	readonly OTTO: DurableObjectNamespace<OttoObject>;
@@ -31,6 +34,8 @@ export type Env = AccessEnv & {
 	readonly OTTO_DAILY_BUDGET_TOKENS?: string;
 	/** A secret: the owner's Anthropic key. */
 	readonly ANTHROPIC_API_KEY?: string;
+	/** The phone app's files (`packages/phone/dist`), served only through the Worker, after Access. */
+	readonly ASSETS?: Fetcher;
 };
 
 /**
@@ -38,7 +43,8 @@ export type Env = AccessEnv & {
  * bridge's pings, so an idle Otto hibernates with the socket open. Its alarm wakes it when the Harness has work, and
  * when an open socket's Access login ends: Access checks a socket only when it opens, so the object closes it (ADR-0001).
  * It also wakes it at 00:00 UTC to start the daily budget's new day, once, and the object hibernates again.
- * `otto tui` holds Otto's Conversation over a Chord link at `/chord` while it runs; the same login rules apply to it.
+ * `otto tui` (with the bridge's token) and the phone app (with the owner's login) hold Otto's Conversation over a Chord
+ * link at `/chord` while they run; the same login rules apply to it.
  */
 export class OttoObject extends DurableObject<Env> {
 	#otto!: Otto;
@@ -83,6 +89,8 @@ export class OttoObject extends DurableObject<Env> {
 			});
 			// Armed while Otto opened, before it read its budget's day: now the reset it next needs is known.
 			await this.#setAlarm();
+			// Woken from hibernation with the bridge's socket open: what it last said of the factory is in its attachment.
+			this.#reachChanged();
 		});
 	}
 
@@ -149,6 +157,7 @@ export class OttoObject extends DurableObject<Env> {
 					// Closing already.
 				}
 			}
+			this.#reachChanged();
 		}
 		// The alarm comes back when this login ends, so the socket closes then even if it stays idle.
 		await this.#setAlarm();
@@ -166,10 +175,37 @@ export class OttoObject extends DurableObject<Env> {
 		return (ws.deserializeAttachment() as Attachment | null)?.welcomed === true;
 	}
 
-	/** Mark this socket welcomed, keeping its caller. */
+	/** Mark this socket welcomed, keeping its caller. Its bridge hasn't said yet whether it reaches the factory. */
 	#welcome(ws: WebSocket): void {
 		const caller = this.callerOf(ws);
 		if (caller !== undefined) ws.serializeAttachment({ ...caller, welcomed: true } satisfies Attachment);
+		this.#reachChanged();
+	}
+
+	/** Keep what this welcomed bridge socket's bridge last said of the factory, beside its caller and welcome. */
+	#reportFactory(ws: WebSocket, reachable: boolean): void {
+		const caller = this.callerOf(ws);
+		if (caller === undefined || !this.#welcomed(ws)) return;
+		ws.serializeAttachment({ ...caller, welcomed: true, factoryReachable: reachable } satisfies Attachment);
+		this.#reachChanged();
+	}
+
+	/**
+	 * Tell Otto whether the factory can be reached now: a bridge socket a read may go to, whose bridge last said it
+	 * reaches the factory. Called whenever a bridge socket is welcomed, reports, closes, is replaced or its login ends,
+	 * and when the object starts. `gone` is a socket closing now, whatever its state still says.
+	 */
+	#reachChanged(gone?: WebSocket): void {
+		this.#otto.setFactoryReachable(
+			this.ctx
+				.getWebSockets(BRIDGE)
+				.some(
+					(ws) =>
+						ws !== gone &&
+						this.#readable(ws) &&
+						(ws.deserializeAttachment() as Attachment | null)?.factoryReachable === true,
+				),
+		);
 	}
 
 	/**
@@ -206,6 +242,7 @@ export class OttoObject extends DurableObject<Env> {
 				return welcomed();
 			},
 			welcome: () => this.#welcome(ws),
+			reportFactory: (reachable) => this.#reportFactory(ws, reachable),
 			close: (code, reason) => {
 				try {
 					ws.close(code, reason);
@@ -218,6 +255,7 @@ export class OttoObject extends DurableObject<Env> {
 
 	override async webSocketClose(ws: WebSocket, code: number): Promise<void> {
 		this.#endChord(ws);
+		this.#reachChanged(ws);
 		// Finish the close handshake ourselves: a hibernatable socket doesn't, and the bridge would hang in CLOSING
 		// (spikes/parked-tool). 1005 and 1006 can't be sent back, and a socket that's already gone throws.
 		try {
@@ -227,6 +265,7 @@ export class OttoObject extends DurableObject<Env> {
 
 	override async webSocketError(ws: WebSocket): Promise<void> {
 		this.#endChord(ws);
+		this.#reachChanged(ws);
 	}
 
 	#endChord(ws: WebSocket): void {
@@ -272,6 +311,7 @@ export class OttoObject extends DurableObject<Env> {
 		}
 		// A Chord link on it ends now, not when the peer answers the close: Chord sends nothing more on it.
 		this.#endChord(ws);
+		this.#reachChanged();
 		return true;
 	}
 

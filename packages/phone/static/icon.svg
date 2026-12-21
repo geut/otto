@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img">
+	<title>Otto</title>
+	<rect width="512" height="512" fill="#14161a"/>
+	<circle cx="256" cy="256" r="150" fill="none" stroke="#7cc4ff" stroke-width="56"/>
+</svg>

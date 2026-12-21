@@ -7,6 +7,10 @@
 	// Only the owner's hostname, behind their Access app: no workers.dev or preview URL that skips Access.
 	"workers_dev": false,
 	"preview_urls": false,
+	// The phone app (packages/phone), built before each `wrangler dev` and `wrangler deploy`. Its files are served only
+	// through the Worker, after Access: `run_worker_first`, so no asset is ever served before the Worker checks.
+	"build": { "command": "npm run build -w @otto/phone", "watch_dir": ["./src", "../phone/src", "../phone/static"] },
+	"assets": { "directory": "../phone/dist", "binding": "ASSETS", "run_worker_first": true },
 	"durable_objects": { "bindings": [{ "name": "OTTO", "class_name": "OttoObject" }] },
 	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["OttoObject"] }],
 	// The model Otto talks with, as "provider/model-id". Its key is the secret ANTHROPIC_API_KEY

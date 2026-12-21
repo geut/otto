@@ -89,7 +89,7 @@ const until = <T>(read: () => T, check: (value: T) => boolean) =>
 		{ timeout: 5_000, interval: 10 },
 	);
 
-const welcomed = (): BridgePeer => ({ welcomed: true, welcome: () => {}, close: () => {} });
+const welcomed = (): BridgePeer => ({ welcomed: true, welcome: () => {}, close: () => {}, reportFactory: () => {} });
 
 describe("a judgment event's headline", () => {
 	it("names the ticket and what happened, with the question or the reason", () => {

@@ -130,6 +130,8 @@ export class Link {
 	#attempt = 0;
 	#ping: ReturnType<typeof setInterval> | undefined;
 	#pong: ReturnType<typeof setTimeout> | undefined;
+	/** Whether the bridge reaches the factory, as it last learned: false until it knows. */
+	#factoryReachable = false;
 
 	constructor(options: LinkOptions) {
 		const headers = options.headers ?? {};
@@ -234,6 +236,16 @@ export class Link {
 		return true;
 	}
 
+	/**
+	 * The bridge's factory reach changed: tell Otto now if it is linked. Otto hears it again after every welcome, so a
+	 * change while offline is never lost.
+	 */
+	factoryReach(reachable: boolean): void {
+		if (reachable === this.#factoryReachable) return;
+		this.#factoryReachable = reachable;
+		if (this.#status === "online") this.#send({ type: "factory_reach", reachable });
+	}
+
 	#sendJudgment({ revision, ticket, kind, data, readAt }: JudgmentEvent): void {
 		// Only the event's fields: whatever else the queue keeps with it (its identity) stays on the bridge.
 		this.#send({ type: "judgment", revision, ticket, kind, data, readAt });
@@ -304,6 +316,8 @@ export class Link {
 				this.#welcomed = socket;
 				this.#attempt = 0;
 				this.#setStatus("online");
+				// First, so Otto knows whether the factory can be reached before anything else this connection brings.
+				this.#send({ type: "factory_reach", reachable: this.#factoryReachable });
 				const pending = this.#options.journal.pending();
 				if (pending.length > 0) this.#options.log(`sending ${pending.length} unanswered say(s) again`);
 				for (const { sayId, text } of pending) this.#send({ type: "say", sayId, text });

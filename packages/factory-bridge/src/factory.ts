@@ -249,6 +249,12 @@ export type FactoryOptions = {
 	 * to redacting this factory's token.
 	 */
 	readonly redact?: (text: string) => string;
+	/**
+	 * Whether the factory can be reached, each time that changes: as the bridge's requests to it (Otto's reads, the
+	 * event stream and its ticket reads) last found it. Any answer, an error included, is reachable; no connection, or
+	 * an answer that didn't come in time or broke off, is not.
+	 */
+	readonly onReach?: (reachable: boolean) => void;
 };
 
 type Got<T> = { ok: true; data: T } | { ok: false; failure: ReadFailure };
@@ -271,6 +277,8 @@ export class Factory {
 	readonly #timeoutMs: number;
 	readonly #fetch: typeof fetch;
 	readonly #redact: (text: string) => string;
+	readonly #onReach: (reachable: boolean) => void;
+	#reachable: boolean | undefined;
 
 	constructor(options: FactoryOptions) {
 		this.#url = new URL(options.url.origin);
@@ -278,6 +286,27 @@ export class Factory {
 		this.#timeoutMs = options.timeoutMs ?? 5_000;
 		this.#fetch = options.fetch ?? fetch;
 		this.#redact = options.redact ?? tokenRedactor(options.token);
+		this.#onReach = options.onReach ?? (() => {});
+	}
+
+	/** Whether the factory could be reached the last time the bridge asked it anything; undefined before it has. */
+	get reachable(): boolean | undefined {
+		return this.#reachable;
+	}
+
+	/**
+	 * What the event follower found of the open stream: a chunk (an event or a heartbeat) is the factory reaching the
+	 * bridge; silence past its deadline, an end or a break is not. Its headers alone don't count (`events`): a factory
+	 * that sends them and then nothing is down for the bridge.
+	 */
+	streamed(reachable: boolean): void {
+		this.#reached(reachable);
+	}
+
+	#reached(reachable: boolean): void {
+		if (reachable === this.#reachable) return;
+		this.#reachable = reachable;
+		this.#onReach(reachable);
 	}
 
 	get url(): string {
@@ -361,7 +390,10 @@ export class Factory {
 		const opening = new AbortController();
 		const timer = setTimeout(() => opening.abort(), openWithinMs);
 		try {
-			const sent = await this.#send(route, "text/event-stream", AbortSignal.any([signal, opening.signal]));
+			// The stream's headers don't say the factory is reachable: its first chunk does (`streamed`).
+			const sent = await this.#send(route, "text/event-stream", AbortSignal.any([signal, opening.signal]), {
+				answerReaches: false,
+			});
 			if (!sent.ok) return sent;
 			const response = sent.data;
 			if (response.status < 200 || response.status >= 300) {
@@ -369,8 +401,11 @@ export class Factory {
 				try {
 					body = await response.text();
 				} catch {
+					this.#reached(false);
 					return unreachable(opening.signal.aborted ? TOO_LATE : "the factory's answer broke off");
 				}
+				// A whole error answer is the factory answering, as for any read: reachable.
+				this.#reached(true);
 				return { ok: false, failure: problemOf(response.status, body) };
 			}
 			const type = response.headers.get("content-type") ?? "";
@@ -471,6 +506,7 @@ export class Factory {
 		try {
 			body = await response.text();
 		} catch {
+			this.#reached(false);
 			return unreachable(deadline.aborted ? TOO_LATE : "the factory's answer broke off");
 		}
 		if (response.status < 200 || response.status >= 300) {
@@ -487,7 +523,12 @@ export class Factory {
 	 * Send a GET for one fixed route on the factory's origin, with the token only in `Authorization`, following no
 	 * redirect, straight to a loopback address over plaintext. Every request to the factory goes through here.
 	 */
-	async #send(route: string, accept: string, deadline: AbortSignal): Promise<Got<Response>> {
+	async #send(
+		route: string,
+		accept: string,
+		deadline: AbortSignal,
+		{ answerReaches = true }: { answerReaches?: boolean } = {},
+	): Promise<Got<Response>> {
 		const token = this.#token;
 		if (token === undefined) return refused(`no factory token configured. ${MAKE_A_TOKEN}`);
 		if (deadline.aborted) return unreachable(TOO_LATE);
@@ -509,8 +550,10 @@ export class Factory {
 			};
 			response = await this.#fetch(url, init);
 		} catch {
+			this.#reached(false);
 			return unreachable(deadline.aborted ? TOO_LATE : "can't connect to the factory");
 		}
+		if (answerReaches) this.#reached(true);
 		return { ok: true, data: response };
 	}
 }

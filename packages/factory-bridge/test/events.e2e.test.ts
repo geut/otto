@@ -145,10 +145,10 @@ describe("otto link follows the factory's events", () => {
 		expect(statSync(join(home, "events.json")).mode & 0o777).toBe(0o600);
 		const shown = [readFileSync(join(home, "events.json"), "utf8"), output(), await status()].join("\n");
 		expect(shown).not.toContain(FACTORY_TOKEN);
-		// Otto gets each run's handshake, the judgment events, and the status after routine events; this one never
-		// acknowledges the judgment events, so they all wait.
+		// Otto gets each run's handshake, whether the bridge reaches the factory, the judgment events, and the status after
+		// routine events; this one never acknowledges the judgment events, so they all wait.
 		expect(new Set(ottoServer.received.map((frame) => JSON.parse(frame).type))).toEqual(
-			new Set(["hello", "judgment", "status"]),
+			new Set(["hello", "factory_reach", "judgment", "status"]),
 		);
 		expect(ottoServer.received.join("\n")).not.toContain(FACTORY_TOKEN);
 	});

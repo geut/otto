@@ -243,7 +243,7 @@ export function defaultAnswers(): Record<string, CannedAnswer> {
 
 /** Start a fake factory. Requests without `Authorization: Bearer <token>` get a 401 problem. */
 export async function startFakeFactory(
-	options: { token?: string; answers?: Record<string, CannedAnswer> } = {},
+	options: { token?: string; answers?: Record<string, CannedAnswer>; port?: number } = {},
 ): Promise<FakeFactory> {
 	const token = options.token ?? FACTORY_TOKEN;
 	const answers = new Map(Object.entries(options.answers ?? defaultAnswers()));
@@ -309,7 +309,8 @@ export async function startFakeFactory(
 		if (answer.delayMs === undefined) respond();
 		else setTimeout(respond, answer.delayMs);
 	});
-	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	// On `port` when given: a factory that comes back where the bridge looks for it.
+	await new Promise<void>((resolve) => server.listen(options.port ?? 0, "127.0.0.1", resolve));
 	const { port } = server.address() as { port: number };
 	return {
 		url: `http://127.0.0.1:${port}`,

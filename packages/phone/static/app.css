@@ -1,0 +1,286 @@
+/* Otto's phone app: one column at phone width, the composer kept at the bottom of what is visible. */
+:root {
+	color-scheme: dark light;
+	--bg: #14161a;
+	--fg: #e8e6e3;
+	--muted: #9aa0a6;
+	--owner: #1f3a5f;
+	--otto: #23262c;
+	--label: #e0b44c;
+	--error: #f28b82;
+	--accent: #7cc4ff;
+	/* The visible viewport, kept up to date by the page: shrunk by an open on-screen keyboard, and moved down by the
+	   browser's own scroll (iOS) when it shrinks only the visual viewport. */
+	--visible-height: 100dvh;
+	--visible-top: 0px;
+	font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+	font-size: 16px;
+	line-height: 1.45;
+	-webkit-text-size-adjust: 100%;
+	text-size-adjust: 100%;
+}
+
+@media (prefers-color-scheme: light) {
+	:root {
+		--bg: #fafafa;
+		--fg: #1b1c1e;
+		--muted: #5f6368;
+		--owner: #dbeafe;
+		--otto: #eceff1;
+		--label: #8a5a00;
+		--error: #b3261e;
+		--accent: #0b57d0;
+	}
+}
+
+*,
+*::before,
+*::after {
+	box-sizing: border-box;
+}
+
+html,
+body {
+	margin: 0;
+	background: var(--bg);
+	color: var(--fg);
+	/* No horizontal scrolling, whatever a line holds. */
+	overflow: hidden;
+	max-width: 100%;
+}
+
+/*
+ * The app is a shell the size of the visible viewport: the header on top, the composer at the bottom, and the
+ * Conversation scrolling between them. Whatever the Conversation's length, the composer stays at the bottom of what is
+ * visible, above an open on-screen keyboard.
+ */
+body {
+	position: fixed;
+	left: 0;
+	right: 0;
+	top: var(--visible-top);
+	height: var(--visible-height);
+	display: flex;
+	flex-direction: column;
+	padding-left: env(safe-area-inset-left);
+	padding-right: env(safe-area-inset-right);
+}
+
+header {
+	flex: none;
+	display: flex;
+	align-items: baseline;
+	gap: 0.75rem;
+	padding: calc(env(safe-area-inset-top) + 0.5rem) 1rem 0.5rem;
+	background: var(--bg);
+	border-bottom: 1px solid color-mix(in srgb, var(--muted) 30%, transparent);
+}
+
+h1 {
+	margin: 0;
+	font-size: 1.125rem;
+}
+
+#status {
+	margin: 0;
+	min-width: 0;
+	color: var(--muted);
+	font-size: 0.875rem;
+	overflow-wrap: anywhere;
+}
+
+body[data-reach="down"] #status,
+body[data-reach="logged_out"] #status {
+	color: var(--error);
+}
+
+#login {
+	flex: none;
+	margin-left: auto;
+	align-self: center;
+	font: inherit;
+	font-size: 0.875rem;
+	padding: 0.25rem 0.75rem;
+	border-radius: 999px;
+	border: 1px solid var(--fg);
+	background: transparent;
+	color: var(--fg);
+}
+
+#login[hidden] {
+	display: none;
+}
+
+/* The factory can't be reached: one short line under the header, wrapping at phone width rather than widening the page. */
+#factory {
+	flex: none;
+	margin: 0;
+	padding: 0.375rem 1rem;
+	font-size: 0.875rem;
+	color: var(--label);
+	background: color-mix(in srgb, var(--label) 12%, var(--bg));
+	border-bottom: 1px solid color-mix(in srgb, var(--label) 35%, transparent);
+	overflow-wrap: anywhere;
+}
+
+#factory[hidden] {
+	display: none;
+}
+
+/* Not linked: the Conversation shown is the last the phone had, not live. */
+body:not([data-reach="up"]) #log,
+body:not([data-reach="up"]) #answer {
+	opacity: 0.6;
+}
+
+main {
+	flex: 1;
+	min-height: 0;
+	min-width: 0;
+	overflow-x: hidden;
+	overflow-y: auto;
+	overscroll-behavior: contain;
+	padding: 0.75rem 0.75rem 0.5rem;
+}
+
+ol {
+	list-style: none;
+	margin: 0;
+	padding: 0;
+}
+
+.line {
+	margin: 0 0 0.75rem;
+	padding: 0.5rem 0.75rem;
+	border-radius: 0.75rem;
+	max-width: 100%;
+	min-width: 0;
+}
+
+.line.owner {
+	background: var(--owner);
+	margin-left: 2rem;
+}
+
+.line.otto {
+	background: var(--otto);
+	margin-right: 2rem;
+}
+
+.who {
+	display: block;
+	color: var(--muted);
+	font-size: 0.75rem;
+	font-weight: 600;
+}
+
+.line p {
+	margin: 0.125rem 0 0;
+	/* Said text keeps its line breaks, and a long word or URL wraps rather than widening the page. */
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	word-break: break-word;
+}
+
+.line .headline {
+	font-weight: 600;
+}
+
+.line .label {
+	color: var(--label);
+	font-size: 0.875rem;
+}
+
+.line .note {
+	color: var(--muted);
+	font-size: 0.75rem;
+}
+
+.line .error {
+	color: var(--error);
+	font-size: 0.875rem;
+}
+
+.said.failed {
+	outline: 1px solid var(--error);
+}
+
+.actions {
+	display: flex;
+	gap: 0.5rem;
+	margin-top: 0.375rem;
+}
+
+.actions button {
+	font: inherit;
+	font-size: 0.875rem;
+	padding: 0.25rem 0.75rem;
+	border-radius: 999px;
+	border: 1px solid var(--muted);
+	background: transparent;
+	color: var(--fg);
+}
+
+.answering {
+	margin-right: 2rem;
+}
+
+.answering > .line {
+	margin: 0 0 0.75rem;
+}
+
+.answering > .note {
+	margin: 0 0 0.75rem;
+	color: var(--muted);
+	font-size: 0.875rem;
+}
+
+#composer {
+	flex: none;
+	display: flex;
+	gap: 0.5rem;
+	align-items: flex-end;
+	padding: 0.5rem 0.75rem calc(env(safe-area-inset-bottom) + 0.5rem);
+	background: var(--bg);
+	border-top: 1px solid color-mix(in srgb, var(--muted) 30%, transparent);
+}
+
+#input {
+	flex: 1;
+	min-width: 0;
+	resize: none;
+	/* 16px or more, so iOS doesn't zoom the page when the composer takes focus. */
+	font: inherit;
+	font-size: 1rem;
+	padding: 0.5rem 0.75rem;
+	border-radius: 1.25rem;
+	border: 1px solid color-mix(in srgb, var(--muted) 60%, transparent);
+	background: var(--otto);
+	color: var(--fg);
+	max-height: 10rem;
+}
+
+#send {
+	flex: none;
+	font: inherit;
+	font-weight: 600;
+	min-height: 2.5rem;
+	padding: 0 1rem;
+	border-radius: 1.25rem;
+	border: 0;
+	background: var(--accent);
+	color: var(--bg);
+}
+
+#send:disabled {
+	opacity: 0.5;
+}
+
+.visually-hidden {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	overflow: hidden;
+	clip-path: inset(50%);
+	white-space: nowrap;
+}

@@ -1,0 +1,405 @@
+import { type Link, memoryLinkPair } from "@earendil-works/chord";
+import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
+import { MemoryStorage } from "@earendil-works/pi-durable";
+import { Otto } from "@otto/core";
+import { toSayId } from "@otto/core/protocol";
+import { ECHO_MODEL, echoModels } from "@otto/core/testing";
+import { afterEach, describe, expect, it } from "vitest";
+import { chordUrl, PhoneLink, type PhoneState, SayFailure } from "../src/client.ts";
+import type { Session } from "../src/session.ts";
+
+const cleanup: Array<() => Promise<void>> = [];
+afterEach(async () => {
+	for (const close of cleanup.splice(0).reverse()) await close();
+});
+
+/** Otto serving its Conversation, and the phone's client linked to it as the owner. */
+async function linked(options: Parameters<typeof echoModels>[0] = {}) {
+	const otto = await Otto.open({
+		storage: new MemoryStorage(),
+		models: echoModels(options),
+		model: ECHO_MODEL,
+		wakeHost: async () => {},
+	});
+	cleanup.push(() => otto.close());
+	const server = await otto.serveConversation({ onError: () => {} });
+	cleanup.push(() => server.close(context));
+	const states: PhoneState[] = [];
+	let near: Link | undefined;
+	let dials = 0;
+	/** The far ends Otto accepted, open or closed. */
+	const fars: Array<{ closed: boolean }> = [];
+	/** Each dial, unless set: Otto's end refuses the link (as an object that can't be reached). */
+	let reachable = true;
+	const clock = { now: 1_000 };
+	/** What a session check answers, and how many were asked. */
+	const access = { session: "valid" as Session | "stalled", checks: 0 };
+	/** A phone for this Otto, as the owner; linked unless `link` is false. */
+	const open = async (onChange: (state: PhoneState) => void = () => {}, link = true) => {
+		const phone = new PhoneLink({
+			dial: () => {
+				dials += 1;
+				const [client, far] = memoryLinkPair();
+				const seen = { closed: false };
+				fars.push(seen);
+				if (!reachable) {
+					far.close();
+					seen.closed = true;
+				} else {
+					server.accept(
+						{
+							send: (message) => far.send(message),
+							onMessage: (listener) => far.onMessage(listener),
+							close: () => far.close(),
+							onClose: (listener) =>
+								far.onClose(() => {
+									seen.closed = true;
+									listener();
+								}),
+						},
+						{ principal: { kind: "owner" } },
+						context,
+					);
+				}
+				near = client;
+				return client;
+			},
+			onChange,
+			session: () => {
+				access.checks += 1;
+				// A request that never answers (the network gone mid-check).
+				if (access.session === "stalled") return new Promise<Session>(() => {});
+				return Promise.resolve(access.session);
+			},
+			sessionTimeoutMs: 50,
+			retryMinMs: 20,
+			retryMaxMs: 100,
+			now: () => clock.now,
+		});
+		cleanup.push(() => phone.close());
+		if (link) phone.link();
+		await phone.start();
+		if (link) await until(() => phone.state.reach === "up");
+		return phone;
+	};
+	const phone = await open((state) => states.push(state));
+	return {
+		otto,
+		phone,
+		states,
+		drop: () => near?.close(),
+		open,
+		dials: () => dials,
+		clock,
+		fars,
+		access,
+		unreachable: (value: boolean) => {
+			reachable = !value;
+		},
+	};
+}
+
+async function until(check: () => boolean, ms = 5_000): Promise<void> {
+	const deadline = Date.now() + ms;
+	while (!check()) {
+		if (Date.now() > deadline) throw new Error("timed out");
+		await new Promise((resolve) => setTimeout(resolve, 10));
+	}
+}
+
+const texts = (state: PhoneState) => state.entries.map((line) => `${line.who}: ${line.text}`);
+
+describe("the phone's link to Otto", () => {
+	it("shows lines said elsewhere (`otto say`, the TUI) as they come", async () => {
+		const { otto, phone } = await linked();
+		await otto.say({ sayId: toSayId("s1"), text: "from the desk" });
+		await until(() => phone.state.entries.length === 2);
+		expect(texts(phone.state)).toEqual(["owner: from the desk", 'otto: heard "from the desk" (line 1)']);
+	});
+
+	it("says a line to Otto, resolving once Otto answered it", async () => {
+		const { phone } = await linked();
+		await phone.say("from the phone");
+		await until(() => phone.state.entries.length === 2);
+		expect(texts(phone.state)).toEqual(["owner: from the phone", 'otto: heard "from the phone" (line 1)']);
+	});
+
+	it("shows Otto's answer as it streams", async () => {
+		const { phone, states } = await linked({ tokensPerSecond: 40 });
+		await phone.say("stream this please");
+		await until(() => phone.state.entries.length === 2);
+		const partial = states.filter((state) => state.answering && state.answer !== "").map((state) => state.answer);
+		expect(partial.length).toBeGreaterThan(1);
+		expect('heard "stream this please" (line 1)'.startsWith(partial[0] ?? "x")).toBe(true);
+		expect(phone.state.answering).toBe(false);
+	});
+
+	it("rejects an admitted say that Otto doesn't answer, with the link still up", async () => {
+		const { phone } = await linked({ failLines: true });
+		const failed = phone.say("fail this one").then(
+			() => undefined,
+			(error: { outcome?: string; message: string }) => error,
+		);
+		expect(await failed).toMatchObject({
+			outcome: "unanswered",
+			message: expect.stringContaining("Otto did not answer"),
+		});
+		// Otto took it: the line is in the Conversation, with no answer after it, and the link never dropped.
+		expect(texts(phone.state)).toEqual(["owner: fail this one"]);
+		expect(phone.state.reach).toBe("up");
+		// The next line is answered as usual.
+		await phone.say("and this one");
+		await until(() => phone.state.entries.length === 3);
+		expect(texts(phone.state)[2]).toMatch(/^otto: heard "and this one"/);
+	});
+
+	it("fails a say as not sent once the link dropped: it never leaves the phone", async () => {
+		const { phone, drop } = await linked();
+		drop();
+		phone.unlink();
+		await until(() => phone.state.reach === "down");
+		await expect(phone.say("lost")).rejects.toMatchObject({ outcome: "not_sent", message: "Otto can't be reached" });
+	});
+
+	it("leaves a say unconfirmed, not unsent, when the link drops after Otto took it but before it is in the Conversation", async () => {
+		// Otto answers a slow line for 1 s; a line said meanwhile is admitted and queued, out of `entries` until then.
+		const { otto, phone, drop, open } = await linked({ slowMs: 1_000 });
+		const busy = otto.say({ sayId: toSayId("busy"), text: "slow, keep Otto busy" });
+		await until(() => phone.state.answering);
+		const queued = phone.say("queued behind it").then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		// Admitted (the say's first step) before the drop: give the call time to reach Otto.
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		expect(texts(phone.state)).not.toContain("owner: queued behind it");
+		drop();
+		expect(await queued).toMatchObject({ outcome: "unconfirmed" });
+		expect(await queued).toBeInstanceOf(SayFailure);
+		// Otto had it: it answers the line after the slow one, so sending it again would have said it twice.
+		await busy;
+		const again = await open();
+		await until(() => texts(again.state).some((line) => line.startsWith('otto: heard "queued behind it"')));
+		expect(texts(again.state).filter((line) => line === "owner: queued behind it")).toHaveLength(1);
+	});
+});
+
+describe("the phone's link while in the foreground", () => {
+	it("doesn't dial until asked to link, then shows the whole Conversation, lines said meanwhile included", async () => {
+		const { otto, open, dials } = await linked();
+		const before = dials();
+		const phone = await open(() => {}, false);
+		await otto.say({ sayId: toSayId("bg"), text: "said while in the background" });
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		expect(dials()).toBe(before);
+		expect(phone.linked).toBe(false);
+		phone.link();
+		await until(() => phone.state.reach === "up" && phone.state.entries.length === 2);
+		expect(texts(phone.state)).toEqual([
+			"owner: said while in the background",
+			'otto: heard "said while in the background" (line 1)',
+		]);
+	});
+
+	it("closes its link on unlink, so Otto's end sees the close, and dials no more until linked again", async () => {
+		const { otto, phone, fars, dials } = await linked();
+		phone.unlink();
+		await until(() => fars.every((far) => far.closed));
+		expect(phone.linked).toBe(false);
+		await until(() => phone.state.reach === "down");
+		const after = dials();
+		await otto.say({ sayId: toSayId("away"), text: "while away" });
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		expect(dials()).toBe(after);
+		phone.link();
+		await until(() => phone.state.reach === "up");
+		await until(() => texts(phone.state).includes("owner: while away"));
+		expect(dials()).toBe(after + 1);
+	});
+
+	it("links again on its own after a drop, and the Conversation continues", async () => {
+		const { phone, drop, dials } = await linked();
+		const before = dials();
+		drop();
+		await until(() => phone.state.reach === "down");
+		await until(() => phone.state.reach === "up");
+		expect(dials()).toBe(before + 1);
+		await phone.say("after the drop");
+		await until(() => texts(phone.state).includes('otto: heard "after the drop" (line 1)'));
+	});
+
+	it("keeps dialing while Otto can't be reached, saying since when, and stops once unlinked", async () => {
+		const { phone, drop, dials, unreachable, clock } = await linked();
+		unreachable(true);
+		clock.now = 2_000;
+		const before = dials();
+		drop();
+		await until(() => phone.state.reach === "down");
+		expect(phone.state.since).toBe(2_000);
+		clock.now = 9_000;
+		await until(() => dials() >= before + 3);
+		// Still down since the drop: a failed redial doesn't move it.
+		expect(phone.state).toMatchObject({ reach: "down", since: 2_000 });
+		await expect(phone.say("lost")).rejects.toMatchObject({ outcome: "not_sent" });
+		phone.unlink();
+		const stopped = dials();
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		expect(dials()).toBe(stopped);
+		unreachable(false);
+		phone.link();
+		await until(() => phone.state.reach === "up");
+		expect(phone.state.since).toBe(9_000);
+	});
+
+	it("keeps the start of an outage when the app is hidden and shown again while Otto still can't be reached", async () => {
+		const { phone, drop, dials, unreachable, clock } = await linked();
+		unreachable(true);
+		clock.now = 9_000;
+		drop();
+		await until(() => phone.state.reach === "down");
+		expect(phone.state.since).toBe(9_000);
+		// Hidden, then shown an hour later, Otto still down: it says down since the outage began, not since it was shown.
+		phone.unlink();
+		clock.now = 9_000 + 3_600_000;
+		const before = dials();
+		phone.link();
+		expect(phone.state).toMatchObject({ reach: "down", since: 9_000 });
+		await until(() => dials() >= before + 2);
+		expect(phone.state).toMatchObject({ reach: "down", since: 9_000 });
+		// Live again, the outage ends: a later drop starts a new one.
+		unreachable(false);
+		await until(() => phone.state.reach === "up");
+		clock.now = 20_000_000;
+		unreachable(true);
+		drop();
+		await until(() => phone.state.reach === "down");
+		expect(phone.state.since).toBe(20_000_000);
+	});
+
+	it("isn't in an outage after the app was hidden while linked: shown again, it is linking", async () => {
+		const { phone, unreachable, clock } = await linked();
+		phone.unlink();
+		await until(() => phone.state.reach === "down");
+		unreachable(true);
+		clock.now = 50_000;
+		phone.link();
+		expect(phone.state.reach).toBe("connecting");
+		await until(() => phone.state.reach === "down");
+		expect(phone.state.since).toBe(50_000);
+	});
+});
+
+describe("the phone when the owner's Access login ends", () => {
+	it("redials a dropped link without asking the owner to log in while the login holds", async () => {
+		const { phone, drop, dials, access, states } = await linked();
+		const before = dials();
+		drop();
+		await until(() => phone.state.reach === "up" && dials() === before + 1);
+		expect(access.checks).toBe(1);
+		expect(states.some((state) => state.reach === "logged_out")).toBe(false);
+	});
+
+	it("says the login ended, not that Otto can't be reached, and dials no more", async () => {
+		const { phone, drop, dials, access, unreachable } = await linked();
+		// Access refuses every dial now: a browser sees only a failed WebSocket.
+		unreachable(true);
+		access.session = "ended";
+		const before = dials();
+		drop();
+		await until(() => phone.state.reach === "logged_out");
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		expect(dials()).toBe(before);
+		expect(phone.state.reach).toBe("logged_out");
+		await expect(phone.say("lost")).rejects.toMatchObject({ outcome: "not_sent" });
+	});
+
+	it("stays logged out when hidden and shown again, and asks Access again then", async () => {
+		const { phone, drop, dials, access, unreachable } = await linked();
+		unreachable(true);
+		access.session = "ended";
+		drop();
+		await until(() => phone.state.reach === "logged_out");
+		phone.unlink();
+		const checks = access.checks;
+		const before = dials();
+		phone.link();
+		expect(phone.state.reach).toBe("logged_out");
+		// The dial on showing is refused; Access is asked again, and the login still ended.
+		await until(() => access.checks === checks + 1);
+		expect(dials()).toBe(before + 1);
+		expect(phone.state.reach).toBe("logged_out");
+		// Logged in again (in another tab, say): shown again, the phone links and is live.
+		phone.unlink();
+		unreachable(false);
+		access.session = "valid";
+		phone.link();
+		await until(() => phone.state.reach === "up");
+	});
+
+	it("takes a session check that never answers as unknown: it redials, and never asks the owner to log in", async () => {
+		const { phone, drop, dials, access, states } = await linked();
+		access.session = "stalled";
+		const before = dials();
+		drop();
+		// The check is still pending, yet the phone dials again once it timed out, and Otto is live.
+		await until(() => phone.state.reach === "up" && dials() === before + 1);
+		expect(access.checks).toBe(1);
+		expect(states.some((state) => state.reach === "logged_out")).toBe(false);
+	});
+
+	it("keeps redialing while every session check stalls and Otto can't be reached, then links once it can", async () => {
+		const { phone, drop, dials, access, unreachable, states } = await linked();
+		access.session = "stalled";
+		unreachable(true);
+		const before = dials();
+		drop();
+		await until(() => dials() >= before + 3);
+		expect(phone.state.reach).toBe("down");
+		unreachable(false);
+		await until(() => phone.state.reach === "up");
+		expect(states.some((state) => state.reach === "logged_out")).toBe(false);
+	});
+
+	it("takes an unknown answer (offline) as Otto out of reach, and keeps redialing", async () => {
+		const { phone, drop, dials, access, unreachable } = await linked();
+		unreachable(true);
+		access.session = "unknown";
+		const before = dials();
+		drop();
+		await until(() => dials() >= before + 2);
+		expect(phone.state.reach).toBe("down");
+	});
+});
+
+describe("the phone's word from Otto on the factory", () => {
+	it("holds FactoryReach beside the Conversation: can't be reached and no Snapshot yet, then live as Otto says", async () => {
+		const { otto, phone } = await linked();
+		await until(() => phone.state.factory !== undefined);
+		expect(phone.state.factory).toEqual({ reachable: false, snapshotAt: null });
+		const before = Date.now();
+		await otto.refreshStatus({ tickets: [], more: false, agents: [] });
+		await until(() => phone.state.factory?.snapshotAt != null);
+		expect(phone.state.factory?.snapshotAt).toBeGreaterThanOrEqual(before);
+		expect(phone.state.factory?.reachable).toBe(false);
+		otto.setFactoryReachable(true);
+		await until(() => phone.state.factory?.reachable === true);
+		otto.setFactoryReachable(false);
+		await until(() => phone.state.factory?.reachable === false);
+	});
+
+	it("follows it again after a redial, without a reload", async () => {
+		const { otto, phone, drop } = await linked();
+		await until(() => phone.state.factory !== undefined);
+		drop();
+		await until(() => phone.state.reach === "down");
+		otto.setFactoryReachable(true);
+		await until(() => phone.state.reach === "up" && phone.state.factory?.reachable === true);
+	});
+});
+
+describe("Otto's Chord URL", () => {
+	it("is /chord on the page's own host, over wss: for an https page", () => {
+		expect(chordUrl({ protocol: "https:", host: "otto.example.com" })).toBe("wss://otto.example.com/chord");
+		expect(chordUrl({ protocol: "http:", host: "127.0.0.1:8787" })).toBe("ws://127.0.0.1:8787/chord");
+	});
+});

@@ -185,9 +185,9 @@ describe("otto link reads the factory for Otto", () => {
 		noTokenAnywhere();
 	});
 
-	it("ignores a read before the v3 welcome, and drops and redials a protocol-2 Otto that refuses its hello", async () => {
-		const { ottoServer, factory, output } = await setUp({ protocol: 2 });
-		expect(output()).toContain("Otto refused a message: protocol 3; Otto speaks 2");
+	it("ignores a read before the v3 welcome, and drops and redials a protocol-3 Otto that refuses its hello", async () => {
+		const { ottoServer, factory, output } = await setUp({ protocol: 3 });
+		expect(output()).toContain("Otto refused a message: protocol 4; Otto speaks 3");
 		expect(output()).not.toContain("linked to Otto");
 		ottoServer.send({ type: "read", requestId: "r1", read: "status" });
 		await vi.waitFor(() => expect(ottoServer.connections).toBeGreaterThan(1), { timeout: 10_000, interval: 50 });

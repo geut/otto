@@ -58,6 +58,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: $/.github/actions/setup
+      # The phone app's browser tests run Chromium (full, for its installed-app window) through Playwright.
+      - run: npx playwright install --with-deps chromium
       # Otto on a real workerd with a scripted model: no key. A failed test prints workerd's and the bridge's output.
       - run: npm run test:e2e
         env:

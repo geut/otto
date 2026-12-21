@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
+		<title>Otto</title>
+		<meta name="description" content="Talk with Otto, your factory's co-pilot." />
+		<meta name="theme-color" content="#14161a" />
+		<meta name="color-scheme" content="dark light" />
+		<!-- The manifest sits behind Access, like the page: fetched with the login's cookie. -->
+		<link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials" />
+		<link rel="icon" href="/icon.svg" type="image/svg+xml" />
+		<!-- iOS home screen. -->
+		<meta name="apple-mobile-web-app-capable" content="yes" />
+		<meta name="mobile-web-app-capable" content="yes" />
+		<meta name="apple-mobile-web-app-title" content="Otto" />
+		<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+		<link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+		<link rel="stylesheet" href="/app.css" />
+		<script type="module" src="/app.js"></script>
+	</head>
+	<body data-reach="connecting">
+		<header>
+			<h1>Otto</h1>
+			<p id="status" role="status" aria-live="polite">Linking to Otto…</p>
+			<!-- Shown once the owner's Access login ended: a tap takes the app through Access again, and back. -->
+			<button id="login" type="button" hidden>Log in again</button>
+		</header>
+		<!-- Shown while Otto says the factory can't be reached: how old Otto's Snapshot is. -->
+		<p id="factory" role="status" aria-live="polite" hidden></p>
+		<main>
+			<ol id="log" aria-label="Conversation" aria-live="polite"></ol>
+			<section id="answer" class="answering" aria-label="Otto's answer, as Otto writes it" hidden></section>
+			<ol id="outbox" aria-label="Your lines not yet in the Conversation"></ol>
+		</main>
+		<form id="composer" autocomplete="off">
+			<label for="input" class="visually-hidden">Say to Otto</label>
+			<textarea id="input" name="text" rows="1" placeholder="Say to Otto" enterkeyhint="send" required></textarea>
+			<button id="send" type="submit">Send</button>
+		</form>
+		<noscript>Otto's app needs JavaScript.</noscript>
+	</body>
+</html>
