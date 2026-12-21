@@ -1,6 +1,7 @@
 // The real `otto` CLI as a child process, against a fake Otto and a fake factory: its token edges.
 import { type ChildProcess, execFile, execFileSync, spawn } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -434,5 +435,34 @@ describe("otto link and the factory token", () => {
 
 		const status = (await otto(env, "status")) as { stdout: string };
 		expect(status.stdout).toContain("no factory token configured");
+	});
+});
+
+describe("otto say with no otto link running", () => {
+	it("says Otto can't be reached either, exits 3, and doesn't show the Access secret", async () => {
+		const home = newHome();
+		const port = await new Promise<number>((resolve) => {
+			const server = createServer().listen(0, "127.0.0.1", () => {
+				const { port } = server.address() as { port: number };
+				server.close(() => resolve(port));
+			});
+		});
+		const secret = "access-secret-0123456789abcdef";
+		const said = (await otto(
+			{
+				OTTO_HOME: home,
+				OTTO_URL: `ws://127.0.0.1:${port}/bridge`,
+				OTTO_ACCESS_CLIENT_ID: "id.access",
+				OTTO_ACCESS_CLIENT_SECRET: secret,
+			},
+			"say",
+			"hello",
+		)) as { stdout: string; stderr: string; code?: number };
+		expect(said.code).toBe(3);
+		expect(said.stdout).toBe("");
+		expect(said.stderr).toBe(
+			`otto link isn't running, and Otto can't be reached at ws://127.0.0.1:${port}/chord either (Otto can't be reached). Your line wasn't said.\n`,
+		);
+		expect(said.stderr).not.toContain(secret);
 	});
 });

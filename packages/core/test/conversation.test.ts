@@ -230,3 +230,35 @@ describe("Otto's Conversation over Chord", () => {
 		for (const partial of partials) expect(partial).toMatch(label);
 	}, 60_000);
 });
+
+describe("ask over Chord", () => {
+	it("resolves to the settled answer of this submission, not the words before its tool call", async () => {
+		const { conversation } = await linked({
+			toolCalls: [{ line: /^what's running/, tool: "factory_status", preamble: "Let me check the factory." }],
+		});
+		const outcome = await conversation.ask({ text: "what's running?" }, context);
+		expect(outcome).toEqual({
+			kind: "answer",
+			text: expect.stringMatching(/^\[Not live: .*\]\nbridge_unreachable: /),
+		});
+		expect((outcome as { text: string }).text).not.toContain("Let me check the factory.");
+		// The preamble is its own line in the Conversation, before the answer.
+		const lines = await until(
+			() => texts(conversation),
+			(seen) => seen.some((line) => line.startsWith("otto: [Not live")),
+		);
+		expect(lines).toContain("otto: Let me check the factory.");
+	});
+
+	it("answers each ask on its own, the same words twice included", async () => {
+		const { conversation } = await linked();
+		expect(await conversation.ask({ text: "hello" }, context)).toEqual({
+			kind: "answer",
+			text: 'heard "hello" (line 1)',
+		});
+		expect(await conversation.ask({ text: "hello" }, context)).toEqual({
+			kind: "answer",
+			text: 'heard "hello" (line 2)',
+		});
+	});
+});

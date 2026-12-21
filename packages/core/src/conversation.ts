@@ -1,6 +1,6 @@
 // The Chord contract for Otto's Conversation: the object serves it, the factory bridge holds it (and re-exposes it to
 // the TUI). Chord only, so a client imports it without the Harness.
-import { arr, bool, hostKind, method, obj, oneOf, opt, remote, str } from "@earendil-works/chord";
+import { arr, bool, hostKind, lit, method, obj, oneOf, opt, remote, str, union } from "@earendil-works/chord";
 
 /** Who someone is to Otto's Chord host. */
 export type OttoPrincipal = { readonly kind: "otto" } | { readonly kind: "owner" };
@@ -35,7 +35,21 @@ export const Conversation = remote("otto.conversation", {
 	params: {},
 	hostAddress: () => OttoHost(),
 	state: conversationState,
-	methods: conversationMethods,
+	methods: {
+		...conversationMethods,
+		/**
+		 * Say a line to Otto and resolve to how this exact submission ended: Otto's settled answer to it, labelled as the
+		 * Conversation shows it, or why it went unanswered. For a client that prints one answer (`otto say` with no link
+		 * running): a turn's words before a tool call are not the answer.
+		 */
+		ask: method(
+			obj({ text: str({ min: 1 }) }),
+			union([
+				obj({ kind: lit("answer"), text: str() }),
+				obj({ kind: lit("unanswered"), reason: str(), detail: opt(str()) }),
+			]),
+		),
+	},
 });
 
 /**

@@ -15,6 +15,9 @@
 	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["OttoObject"] }],
 	// The model Otto talks with, as "provider/model-id". Its key is the secret ANTHROPIC_API_KEY
 	// (`wrangler secret put ANTHROPIC_API_KEY`, or `.dev.vars` for `wrangler dev`).
+	// GitHub: the secret OTTO_GITHUB_TOKEN, a fine-grained read-only token (github_pat_...; see the README's GitHub
+	// section), put with `npx wrangler secret put OTTO_GITHUB_TOKEN -c packages/host-cloudflare/wrangler.jsonc`, or in
+	// `.dev.vars` for `wrangler dev`. Never a var here. OTTO_GITHUB_API_URL (default https://api.github.com) is for tests.
 	// Access (ACCESS_ISSUER, ACCESS_AUD, OTTO_OWNER_EMAIL, OTTO_BRIDGE_CLIENT_ID) is set at deploy with `--var`.
 	// Without it the Worker refuses everything; OTTO_LOCAL_DEV=true (in `.dev.vars` only, never here) skips the check.
 	// OTTO_DAILY_BUDGET_TOKENS: the tokens all of Otto's model spend may use per UTC day (input, output, and cache reads

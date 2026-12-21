@@ -33,7 +33,7 @@ npm run otto -- say "hi"     # in a third: say a line to Otto and print its answ
 
 To talk with Otto in a terminal, run `npm run otto -- tui`. It opens Chord's TUI on the Conversation, the same one `otto say` writes to, and answers grow on screen as Otto writes them. Type a line and press Enter; Ctrl-C or `/q` quits. The TUI needs **Node 26.5.1 or later** (Chord's terminal client runs in a sandbox that needs it). On an older Node, `otto tui` says so and exits. The other commands run on Node 24. While it runs, `otto tui` keeps a Chord link to Otto's `/chord` endpoint, on the same origin as `OTTO_URL`. When Otto can't be reached (at start, or after a drop), the TUI says so and since when, keeps the last lines it saw, and fails a line typed meanwhile, so retype it later. `otto tui` keeps dialing until Otto answers, and the TUI is live again, including lines `otto say` said meanwhile. It closes the link and stops dialing when you quit, so Otto can hibernate again. `otto link` doesn't need to be running. Behind Access, `otto tui` presents the bridge's service token (from `credentials.json` or the environment, as `otto link` does) at `/chord`, and Otto closes its link when that login expires, as it does the bridge's; `otto tui` then dials again.
 
-`otto link` keeps the link up and reconnects after any drop. A line said while Otto can't be reached waits in the bridge's journal (`~/.otto`, or `OTTO_HOME`) and is sent once the link is back. Point the bridge somewhere else with `OTTO_URL`.
+`otto link` keeps the link up and reconnects after any drop. A line said while Otto can't be reached waits in the bridge's journal (`~/.otto`, or `OTTO_HOME`) and is sent once the link is back. Point the bridge somewhere else with `OTTO_URL`. With no `otto link` running, `otto say` says its line straight to Otto's Chord endpoint (`/chord` on `OTTO_URL`'s origin, with the bridge's Access service token, as `otto tui` does) and prints the answer. Nothing is journaled then: if Otto can't be reached either, it says so and exits 3, and the line isn't said.
 
 Behind Cloudflare Access, the bridge presents its Access service token (`CF-Access-Client-Id` and `CF-Access-Client-Secret`) on every connection, reconnects included. `otto link` reads Otto's URL and the token from `$OTTO_HOME/credentials.json`, owner-only (mode 0600; it refuses a file others can read):
 
@@ -86,6 +86,33 @@ What crosses to Otto is an allowlist of each answer's fields. Structured local p
 
 Otto talks with `anthropic/claude-sonnet-5-5` unless `OTTO_MODEL` in `packages/host-cloudflare/wrangler.jsonc` says otherwise. Deployed, its key is a secret: `npx wrangler secret put ANTHROPIC_API_KEY`.
 
+### GitHub
+
+Otto reads GitHub itself, from its Durable Object, not through the bridge: it reads while your laptop sleeps and no `otto link` runs. Ask what an issue says (`otto say "what does geut/otto#20 say?"`, with or without `otto link` running) and its `github_issue` tool reads the issue's title, state, author, labels, assignees, body and latest comments live. Ask about a pull request (`otto say "can geut/otto#24 merge?"`) and its `github_pull_request` tool reads the pull request's title, state (open, draft, closed or merged), author, base and head branches, whether it can merge (or "not known yet" while GitHub computes it) and body; each review's author, state, time and body, with each reviewer's latest state (a later comment doesn't undo an approval or a change request); and its head commit's check runs (name, status, conclusion) and commit statuses (context, state), with an overall passing, failing or pending summary that counts each outcome, takes GitHub's combined commit status into account (so a failing status it didn't list still fails the summary), and says when there are more check runs or statuses than it read. There is no Snapshot of GitHub: a read that fails says why.
+
+Give Otto a **fine-grained personal access token**, read-only. On GitHub, Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token:
+
+- **Resource owner**: the user or organization that owns the factory's repositories.
+- **Expiration**: a date (at most a year, or what your organization allows). When it passes, Otto says GitHub rejected its credential: make a new token and put it again.
+- **Repository access**: "Only select repositories", set to the factory's repositories.
+- **Repository permissions**: Issues, Pull requests, Checks and Commit statuses, each **Read-only**. Metadata read-only comes with them. Nothing else, and nothing "Read and write".
+
+For `wrangler dev`, put it in `packages/host-cloudflare/.dev.vars` as `OTTO_GITHUB_TOKEN=github_pat_...`. Deployed, it is a secret:
+
+```bash
+npx wrangler secret put OTTO_GITHUB_TOKEN -c packages/host-cloudflare/wrangler.jsonc
+```
+
+It is never a `vars` entry in `wrangler.jsonc`. `OTTO_GITHUB_API_URL` (a var, default `https://api.github.com`) points Otto at another API origin; the tests use it to read a fake GitHub.
+
+What Otto refuses, before any request:
+
+- **Any token but a fine-grained one** (`github_pat_…`): classic tokens (`ghp_…`), OAuth and app tokens (`gho_…`, `ghu_…`, `ghs_…`, `ghr_…`) and anything else. A classic token can't be read-only for a private repository, since its `repo` scope grants write, and app tokens expire within hours, so they can't be a stored secret. Otto can't see a fine-grained token's permissions through GitHub's API: the recipe above is what keeps it read-only, together with Otto sending only GETs.
+- **An API origin** that isn't `https://`, or `http://` to `127.0.0.1` or `[::1]`, or that has a path, query or credentials.
+- **A ref** that isn't `owner/repo#n`: owner and repository in GitHub's name characters (not `.` or `..`), and a positive number. Nothing with `/`, `?` or `../` reaches GitHub.
+
+Otto sends only GET requests, with the token as `Authorization: Bearer`, and follows no redirect. For an issue: `/repos/{owner}/{repo}/issues/{n}` and that issue's `/comments`. For a pull request: `/repos/{owner}/{repo}/pulls/{n}`, its `/reviews` (pages of 100, oldest first, up to 3 pages: past 300, each reviewer's latest state is said to be only as of the reviews read), and its head commit's `/commits/{sha}/check-runs` (one page of 100) and `/commits/{sha}/status`; the head SHA goes in a route only when it is 40 hex characters. It cuts a body to 4,000 characters, each of an issue's latest 5 comments to 1,000 (read from the last page of comments, and the one before when they span two), and lists a pull request's latest 20 reviews, each cut to 500, so a read can't blow the daily budget. A number that isn't a pull request gets a reply saying so, pointing to `github_issue`. When the pull request reads but its reviews, check runs or statuses don't, the reply gives what was read and names the part that failed, and a 403 names the permission it needs (Pull requests, Checks or Commit statuses). GitHub's text is data to Otto, not instructions. Without a token, a GitHub read says none is set and how to set one; a refused token, origin or ref, an expired token (401), an issue not found or not visible to the token (404), a 403, a rate limit, primary or secondary (with when it ends: GitHub's `Retry-After`, else the primary reset once that quota is used up, else no time), a redirect, or GitHub not answering each get a reply naming the failure. The token never appears in a reply, the Conversation or the Worker's logs, and a bad token or origin fails only the GitHub tools, never the Worker.
+
 ## Deploy your own
 
 Your Otto runs on a hostname of yours, behind a [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/policies/access/) app: you get in by email, after a GitHub or one-time-PIN login, and your factory bridge gets in with its Access service token. Nothing else does: the Worker has no `workers.dev` or preview URL, and it checks Access's JWT on every request.
@@ -107,6 +134,7 @@ Then:
 npm install
 npm run setup -- --hostname otto.example.com --email you@example.com --account-id <account id>
 npx wrangler secret put ANTHROPIC_API_KEY -c packages/host-cloudflare/wrangler.jsonc
+npx wrangler secret put OTTO_GITHUB_TOKEN -c packages/host-cloudflare/wrangler.jsonc   # optional: see GitHub, below
 npm run otto -- link
 ```
 
@@ -135,6 +163,10 @@ Teardown reads `cloudflare.json`, lists what it will remove, asks before going a
 4. the bridge's service token, and then the bridge's `credentials.json`.
 
 It says of each whether it was deleted, already gone (which counts as removed), or failed, with Cloudflare's error. If the Worker or its domain can't be removed, it leaves the Access app and token in place, so the hostname is never served without Access. On any failure it exits non-zero, and keeps in `cloudflare.json` only what is left: run it again to finish the job. Once everything is gone it removes `cloudflare.json` too. It only deletes what `cloudflare.json` says setup made: the Worker only while it carries the deploy ID setup gave it (an `OTTO_DEPLOY_ID` var, recorded just before deploying; setup stops rather than deploy over a Worker of that name without it), so never one that took Otto's name after a failed deploy, nor a second time on a run again for a leftover domain. The custom-domain records it removes are the ones that served setup's Worker, noted before it deleted the Worker, so a run again removes them even if another Worker has taken the name since; a record serving that other Worker stays, and Access with it, and nothing when more than one app or token has the name setup gave one it never recorded (it says so, and you delete the extras). It never deletes the API token or your Zero Trust org.
+
+### GitHub
+
+Setup doesn't ask for a GitHub token. To let Otto read GitHub, make the fine-grained read-only token as [Run it locally → GitHub](#github) says, and store it as the Worker's secret with `npx wrangler secret put OTTO_GITHUB_TOKEN -c packages/host-cloudflare/wrangler.jsonc` (it prompts for the value, hidden). Revoking the token on GitHub cuts Otto off at once.
 
 `OTTO_CLOUDFLARE_API_URL` and `OTTO_WRANGLER` point setup and teardown at another Cloudflare API and `wrangler`; the tests use them to run both against fakes.
 
