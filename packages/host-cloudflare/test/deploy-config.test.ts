@@ -27,6 +27,13 @@ describe("the deploy config", () => {
 		expect(text).not.toMatch(/github_pat_[A-Za-z0-9]/);
 	});
 
+	it("keeps the Notion token out of vars: it is a secret, named in a comment", () => {
+		expect(config.vars?.OTTO_NOTION_TOKEN).toBeUndefined();
+		const text = readFileSync(new URL("../wrangler.jsonc", import.meta.url), "utf8");
+		expect(text).toContain("npx wrangler secret put OTTO_NOTION_TOKEN -c packages/host-cloudflare/wrangler.jsonc");
+		expect(text).not.toMatch(/(ntn|secret)_[A-Za-z0-9]{10,}/);
+	});
+
 	it("never lets requests through without Access", () => {
 		expect(config.vars?.OTTO_LOCAL_DEV).toBeUndefined();
 	});

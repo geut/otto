@@ -1,6 +1,7 @@
 // Otto's host for the end-to-end tests: the real object and Worker, with a scripted model, a debug route, and a test-only
 // route for the owner. The model calls `factory_status` for a line about what's running, `factory_ticket` for "why is
-// <ticket> paused?", `factory_stats` for "how is the factory doing?", `github_issue` for "what does <owner/repo#n> say?", and `github_pull_request` for "can <owner/repo#n> merge?".
+// <ticket> paused?", `factory_stats` for "how is the factory doing?", `github_issue` for "what does <owner/repo#n> say?", `github_pull_request` for "can <owner/repo#n> merge?", `notion_page` for "what does notion page <url or id> say?", `notion_search` for "find <words> in notion", and
+// `notion_database` for "what's in notion database <url or id>?".
 import type { Models } from "@earendil-works/pi-ai";
 import { echoModels } from "@otto/core/testing";
 import { authorize, withCaller } from "../src/access.ts";
@@ -42,6 +43,21 @@ export class TestOtto extends OttoObject {
 					line: /^can \S+ merge\?/,
 					tool: "github_pull_request",
 					args: (line) => ({ ref: line.split(" ")[1] ?? "" }),
+				},
+				{
+					line: /^what does notion page \S+ say\?/,
+					tool: "notion_page",
+					args: (line) => ({ page: line.split(" ")[4] ?? "" }),
+				},
+				{
+					line: /^find (.+) in notion/,
+					tool: "notion_search",
+					args: (line) => ({ query: /^find (.+) in notion/.exec(line)?.[1] ?? "" }),
+				},
+				{
+					line: /^what's in notion database (\S+)\?/,
+					tool: "notion_database",
+					args: (line) => ({ database: /^what's in notion database (\S+)\?/.exec(line)?.[1] ?? "" }),
 				},
 				{
 					line: /^what does \S+ say\?/,
