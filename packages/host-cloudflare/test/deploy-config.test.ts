@@ -20,6 +20,13 @@ describe("the deploy config", () => {
 		expect(config.vars?.OTTO_DAILY_BUDGET_TOKENS).toBe("2000000");
 	});
 
+	it("keeps the GitHub token out of vars: it is a secret, named in a comment", () => {
+		expect(config.vars?.OTTO_GITHUB_TOKEN).toBeUndefined();
+		const text = readFileSync(new URL("../wrangler.jsonc", import.meta.url), "utf8");
+		expect(text).toContain("npx wrangler secret put OTTO_GITHUB_TOKEN -c packages/host-cloudflare/wrangler.jsonc");
+		expect(text).not.toMatch(/github_pat_[A-Za-z0-9]/);
+	});
+
 	it("never lets requests through without Access", () => {
 		expect(config.vars?.OTTO_LOCAL_DEV).toBeUndefined();
 	});

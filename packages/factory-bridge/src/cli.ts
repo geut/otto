@@ -15,7 +15,8 @@ import { ensureTuiNode } from "./tui/node.ts";
 
 const USAGE = `Usage:
   otto link          Link this factory to Otto and keep it linked. Serves \`otto say\` on this machine.
-  otto say <text>    Say a line to Otto through the running link, and print its answer.
+  otto say <text>    Say a line to Otto through the running link, and print its answer. With no link running, say it
+                     straight to Otto's Chord endpoint (on OTTO_URL's origin) instead; nothing waits if Otto is down.
   otto status        Show whether the link is up, the factory and client the bridge reads it as, and whether it
                      follows the factory's events: its last revision, how many judgment events wait, and when it
                      last sent Otto a Snapshot update.
@@ -177,21 +178,55 @@ function routineEveryMs(value: string | undefined): number {
 }
 
 async function say(text: string): Promise<number> {
-	const outcome = await sayThroughLink({
-		socketPath,
-		text,
-		onEvent: (event) => {
-			if (event.type === "said" && event.status !== "online") {
-				print(process.stderr, "(Otto can't be reached right now; your line waits in the bridge until it can.)\n");
-			}
-		},
-	});
+	let outcome: Awaited<ReturnType<typeof sayThroughLink>>;
+	try {
+		outcome = await sayThroughLink({
+			socketPath,
+			text,
+			onEvent: (event) => {
+				if (event.type === "said" && event.status !== "online") {
+					print(process.stderr, "(Otto can't be reached right now; your line waits in the bridge until it can.)\n");
+				}
+			},
+		});
+	} catch (error) {
+		if (!(error instanceof LinkNotRunning)) throw error;
+		return sayDirect(text);
+	}
 	if (outcome.kind === "answer") {
 		print(process.stdout, `${outcome.text}\n`);
 		return 0;
 	}
 	print(process.stderr, `Otto didn't answer: ${outcome.reason}${outcome.detail ? `: ${outcome.detail}` : ""}\n`);
 	return 1;
+}
+
+/**
+ * `otto say` with no `otto link` running: the line goes straight to Otto's Chord endpoint (on `OTTO_URL`'s origin, with
+ * the bridge's Access service token, as `otto tui` dials it), so Otto answers what needs no bridge (its GitHub reads,
+ * say) while the factory's laptop link is down. Nothing is journaled: when Otto can't be reached, it says so and exits 3.
+ */
+async function sayDirect(text: string): Promise<number> {
+	const { url, headers } = resolveConfig(home);
+	redactor.add(headers["CF-Access-Client-Secret"]);
+	const { chordUrl, dialOtto } = await import("./dial.ts");
+	const { OttoDidNotAnswer, OttoUnreachable, sayOverChord } = await import("./chord-say.ts");
+	const endpoint = chordUrl(url);
+	try {
+		print(process.stdout, `${await sayOverChord({ dial: () => dialOtto(endpoint, { headers }), text })}\n`);
+		return 0;
+	} catch (error) {
+		if (error instanceof OttoDidNotAnswer) {
+			print(process.stderr, `${error.message}\n`);
+			return 1;
+		}
+		if (!(error instanceof OttoUnreachable)) throw error;
+		print(
+			process.stderr,
+			`otto link isn't running, and Otto can't be reached at ${displayUrl(endpoint)} either (${error.message}). Your line wasn't said.\n`,
+		);
+		return 3;
+	}
 }
 
 async function status(): Promise<number> {

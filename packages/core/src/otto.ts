@@ -39,6 +39,7 @@ import {
 import type { OttoPrincipal } from "./conversation.ts";
 import { ottoExtension } from "./extension.ts";
 import { type FactoryReads, factoryExtension, NO_BRIDGE } from "./factory.ts";
+import { type GitHubReads, githubExtension, NO_GITHUB } from "./github.ts";
 import {
 	HELD_JUDGMENT_ENTRY,
 	isInputEntry,
@@ -49,7 +50,7 @@ import {
 	judgmentRequestId,
 } from "./judgment.ts";
 import type { ModelRef } from "./model.ts";
-import type { JudgmentEvent, SayId, SayOutcome, StatusData } from "./protocol.ts";
+import { type JudgmentEvent, newSayId, type SayId, type SayOutcome, type StatusData } from "./protocol.ts";
 import { Reach, type ServeOptions, serveConversation } from "./serve.ts";
 import { labelled, type ReadSource, readSources, Snapshot, type SnapshotValue, withTicket } from "./snapshot.ts";
 
@@ -71,6 +72,11 @@ export type OttoOptions = {
 	readonly onReport?: (report: Report) => void;
 	/** Where Otto's factory read tools read (the bridge's link, in a host). Without one, every read fails at once. */
 	readonly factory?: FactoryReads;
+	/**
+	 * Where Otto's GitHub read tools read (`githubClient`, on the host's `fetch`). Without one, every read answers that no
+	 * GitHub credential is set.
+	 */
+	readonly github?: GitHubReads;
 	/** The daily budget in tokens until the owner sets one with `/budget <n>`; default 2,000,000. */
 	readonly dailyBudgetTokens?: number;
 	/** The clock the budget's UTC day is read from, epoch milliseconds; default `Date.now`. */
@@ -104,6 +110,7 @@ export class Otto {
 		const registry = createRegistry();
 		registry.install(ottoExtension);
 		registry.install(factoryExtension(options.factory ?? NO_BRIDGE));
+		registry.install(githubExtension(options.github ?? NO_GITHUB));
 		const harness = await Harness.open(
 			options.storage,
 			{
@@ -306,6 +313,8 @@ export class Otto {
 			{
 				harness: this.#harness,
 				say: (text, waitForAnswer, ctx) => this.#sayOverChord(text, waitForAnswer, ctx),
+				// As a say through the bridge, under a fresh say ID: its outcome is this submission's own answer.
+				ask: (text) => this.say({ sayId: newSayId(), text }),
 				onError: options.onError,
 				reach: this.#reach,
 			},

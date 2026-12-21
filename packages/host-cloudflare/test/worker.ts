@@ -1,6 +1,6 @@
 // Otto's host for the end-to-end tests: the real object and Worker, with a scripted model, a debug route, and a test-only
 // route for the owner. The model calls `factory_status` for a line about what's running, `factory_ticket` for "why is
-// <ticket> paused?", and `factory_stats` for "how is the factory doing?".
+// <ticket> paused?", `factory_stats` for "how is the factory doing?", `github_issue` for "what does <owner/repo#n> say?", and `github_pull_request` for "can <owner/repo#n> merge?".
 import type { Models } from "@earendil-works/pi-ai";
 import { echoModels } from "@otto/core/testing";
 import { authorize, withCaller } from "../src/access.ts";
@@ -31,6 +31,23 @@ export class TestOtto extends OttoObject {
 					args: (line) => ({ ticket: line.split(" ")[2] ?? "" }),
 				},
 				{ line: /^how is the factory doing\?/, tool: "factory_stats" },
+				{
+					// Words before the call, in the same turn, as a real model may write them.
+					line: /^look up \S+ for me/,
+					tool: "github_issue",
+					preamble: "I'll look that up on GitHub.",
+					args: (line) => ({ ref: line.split(" ")[2] ?? "" }),
+				},
+				{
+					line: /^can \S+ merge\?/,
+					tool: "github_pull_request",
+					args: (line) => ({ ref: line.split(" ")[1] ?? "" }),
+				},
+				{
+					line: /^what does \S+ say\?/,
+					tool: "github_issue",
+					args: (line) => ({ ref: line.split(" ")[2] ?? "" }),
+				},
 			],
 		});
 	}

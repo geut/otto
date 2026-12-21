@@ -5,7 +5,15 @@ import { createModels, InMemoryCredentialStore, type Models } from "@earendil-wo
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import type { Report, Wake } from "@earendil-works/pi-durable";
 import { openDurableObjectSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
-import { BridgeLink, type FactoryReads, Otto, type OttoPrincipal, parseDailyBudget, parseModelRef } from "@otto/core";
+import {
+	BridgeLink,
+	type FactoryReads,
+	githubClient,
+	Otto,
+	type OttoPrincipal,
+	parseDailyBudget,
+	parseModelRef,
+} from "@otto/core";
 import { encode, type OttoMessage } from "@otto/core/protocol";
 import { type AccessEnv, type Caller, callerFrom } from "./access.ts";
 import { alarmTime, EXPIRED, isExpired, resetDue, socketDue } from "./expiry.ts";
@@ -36,6 +44,13 @@ export type Env = AccessEnv & {
 	readonly ANTHROPIC_API_KEY?: string;
 	/** The phone app's files (`packages/phone/dist`), served only through the Worker, after Access. */
 	readonly ASSETS?: Fetcher;
+	/**
+	 * A secret: the owner's fine-grained, read-only GitHub token (`github_pat_...`), for Otto's GitHub read tools. Never a
+	 * var. Without it, or with another kind of token, only those tools fail.
+	 */
+	readonly OTTO_GITHUB_TOKEN?: string;
+	/** The GitHub REST API's origin; default `https://api.github.com`. Tests point it at a fake on loopback. */
+	readonly OTTO_GITHUB_API_URL?: string;
 };
 
 /**
@@ -68,6 +83,13 @@ export class OttoObject extends DurableObject<Env> {
 			const factory: FactoryReads = { read: (name, params) => this.#link.read(name, params) };
 			this.#otto = await Otto.open({
 				factory,
+				// The object reads GitHub itself, so it reads while the laptop sleeps. A bad token or origin fails only the
+				// GitHub tools, each time one runs; the client checks them before any request.
+				github: githubClient({
+					fetch: (input, init) => fetch(input, init),
+					token: env.OTTO_GITHUB_TOKEN,
+					apiUrl: env.OTTO_GITHUB_API_URL,
+				}),
 				storage: await openDurableObjectSqliteStorage(ctx.storage),
 				models: await this.models(),
 				model: parseModelRef(env.OTTO_MODEL),

@@ -10,6 +10,7 @@ import {
 	createFauxCore,
 	type FauxResponseFactory,
 	fauxAssistantMessage,
+	fauxText,
 	fauxToolCall,
 } from "@earendil-works/pi-ai/providers/faux";
 import type { ModelRef } from "./model.ts";
@@ -50,6 +51,8 @@ export type ScriptedToolCall = {
 	readonly tool: string;
 	/** The call's arguments, or a function making them from the line. */
 	readonly args?: JsonObject | ((line: string) => JsonObject);
+	/** Words the model writes in the same turn, before its calls ("I'll look that up."), as a real model may. */
+	readonly preamble?: string;
 	/** More calls the model makes in the same turn, for a reply that draws on several reads. */
 	readonly also?: ReadonlyArray<Omit<ScriptedToolCall, "line" | "also">>;
 };
@@ -101,7 +104,9 @@ export function echoModels(options: EchoModelOptions = {}): Models {
 			const calls = [call, ...(call.also ?? [])].map(({ tool, args }) =>
 				fauxToolCall(tool, typeof args === "function" ? args(text) : (args ?? {})),
 			);
-			return fauxAssistantMessage(calls, { stopReason: "toolUse" });
+			return fauxAssistantMessage(call.preamble === undefined ? calls : [fauxText(call.preamble), ...calls], {
+				stopReason: "toolUse",
+			});
 		}
 		// A judgment event (see `judgmentPrompt`): a suggestion for the ticket it names.
 		const judged = JUDGMENT.exec(text);

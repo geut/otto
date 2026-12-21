@@ -15,6 +15,7 @@ import { budgetNoticeOf, ownerCommandOf } from "./budget.ts";
 import { Conversation, OttoHost, type OttoPrincipal } from "./conversation.ts";
 import { FactoryReach } from "./factory-reach.ts";
 import { heldJudgmentOf, isInputEntry, judgmentHeadlineOf, posted } from "./judgment.ts";
+import type { SayOutcome } from "./protocol.ts";
 import { labelled, type ReadSource, readSources, Snapshot, type SnapshotValue } from "./snapshot.ts";
 
 /** How many of the newest entries the served Conversation holds at least (the view's window). */
@@ -24,6 +25,8 @@ export type ServeOptions = {
 	readonly harness: Harness;
 	/** Say a line to the root Conversation, optionally waiting for its own answer. */
 	readonly say: (text: string, waitForAnswer: boolean, context: Context) => Promise<void>;
+	/** Say a line to the root Conversation and resolve to how this submission ended (`Otto.ask`). */
+	readonly ask: (text: string) => Promise<SayOutcome>;
 	readonly onError: (error: HostError) => void;
 	/** Whether the factory can be reached, as the host last said: the `FactoryReach` contract's `reachable`. */
 	readonly reach: Reach;
@@ -221,6 +224,7 @@ export async function serveConversation(options: ServeOptions, context: Context)
 					await say(text, waitForAnswer ?? false, ctx);
 					return null;
 				},
+				ask: ({ text }) => options.ask(text),
 			};
 		});
 	});

@@ -4,6 +4,14 @@ export { ottoExtension } from "./extension.ts";
 export { type FactoryReads, factoryExtension, NO_BRIDGE } from "./factory.ts";
 export { FactoryReach } from "./factory-reach.ts";
 export {
+	DEFAULT_GITHUB_API_URL,
+	type GitHubClientOptions,
+	type GitHubReads,
+	githubClient,
+	githubExtension,
+	NO_GITHUB,
+} from "./github.ts";
+export {
 	JUDGMENT_ENTRY,
 	judgmentHeadline,
 	judgmentPrompt,
