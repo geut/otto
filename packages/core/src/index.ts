@@ -25,5 +25,13 @@ export {
 	READ_TIMEOUT_MS,
 } from "./link.ts";
 export { DEFAULT_MODEL, type ModelRef, parseModelRef } from "./model.ts";
+export {
+	DEFAULT_NOTION_API_URL,
+	NO_NOTION,
+	type NotionClientOptions,
+	type NotionReads,
+	notionClient,
+	notionExtension,
+} from "./notion.ts";
 export { Otto, type OttoOptions } from "./otto.ts";
 export { isSayId, newSayId, type SayId, SayOutcome, toSayId } from "./protocol.ts";

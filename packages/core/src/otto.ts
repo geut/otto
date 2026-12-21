@@ -50,6 +50,7 @@ import {
 	judgmentRequestId,
 } from "./judgment.ts";
 import type { ModelRef } from "./model.ts";
+import { NO_NOTION, type NotionReads, notionExtension } from "./notion.ts";
 import { type JudgmentEvent, newSayId, type SayId, type SayOutcome, type StatusData } from "./protocol.ts";
 import { Reach, type ServeOptions, serveConversation } from "./serve.ts";
 import { labelled, type ReadSource, readSources, Snapshot, type SnapshotValue, withTicket } from "./snapshot.ts";
@@ -77,6 +78,11 @@ export type OttoOptions = {
 	 * GitHub credential is set.
 	 */
 	readonly github?: GitHubReads;
+	/**
+	 * Where Otto's Notion read tools read (`notionClient`, on the host's `fetch`). Without one, every read answers that no
+	 * Notion token is set.
+	 */
+	readonly notion?: NotionReads;
 	/** The daily budget in tokens until the owner sets one with `/budget <n>`; default 2,000,000. */
 	readonly dailyBudgetTokens?: number;
 	/** The clock the budget's UTC day is read from, epoch milliseconds; default `Date.now`. */
@@ -111,6 +117,7 @@ export class Otto {
 		registry.install(ottoExtension);
 		registry.install(factoryExtension(options.factory ?? NO_BRIDGE));
 		registry.install(githubExtension(options.github ?? NO_GITHUB));
+		registry.install(notionExtension(options.notion ?? NO_NOTION));
 		const harness = await Harness.open(
 			options.storage,
 			{

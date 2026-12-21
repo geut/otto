@@ -4,7 +4,6 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
 	BODY_LIMIT,
 	COMMENT_LIMIT,
-	checkOrigin,
 	GITHUB_API_VERSION,
 	type GitHubReads,
 	githubClient,
@@ -16,6 +15,7 @@ import {
 } from "../src/github.ts";
 import { Otto } from "../src/otto.ts";
 import { toSayId } from "../src/protocol.ts";
+import { checkOrigin } from "../src/remote.ts";
 import { ECHO_MODEL, echoModels } from "../src/testing.ts";
 
 const TOKEN = "github_pat_11AAAAAAA0secretSECRETsecret_0123456789abcdefXYZ";
