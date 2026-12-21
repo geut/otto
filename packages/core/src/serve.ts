@@ -8,13 +8,15 @@ import {
 	type EntryId,
 	type EntryRecord,
 	type Harness,
+	type Observer,
 	ROOT_CONVERSATION_ID,
 	type Conversation as Transcript,
 } from "@earendil-works/pi-durable";
 import { budgetNoticeOf, ownerCommandOf } from "./budget.ts";
-import { Conversation, OttoHost, type OttoPrincipal } from "./conversation.ts";
+import { Conversation, type NeedsYouOpen, needsYouText, OttoHost, type OttoPrincipal } from "./conversation.ts";
 import { FactoryReach } from "./factory-reach.ts";
 import { heldJudgmentOf, isInputEntry, judgmentHeadlineOf, posted } from "./judgment.ts";
+import { NeedsYou, type NeedsYouValue, needsYouOf, openNeedsYou } from "./needs-you.ts";
 import type { SayOutcome } from "./protocol.ts";
 import { labelled, type ReadSource, readSources, Snapshot, type SnapshotValue } from "./snapshot.ts";
 
@@ -135,7 +137,7 @@ const isOttoLine = (entry: EntryRecord) => entry.kind === "pi.assistant" && text
 /**
  * The lines for an entry: the owner's, or Otto's labelled from its reads (and headed, for a judgment event's post), or
  * both for a line Otto answered itself (`/budget`), or Otto's for a line it wrote without the model (a judgment event
- * held for the budget, the budget notice); none for an entry that is no line (a judgment event included), or
+ * held for the budget, the budget notice, a Needs you); none for an entry that is no line (a judgment event included), or
  * whose origin isn't known yet.
  */
 function linesOf(entry: EntryRecord, provenance: Provenance): Line[] {
@@ -150,7 +152,9 @@ function linesOf(entry: EntryRecord, provenance: Provenance): Line[] {
 				: [{ id: `${entry.id}:notice`, who: "otto" as const, text: command.notice }]),
 		];
 	}
-	const written = heldJudgmentOf(entry) ?? budgetNoticeOf(entry);
+	const asked = needsYouOf(entry);
+	const written =
+		heldJudgmentOf(entry) ?? budgetNoticeOf(entry) ?? (asked === undefined ? undefined : needsYouText(asked));
 	if (written !== undefined) return [{ id: String(entry.id), who: "otto", text: written }];
 	const line = lineOf(entry, provenance);
 	return line === undefined ? [] : [line];
@@ -174,59 +178,83 @@ function lineOf(entry: EntryRecord, provenance: Provenance): Line | undefined {
 /** Otto's lines among the entries: those answering in words. */
 const ottoLines = (view: ConversationView) => view.entries.filter(isOttoLine);
 
+/** The open Needs you items of the record, as the Conversation shows them (without when they were asked). */
+const openItems = (doc: Readonly<NeedsYouValue>): NeedsYouOpen[] =>
+	openNeedsYou(doc as NeedsYouValue).map(({ id, decision, options, reasoning }) => ({
+		id,
+		decision,
+		options,
+		reasoning,
+	}));
+
 type Live = { run?: unknown; generation?: { message?: { content?: unknown; timestamp?: unknown } } };
+
+/** Clients built before `needsYou` (version 1) still bind: an added member needs no mapping. */
+const ACCEPTS = { accepts: { 1: {} } } as const;
 
 /** A Chord host at Otto's address serving its Conversation. The host takes Chord links with `accept`. */
 export async function serveConversation(options: ServeOptions, context: Context): Promise<Host<OttoPrincipal>> {
 	const { harness, say } = options;
+	// The record exists from here on, so the served `needsYou` always has a document to follow.
+	await harness.commit(async (tx) => void (await tx.doc(NeedsYou)), context);
 	const facet = defineFacet<OttoPrincipal>((host) => {
-		host.serve(Conversation, (_params, _principal, self) => {
-			// pi-durable's view as a Chord source: a frame per commit, partial answers included (every 100 ms).
-			const view = self.follow<ConversationView>((observer, ctx) =>
-				harness.observeConversation(ROOT_CONVERSATION_ID, observer, ctx, { min: WINDOW }),
-			);
-			const live = (v: ConversationView) => (v.docs["pi.live"] ?? {}) as Live;
-			const provenance = self.writable<Provenance>({ lines: new Map() });
-			// Each new line of Otto's, and each step of a run, has its reads looked up in storage (a read, no timer).
-			self.on(view, async (call, ctx) => {
-				const v = call.value;
-				const known = provenance.value;
-				const missing = ottoLines(v).filter((entry) => !known.lines.has(entry.id));
-				const newest = v.entries.at(-1)?.id;
-				const running = live(v).run !== undefined;
-				const stale = running && (known.live === undefined || known.live.after !== newest);
-				if (missing.length === 0 && !stale && (running || known.live === undefined)) return;
-				const conversation = await harness.conversation(ROOT_CONVERSATION_ID, ctx);
-				if (conversation === undefined) return;
-				const lines = new Map<EntryId, Origin>();
-				// Only the lines in the window are kept.
-				for (const entry of ottoLines(v)) {
-					const origin = known.lines.get(entry.id) ?? (await runOrigin(conversation, entry.id, true, ctx));
-					lines.set(entry.id, origin);
-				}
-				const origin: Origin =
-					running && newest !== undefined ? await runOrigin(conversation, newest, false, ctx) : { sources: [] };
-				provenance.set({ lines, ...(running ? { live: { after: newest, ...origin } } : {}) });
-			});
-			return {
-				entries: self.derive([view, provenance], ([v, p]) => v.entries.flatMap((entry) => linesOf(entry, p))),
-				answering: self.derive([view], ([v]) => live(v).run !== undefined),
-				// The answer being written carries the label too, from the reads its run made so far: until they are known
-				// for the run as it stands, it shows nothing yet.
-				answer: self.derive([view, provenance], ([v, p]) => {
-					const message = live(v).generation?.message;
-					const text = textOf(message?.content);
-					if (text === "" || live(v).run === undefined) return text;
-					if (p.live === undefined || p.live.after !== v.entries.at(-1)?.id) return "";
-					return posted(p.live.headline, labelledFor(p.live, text, timeOf(message) ?? Date.now()));
-				}),
-				say: async ({ text, waitForAnswer }, ctx) => {
-					await say(text, waitForAnswer ?? false, ctx);
-					return null;
-				},
-				ask: ({ text }) => options.ask(text),
-			};
-		});
+		host.serve(
+			Conversation,
+			(_params, _principal, self) => {
+				// pi-durable's view as a Chord source: a frame per commit, partial answers included (every 100 ms).
+				const view = self.follow<ConversationView>((observer, ctx) =>
+					harness.observeConversation(ROOT_CONVERSATION_ID, observer, ctx, { min: WINDOW }),
+				);
+				// The Needs you record, followed as it commits: its open items are the `needsYou` member.
+				const record = self.follow<Readonly<NeedsYouValue>>((observer, ctx) =>
+					// Chord's observer records calls of any value; the document's are the record's.
+					harness.observeDoc(NeedsYou, observer as Observer<Readonly<NeedsYouValue>>, ctx),
+				);
+				const live = (v: ConversationView) => (v.docs["pi.live"] ?? {}) as Live;
+				const provenance = self.writable<Provenance>({ lines: new Map() });
+				// Each new line of Otto's, and each step of a run, has its reads looked up in storage (a read, no timer).
+				self.on(view, async (call, ctx) => {
+					const v = call.value;
+					const known = provenance.value;
+					const missing = ottoLines(v).filter((entry) => !known.lines.has(entry.id));
+					const newest = v.entries.at(-1)?.id;
+					const running = live(v).run !== undefined;
+					const stale = running && (known.live === undefined || known.live.after !== newest);
+					if (missing.length === 0 && !stale && (running || known.live === undefined)) return;
+					const conversation = await harness.conversation(ROOT_CONVERSATION_ID, ctx);
+					if (conversation === undefined) return;
+					const lines = new Map<EntryId, Origin>();
+					// Only the lines in the window are kept.
+					for (const entry of ottoLines(v)) {
+						const origin = known.lines.get(entry.id) ?? (await runOrigin(conversation, entry.id, true, ctx));
+						lines.set(entry.id, origin);
+					}
+					const origin: Origin =
+						running && newest !== undefined ? await runOrigin(conversation, newest, false, ctx) : { sources: [] };
+					provenance.set({ lines, ...(running ? { live: { after: newest, ...origin } } : {}) });
+				});
+				return {
+					entries: self.derive([view, provenance], ([v, p]) => v.entries.flatMap((entry) => linesOf(entry, p))),
+					answering: self.derive([view], ([v]) => live(v).run !== undefined),
+					needsYou: self.derive([record], ([r]) => openItems(r)),
+					// The answer being written carries the label too, from the reads its run made so far: until they are known
+					// for the run as it stands, it shows nothing yet.
+					answer: self.derive([view, provenance], ([v, p]) => {
+						const message = live(v).generation?.message;
+						const text = textOf(message?.content);
+						if (text === "" || live(v).run === undefined) return text;
+						if (p.live === undefined || p.live.after !== v.entries.at(-1)?.id) return "";
+						return posted(p.live.headline, labelledFor(p.live, text, timeOf(message) ?? Date.now()));
+					}),
+					say: async ({ text, waitForAnswer }, ctx) => {
+						await say(text, waitForAnswer ?? false, ctx);
+						return null;
+					},
+					ask: ({ text }) => options.ask(text),
+				};
+			},
+			ACCEPTS,
+		);
 	});
 	// Whether the factory can be reached, and the Snapshot's time: both pushed by what changes them (the host's sockets,
 	// a Snapshot commit), so nothing here wakes the host.

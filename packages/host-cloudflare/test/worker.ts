@@ -1,7 +1,7 @@
 // Otto's host for the end-to-end tests: the real object and Worker, with a scripted model, a debug route, and a test-only
 // route for the owner. The model calls `factory_status` for a line about what's running, `factory_ticket` for "why is
-// <ticket> paused?", `factory_stats` for "how is the factory doing?", `github_issue` for "what does <owner/repo#n> say?", `github_pull_request` for "can <owner/repo#n> merge?", `notion_page` for "what does notion page <url or id> say?", `notion_search` for "find <words> in notion", and
-// `notion_database` for "what's in notion database <url or id>?".
+// <ticket> paused?", `factory_stats` for "how is the factory doing?", `github_issue` for "what does <owner/repo#n> say?", `github_pull_request` for "can <owner/repo#n> merge?", `notion_page` for "what does notion page <url or id> say?", `notion_search` for "find <words> in notion",
+// `notion_database` for "what's in notion database <url or id>?", and `ask_owner` for "unsure <topic>".
 import type { Models } from "@earendil-works/pi-ai";
 import { echoModels } from "@otto/core/testing";
 import { authorize, withCaller } from "../src/access.ts";
@@ -63,6 +63,19 @@ export class TestOtto extends OttoObject {
 					line: /^what does \S+ say\?/,
 					tool: "github_issue",
 					args: (line) => ({ ref: line.split(" ")[2] ?? "" }),
+				},
+				// "unsure <topic>": Otto hands the owner a Needs you about it.
+				{
+					line: /^unsure /,
+					tool: "ask_owner",
+					args: (line) => {
+						const topic = line.slice("unsure ".length);
+						return {
+							decision: `What to do about ${topic}?`,
+							options: [`Merge ${topic}`, `Wait on ${topic}`],
+							reasoning: `I lean to waiting on ${topic}: its tests are flaky.`,
+						};
+					},
 				},
 			],
 		});

@@ -1,12 +1,55 @@
-import { createHost, type Host, memoryLinkPair, type Reference } from "@earendil-works/chord";
+import {
+	createHost,
+	type Host,
+	lit,
+	memoryLinkPair,
+	method,
+	obj,
+	opt,
+	type Reference,
+	remote,
+	str,
+	union,
+} from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { MemoryStorage } from "@earendil-works/pi-durable";
 import { afterEach, describe, expect, it } from "vitest";
-import { Conversation, type OttoPrincipal } from "../src/conversation.ts";
+import {
+	Conversation,
+	conversationMethods,
+	conversationState,
+	NEEDS_YOU_HEADLINE,
+	OttoHost,
+	type OttoPrincipal,
+} from "../src/conversation.ts";
 import type { FactoryReads } from "../src/factory.ts";
 import { Otto } from "../src/otto.ts";
 import { type ReadFailure, type StatusData, toSayId } from "../src/protocol.ts";
-import { ECHO_MODEL, echoModels } from "../src/testing.ts";
+import { ECHO_MODEL, echoModels, type ScriptedToolCall } from "../src/testing.ts";
+
+/** "unsure <topic>" makes the model ask the owner about <topic>, with two options. */
+const ASK: ScriptedToolCall = {
+	line: /^unsure/,
+	tool: "ask_owner",
+	args: (line) => {
+		const topic = line.slice("unsure ".length);
+		return {
+			decision: `What to do about ${topic}?`,
+			options: [`Merge ${topic}`, `Wait on ${topic}`],
+			reasoning: `I lean to waiting on ${topic}: its tests are flaky.`,
+		};
+	},
+};
+
+/** What Otto's line for the scripted Needs you about `topic` reads. */
+const askedLine = (id: string, topic: string) =>
+	[
+		`otto: [Needs you ${id}: "What to do about ${topic}?"]`,
+		`1. "Merge ${topic}"`,
+		`2. "Wait on ${topic}"`,
+		`Otto's reasoning: "I lean to waiting on ${topic}: its tests are flaky."`,
+		`Answer with /answer ${id} <option number or your own words>.`,
+	].join("\n");
 
 const context = BACKGROUND_CONTEXT;
 const cleanup: Array<() => Promise<void>> = [];
@@ -35,7 +78,7 @@ async function linked(options: Parameters<typeof echoModels>[0] = {}, factory?: 
 	client.connect(near, { principal: { kind: "otto" } }, context);
 	const conversation = await client.get(Conversation, {}, context);
 	cleanup.push(async () => conversation.release());
-	return { otto, conversation, errors };
+	return { otto, conversation, errors, client };
 }
 
 async function until<T>(read: () => T, check: (value: T) => boolean, ms = 5_000): Promise<T> {
@@ -229,6 +272,81 @@ describe("Otto's Conversation over Chord", () => {
 		expect(partials.length).toBeGreaterThan(0);
 		for (const partial of partials) expect(partial).toMatch(label);
 	}, 60_000);
+
+	it("shows a Needs you as Otto's line, lists it in `needsYou` while open, and keeps the line once answered", async () => {
+		const { otto, conversation } = await linked({ toolCalls: [ASK] });
+		expect(conversation.needsYou.value).toEqual([]);
+		await conversation.say({ text: "unsure PR 7", waitForAnswer: true }, context);
+		await conversation.say({ text: "unsure PR 8", waitForAnswer: true }, context);
+		const open = await until(
+			() => conversation.needsYou.value,
+			(items) => items.length === 2,
+		);
+		const [seven, eight] = open.map((item) => item.id);
+		expect(open[0]).toEqual({
+			id: seven,
+			decision: "What to do about PR 7?",
+			options: ["Merge PR 7", "Wait on PR 7"],
+			reasoning: "I lean to waiting on PR 7: its tests are flaky.",
+		});
+		const asked = await until(
+			() => texts(conversation),
+			(lines) => lines.includes(askedLine(eight ?? "", "PR 8")),
+		);
+		expect(asked).toContain(askedLine(seven ?? "", "PR 7"));
+		expect(
+			NEEDS_YOU_HEADLINE.exec(
+				askedLine(seven ?? "", "PR 7")
+					.slice("otto: ".length)
+					.split("\n")[0] ?? "",
+			)?.[1],
+		).toBe(seven);
+
+		// Answered over Chord like any line: Otto carries on, the item leaves the open list, its line stays.
+		await conversation.say({ text: `/answer ${seven} 2`, waitForAnswer: true }, context);
+		await until(
+			() => texts(conversation),
+			(lines) => lines.includes(`otto: Carrying on with Needs you ${seven}: option 2, "Wait on PR 7"`),
+		);
+		await until(
+			() => conversation.needsYou.value.map((item) => item.id),
+			(ids) => ids.length === 1 && ids[0] === eight,
+		);
+		expect(texts(conversation)).toContain(askedLine(seven ?? "", "PR 7"));
+		expect(await otto.needsYou()).toHaveLength(1);
+	});
+
+	it("still serves a client built before `needsYou` (version 1)", async () => {
+		const { otto, client } = await linked({ toolCalls: [ASK] });
+		const ConversationV1 = remote("otto.conversation", {
+			version: 1,
+			params: {},
+			hostAddress: () => OttoHost(),
+			state: conversationState,
+			// Version 1 as released, `ask` included (#20).
+			methods: {
+				...conversationMethods,
+				ask: method(
+					obj({ text: str({ min: 1 }) }),
+					union([
+						obj({ kind: lit("answer"), text: str() }),
+						obj({ kind: lit("unanswered"), reason: str(), detail: opt(str()) }),
+					]),
+				),
+			},
+		});
+		const old = await client.get(ConversationV1, {}, context);
+		cleanup.push(async () => old.release());
+		await otto.say({ sayId: toSayId("s1"), text: "unsure PR 7" });
+		const lines = await until(
+			() => old.entries.value.map((line) => line.text),
+			(seen) => seen.some((text) => text.startsWith("[Needs you ")),
+		);
+		expect(lines.find((text) => text.startsWith("[Needs you "))).toMatch(
+			/^\[Needs you [0-9a-f]{8}: "What to do about PR 7\?"\]\n1\. /,
+		);
+		expect("needsYou" in old).toBe(false);
+	});
 });
 
 describe("ask over Chord", () => {
