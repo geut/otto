@@ -50,6 +50,14 @@ import {
 	judgmentPrompt,
 	judgmentRequestId,
 } from "./judgment.ts";
+import {
+	DEFAULT_MEMORY_TOPIC_SIZE,
+	type MemoryCommand,
+	memoryCommand,
+	memoryExtension,
+	memoryReply,
+	memorySectionTokens,
+} from "./memory.ts";
 import type { ModelRef } from "./model.ts";
 import {
 	type AnswerResult,
@@ -79,8 +87,20 @@ import { labelled, type ReadSource, readSources, Snapshot, type SnapshotValue, w
 
 const context = BACKGROUND_CONTEXT;
 
-/** Whether a line is an owner command Otto answers itself, without the model: `/budget`, `/needs`, `/answer`. */
-const isOwnerCommand = (text: string) => budgetCommand(text) !== undefined || needsYouCommand(text) !== undefined;
+/** A line Otto answers itself, without the model. */
+type OwnerCommand =
+	| { kind: "budget"; command: BudgetCommand }
+	| { kind: "memory"; command: MemoryCommand }
+	| { kind: "needs"; command: NeedsYouCommand };
+
+function ownerCommand(text: string): OwnerCommand | undefined {
+	const budget = budgetCommand(text);
+	if (budget !== undefined) return { kind: "budget", command: budget };
+	const memory = memoryCommand(text);
+	if (memory !== undefined) return { kind: "memory", command: memory };
+	const needs = needsYouCommand(text);
+	return needs === undefined ? undefined : { kind: "needs", command: needs };
+}
 
 /** Today's spend against the budget, as of one commit. */
 type Spend = { day: string; spent: number; limit: number; budget: BudgetValue };
@@ -112,6 +132,8 @@ export type OttoOptions = {
 	readonly dailyBudgetTokens?: number;
 	/** The clock the budget's UTC day is read from, epoch milliseconds; default `Date.now`. */
 	readonly now?: () => number;
+	/** How many entries a Memory Topic holds, N; default 12. Facts' times are read from `now`. */
+	readonly memoryTopicSize?: number;
 };
 
 /** Otto over one Harness: the Conversation with its owner. */
@@ -121,6 +143,7 @@ export class Otto {
 	readonly #root: Conversation;
 	readonly #dailyBudget: number;
 	readonly #now: () => number;
+	readonly #memoryTopicSize: number;
 	/** The UTC day the budget's ledger is on, as this process last read or rebased it; null before the first check. */
 	#budgetDay: string | null = null;
 	readonly #reach = new Reach();
@@ -138,6 +161,7 @@ export class Otto {
 		this.#wakeHost = options.wakeHost;
 		this.#dailyBudget = options.dailyBudgetTokens ?? DEFAULT_DAILY_BUDGET_TOKENS;
 		this.#now = options.now ?? Date.now;
+		this.#memoryTopicSize = options.memoryTopicSize ?? DEFAULT_MEMORY_TOPIC_SIZE;
 	}
 
 	/**
@@ -153,6 +177,12 @@ export class Otto {
 		};
 		const registry = createRegistry();
 		registry.install(ottoExtension);
+		registry.install(
+			memoryExtension({
+				...(options.memoryTopicSize === undefined ? {} : { topicSize: options.memoryTopicSize }),
+				...(options.now === undefined ? {} : { now: options.now }),
+			}),
+		);
 		registry.install(factoryExtension(options.factory ?? NO_BRIDGE));
 		registry.install(githubExtension(options.github ?? NO_GITHUB));
 		registry.install(needsYouExtension);
@@ -191,6 +221,11 @@ export class Otto {
 			await otto.#checkResumes();
 		});
 		return otto;
+	}
+
+	/** The tokens the Memory's root Topic (the `memory` section) puts before the model in each request, as committed. */
+	async memorySectionTokens(): Promise<number> {
+		return memorySectionTokens(this.#harness, this.#memoryTopicSize, context);
 	}
 
 	/** When the Harness next needs a running process. */
@@ -244,8 +279,9 @@ export class Otto {
 	 * finds the same line and its answer instead of saying it twice.
 	 */
 	async say({ sayId, text }: { sayId: SayId; text: string }): Promise<SayOutcome> {
-		if (isOwnerCommand(text)) {
-			return { kind: "answer", text: await this.#ownerCommand(text, `say:${sayId}`) };
+		const command = ownerCommand(text);
+		if (command !== undefined) {
+			return { kind: "answer", text: await this.#ownerCommand(command, text, `say:${sayId}`) };
 		}
 		const submission = await this.#admission(async () => {
 			await this.#wakeHost({ ...this.#harness.wake(), active: true });
@@ -420,8 +456,9 @@ export class Otto {
 
 	async #sayOverChord(text: string, waitForAnswer: boolean, ctx: Context): Promise<void> {
 		// Answered at once, in the Conversation: there is no answer to wait for.
-		if (isOwnerCommand(text)) {
-			await this.#ownerCommand(text, undefined);
+		const command = ownerCommand(text);
+		if (command !== undefined) {
+			await this.#ownerCommand(command, text, undefined);
 			return;
 		}
 		const submission = await this.#admission(async () => {
@@ -525,15 +562,18 @@ export class Otto {
 	}
 
 	/**
-	 * Answer an owner command (`/budget`, `/needs`, `/answer`) without the model: the line and Otto's reply go in the
+	 * Answer an owner command (`/budget`, `/memory`, `/needs`, `/answer`) without the model: the line and Otto's reply go in the
 	 * Conversation as one entry (an owner line and Otto's), in the commit that reads or changes what it is about. A
 	 * `requestId` seen before finds the reply given then instead. Only an `/answer` starts work: the answer it takes is
 	 * delivered to the Needs you's waiter after the reply is stored, with the host's wake-up armed first.
 	 */
-	async #ownerCommand(text: string, requestId: string | undefined): Promise<string> {
-		const budget = budgetCommand(text);
-		const needs = needsYouCommand(text);
-		if (budget === undefined && needs === undefined) throw new Error(`not an owner command: ${text}`);
+	async #ownerCommand(command: OwnerCommand, text: string, requestId: string | undefined): Promise<string> {
+		const needs = command.kind === "needs" ? command.command : undefined;
+		// Read committed Memory before opening the Conversation write transaction.
+		const memory =
+			command.kind === "memory"
+				? await memoryReply(this.#harness, command.command, this.#memoryTopicSize, context)
+				: undefined;
 		const write = () =>
 			this.#root.commit(async (tx) => {
 				if (requestId !== undefined) {
@@ -543,9 +583,12 @@ export class Otto {
 					if (data !== undefined) return data.reply;
 				}
 				const data: OwnerCommandData =
-					budget !== undefined
-						? await this.#budgetReply(tx, text, budget)
-						: { text, reply: await this.#needsYouReply(tx, needs as NeedsYouCommand) };
+					command.kind === "budget"
+						? await this.#budgetReply(tx, text, command.command)
+						: {
+								text,
+								reply: command.kind === "needs" ? await this.#needsYouReply(tx, command.command) : (memory ?? ""),
+							};
 				await this.#root.admit(tx, {
 					type: "write",
 					entry: { kind: OWNER_COMMAND_ENTRY, data },
@@ -705,6 +748,11 @@ export class Otto {
 	/** The open Needs you items, oldest first, with their decision, options and Otto's reasoning. */
 	async needsYou(): Promise<NeedsYouItem[]> {
 		return this.#root.commit(async (tx) => openNeedsYou((await tx.doc(NeedsYou)) as NeedsYouValue), context);
+	}
+
+	/** Reset model context without discarding the owner's Conversation or Memory. For tests and debugging. */
+	async resetContext(): Promise<void> {
+		await this.#root.reset(undefined, context);
 	}
 
 	async close(): Promise<void> {

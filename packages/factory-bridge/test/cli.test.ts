@@ -436,6 +436,18 @@ describe("otto link and the factory token", () => {
 		const status = (await otto(env, "status")) as { stdout: string };
 		expect(status.stdout).toContain("no factory token configured");
 	});
+
+	it("prints Otto's answer literally: its line breaks stay, and its control characters can't drive the terminal", async () => {
+		const { ottoServer, factory } = await fakes();
+		const env = { OTTO_HOME: newHome(), OTTO_URL: ottoServer.url, OTTO_FACTORY_URL: factory.url };
+		const bridge = link(env);
+		await bridge.until("linked to Otto");
+		// The fake Otto answers with the line, as Otto's answer may quote a stored Fact with such characters.
+		const { stdout } = (await otto(env, "say", "a\x1b[2J\x1b[Hb\nc\x9b31m\x07\rd")) as { stdout: string };
+		expect(stdout).toBe('heard "a^[[2J^[[Hb\nc\ufffd31m^G\nd"\n');
+		// biome-ignore lint/suspicious/noControlCharactersInRegex: only line breaks may reach the terminal.
+		expect(stdout).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/);
+	});
 });
 
 describe("otto say with no otto link running", () => {

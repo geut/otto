@@ -12,6 +12,7 @@ import { checkSocketPath, LinkNotRunning, linkStatus, sayThroughLink, serveLocal
 import { displayUrl, Redactor, redact, urlHoldsSecret } from "./redact.ts";
 import { ROUTINE_EVERY_MS, RoutineUpdates } from "./routine.ts";
 import { ensureTuiNode } from "./tui/node.ts";
+import { literal } from "./tui/screen.ts";
 
 const USAGE = `Usage:
   otto link          Link this factory to Otto and keep it linked. Serves \`otto say\` on this machine.
@@ -194,7 +195,9 @@ async function say(text: string): Promise<number> {
 		return sayDirect(text);
 	}
 	if (outcome.kind === "answer") {
-		print(process.stdout, `${outcome.text}\n`);
+		// Literally, as the TUI shows it: Otto's answer can quote stored text (a Fact) whose control characters must not
+		// move the cursor, erase or restyle the terminal.
+		print(process.stdout, `${literal(outcome.text)}\n`);
 		return 0;
 	}
 	print(process.stderr, `Otto didn't answer: ${outcome.reason}${outcome.detail ? `: ${outcome.detail}` : ""}\n`);
@@ -213,7 +216,7 @@ async function sayDirect(text: string): Promise<number> {
 	const { OttoDidNotAnswer, OttoUnreachable, sayOverChord } = await import("./chord-say.ts");
 	const endpoint = chordUrl(url);
 	try {
-		print(process.stdout, `${await sayOverChord({ dial: () => dialOtto(endpoint, { headers }), text })}\n`);
+		print(process.stdout, `${literal(await sayOverChord({ dial: () => dialOtto(endpoint, { headers }), text }))}\n`);
 		return 0;
 	} catch (error) {
 		if (error instanceof OttoDidNotAnswer) {
