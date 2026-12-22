@@ -27,6 +27,8 @@ export type EchoModelOptions = {
 	readonly failLines?: boolean;
 	/** Counts the model's requests. */
 	readonly calls?: { count: number };
+	/** Every request the model gets, in order: its transcript, system messages (the prompt's sections) included. */
+	readonly requests?: TranscriptContext[];
 	/**
 	 * Stream each answer to a line at about this many tokens (a token is 4 characters) per second; at once by default.
 	 * An answer with a tool's result comes at once, however long the result, unless `paceResults`.
@@ -54,7 +56,19 @@ export type ScriptedToolCall = {
 	/** Words the model writes in the same turn, before its calls ("I'll look that up."), as a real model may. */
 	readonly preamble?: string;
 	/** More calls the model makes in the same turn, for a reply that draws on several reads. */
-	readonly also?: ReadonlyArray<Omit<ScriptedToolCall, "line" | "also">>;
+	readonly also?: ReadonlyArray<Omit<ScriptedToolCall, "line" | "also" | "next">>;
+	/**
+	 * Calls the model makes next, one per turn, after each round of results (a walk through reads), before it answers
+	 * with the last round's results. Arguments may be made from the line and the last round's results (an id read in
+	 * them, say).
+	 */
+	readonly next?: ReadonlyArray<ScriptedNextCall>;
+};
+
+/** A call of a scripted walk (`ScriptedToolCall.next`). */
+export type ScriptedNextCall = {
+	readonly tool: string;
+	readonly args?: JsonObject | ((line: string, results: readonly ToolResultSeen[]) => JsonObject);
 };
 
 type Part = { type: string; text?: string };
@@ -78,20 +92,40 @@ const JUDGMENT = /^A judgment event from the factory on ticket (\S+): (\w+)\./;
 export function echoModels(options: EchoModelOptions = {}): Models {
 	const respond: FauxResponseFactory = async (context: TranscriptContext) => {
 		if (options.calls) options.calls.count += 1;
+		options.requests?.push(context);
+		// A compaction's summary request (a long Conversation): a short summary, not an echo of the whole transcript,
+		// which would quote the last summary in each next one and grow without end.
+		const first = context.messages[0];
+		if (first?.role === "system" && textOf(first.content).startsWith("You are a context summarization assistant")) {
+			return fauxAssistantMessage("## Goal\n- Talk with the owner.");
+		}
+		const lines = context.messages.filter((message) => message.role === "user");
+		const text = textOf(lines.at(-1)?.content);
 		// The turn's tool results, oldest first: the model answers with them.
 		const results: ToolResultSeen[] = [];
 		for (let i = context.messages.length - 1; i >= 0; i--) {
 			const message = context.messages[i];
+			// A changed prompt section (Memory after a write, say) comes as a system message after the results.
+			if (message?.role === "system" && results.length === 0) continue;
 			if (message?.role !== "toolResult") break;
 			results.unshift({ tool: message.toolName, text: textOf(message.content), isError: message.isError });
 		}
 		if (results.length > 0) {
+			// A scripted walk: the next call of the line's `next`, by how many rounds of calls this line has had.
+			const walk = options.toolCalls?.find(({ line }) => line.test(text))?.next;
+			if (walk !== undefined) {
+				const start = context.messages.findLastIndex((message) => message.role === "user");
+				const rounds = context.messages.slice(start + 1).filter((message) => message.role === "assistant").length;
+				const next = walk[rounds - 1];
+				if (next !== undefined) {
+					const args = typeof next.args === "function" ? next.args(text, results) : (next.args ?? {});
+					return fauxAssistantMessage([fauxToolCall(next.tool, args)], { stopReason: "toolUse" });
+				}
+			}
 			const answer = (result: ToolResultSeen) =>
 				options.answerWith?.(result) ?? `${result.tool} ${result.isError ? "failed" : "answered"}: ${result.text}`;
 			return fauxAssistantMessage(results.map(answer).join("\n"));
 		}
-		const lines = context.messages.filter((message) => message.role === "user");
-		const text = textOf(lines.at(-1)?.content);
 		if (text.startsWith("slow") && options.slowMs) await new Promise((resolve) => setTimeout(resolve, options.slowMs));
 		if (options.failLines && text.startsWith("fail")) {
 			if (text.startsWith("fail slow") && options.slowMs) {
@@ -121,9 +155,11 @@ export function echoModels(options: EchoModelOptions = {}): Models {
 		options.tokensPerSecond ? { ...ids, tokensPerSecond: options.tokensPerSecond, tokenSize: { min: 1, max: 1 } } : ids,
 	);
 	const instant = createFauxCore(ids);
-	for (const core of [paced, instant]) core.setResponses(Array.from({ length: 1000 }, () => respond));
+	for (const core of [paced, instant]) core.setResponses(Array.from({ length: 10_000 }, () => respond));
 	const coreFor = (context: TranscriptContext) =>
-		context.messages.at(-1)?.role === "toolResult" && !options.paceResults ? instant : paced;
+		context.messages.findLast((message) => message.role !== "system")?.role === "toolResult" && !options.paceResults
+			? instant
+			: paced;
 	const provider = createProvider({
 		id: ECHO_MODEL.provider,
 		auth: { apiKey: { name: "Faux", resolve: async () => ({ auth: {} }) } },
@@ -137,3 +173,40 @@ export function echoModels(options: EchoModelOptions = {}): Models {
 	models.setProvider(provider);
 	return models;
 }
+
+/**
+ * Scripted lines for Memory, as a real model might use it: `remember that <hook>: <text>` keeps a Fact in the root
+ * Topic (`memory_remember`), and `what do you remember about <subject>?` reads the root Topic (`memory_topic`), then the
+ * first Fact whose hook names the subject (`memory_fact`), and answers with what it read.
+ */
+export const memoryToolCalls: readonly ScriptedToolCall[] = [
+	{
+		line: /^remember that [^:]+: \S/,
+		tool: "memory_remember",
+		args: (line) => {
+			const [, hook = "", text = ""] = /^remember that ([^:]+): ([\s\S]+)$/.exec(line) ?? [];
+			return { topic: "t0", hook: hook.trim(), text: text.trim() };
+		},
+	},
+	{
+		line: /^what do you remember about .+/,
+		tool: "memory_topic",
+		args: { id: "t0" },
+		next: [
+			{
+				tool: "memory_fact",
+				args: (line, results) => {
+					const subject = (/^what do you remember about (.+?)\??$/.exec(line)?.[1] ?? "").trim().toLowerCase();
+					const facts = [...(results[0]?.text ?? "").matchAll(/^- (f\d+) \(fact\): (".*")$/gm)];
+					const found = facts.find(([, , hook]) =>
+						String(JSON.parse(hook ?? '""'))
+							.toLowerCase()
+							.includes(subject),
+					);
+					// No Fact names it: a read of one that doesn't exist, which says so.
+					return { id: found?.[1] ?? "f0" };
+				},
+			},
+		],
+	},
+];

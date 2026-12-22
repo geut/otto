@@ -1,14 +1,33 @@
 // Otto's host for the end-to-end tests: the real object and Worker, with a scripted model, a debug route, and a test-only
 // route for the owner. The model calls `factory_status` for a line about what's running, `factory_ticket` for "why is
 // <ticket> paused?", `factory_stats` for "how is the factory doing?", `github_issue` for "what does <owner/repo#n> say?", and `github_pull_request` for "can <owner/repo#n> merge?".
-import type { Models } from "@earendil-works/pi-ai";
-import { echoModels } from "@otto/core/testing";
+// Memory: `memory_remember` for "remember that <hook>: <text>", and `memory_topic` then `memory_fact` for "what do you
+// remember about <subject>?" (see `memoryToolCalls`).
+import type { Models, TranscriptContext } from "@earendil-works/pi-ai";
+import { echoModels, memoryToolCalls } from "@otto/core/testing";
 import { authorize, withCaller } from "../src/access.ts";
 import { resetDue } from "../src/expiry.ts";
 import { CHORD, type Env, OttoObject } from "../src/object.ts";
 import worker from "../src/worker.ts";
 
 const FETCHES = "test:fetches";
+
+/** Keeps only the first request the model gets: what its context held when this instance first called it. */
+class FirstRequest extends Array<TranscriptContext> {
+	override push(...items: TranscriptContext[]): number {
+		return this.length === 0 ? super.push(...items.slice(0, 1)) : this.length;
+	}
+}
+
+/** A request's transcript as text, prompt sections (system messages) left out: the lines and turns the model sees. */
+const transcriptOf = (request: TranscriptContext | undefined) =>
+	(request?.messages ?? [])
+		.filter((message) => message.role !== "system")
+		.map((message) =>
+			typeof message.content === "string"
+				? message.content
+				: message.content.map((part) => ("text" in part ? part.text : "")).join(""),
+		);
 const HOLD_ALARM = "test:hold-alarm";
 const CLOCK_OFFSET = "test:clock-offset";
 
@@ -17,12 +36,15 @@ export class TestOtto extends OttoObject {
 	readonly instance = crypto.randomUUID().slice(0, 8);
 	/** The scripted model's requests since this instance started. */
 	readonly #modelCalls = { count: 0 };
+	/** The model's first request since this instance started. */
+	readonly #firstRequest = new FirstRequest();
 
 	protected override async models(): Promise<Models> {
 		return echoModels({
 			slowMs: 4_000,
 			tokensPerSecond: 10,
 			calls: this.#modelCalls,
+			requests: this.#firstRequest,
 			toolCalls: [
 				{ line: /what's running/, tool: "factory_status" },
 				{
@@ -48,6 +70,7 @@ export class TestOtto extends OttoObject {
 					tool: "github_issue",
 					args: (line) => ({ ref: line.split(" ")[2] ?? "" }),
 				},
+				...memoryToolCalls,
 			],
 		});
 	}
@@ -101,6 +124,15 @@ export class TestOtto extends OttoObject {
 		};
 	}
 
+	/**
+	 * Start a fresh context for the model: the Conversation keeps its lines, but the model no longer sees them, so a
+	 * later recall can only come from Memory.
+	 */
+	async resetContext(): Promise<{ instance: string }> {
+		await this.otto.resetContext();
+		return { instance: this.instance };
+	}
+
 	/** Hold the alarm back, or let it go (it runs again from the next time it is armed). */
 	async holdAlarm(hold: boolean): Promise<void> {
 		await this.ctx.storage.put(HOLD_ALARM, hold);
@@ -118,6 +150,8 @@ export class TestOtto extends OttoObject {
 			bridges: this.ctx.getWebSockets("bridge").length,
 			/** How many times the model has started answering, since this instance started. */
 			modelCalls: this.#modelCalls.count,
+			/** The transcript of the model's first request since this instance started (empty before it): what it saw. */
+			firstModelTranscript: transcriptOf(this.#firstRequest[0]),
 			/** How many requests have reached the object's `fetch`. */
 			fetches: (await this.ctx.storage.get<number>(FETCHES)) ?? 0,
 			/** Each open socket's tags and caller, read back from the runtime (so after hibernation too). */
@@ -151,6 +185,8 @@ export default {
 			return new Response(null, { status: 204 });
 		}
 		// `?at=<epoch ms>`: the budget's clock reads that time now, and runs on from there.
+		// The model's context starts fresh (pi-durable's reset), with the Conversation's lines kept.
+		if (pathname === "/debug/reset-context") return Response.json(await otto().resetContext());
 		if (pathname === "/debug/clock") return Response.json(await otto().setClock(Number(url.searchParams.get("at"))));
 		// A raw owner socket, no Chord link (the phone's is `/chord`): this verifies an owner's Access login the way the
 		// Worker does and hands the upgrade to the real object, so a test can hold an owner socket next to the bridge's.

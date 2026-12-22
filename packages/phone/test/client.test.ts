@@ -124,6 +124,20 @@ describe("the phone's link to Otto", () => {
 		expect(texts(phone.state)).toEqual(["owner: from the phone", 'otto: heard "from the phone" (line 1)']);
 	});
 
+	it("shows a /memory line from the phone and one from `otto say`, each with Otto's reply, without the model", async () => {
+		const calls = { count: 0 };
+		const { otto, phone } = await linked({ calls });
+		await phone.say("/memory");
+		await otto.say({ sayId: toSayId("m1"), text: "/memory t9" });
+		await until(() => phone.state.entries.length === 4);
+		const lines = texts(phone.state);
+		expect(lines[0]).toBe("owner: /memory");
+		expect(lines[1]).toMatch(/^otto: Otto's Memory, root Topic t0: 0 of 12 entries/);
+		expect(lines[2]).toBe("owner: /memory t9");
+		expect(lines[3]).toMatch(/^otto: There is no Topic t9\. Usage: \/memory /);
+		expect(calls.count).toBe(0);
+	});
+
 	it("shows Otto's answer as it streams", async () => {
 		const { phone, states } = await linked({ tokensPerSecond: 40 });
 		await phone.say("stream this please");

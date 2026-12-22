@@ -18,6 +18,7 @@ import {
 import {
 	BUDGET_NOTICE_ENTRY,
 	Budget,
+	type BudgetCommand,
 	type BudgetNoticeData,
 	type BudgetValue,
 	budgetCommand,
@@ -49,12 +50,31 @@ import {
 	judgmentPrompt,
 	judgmentRequestId,
 } from "./judgment.ts";
+import {
+	DEFAULT_MEMORY_TOPIC_SIZE,
+	type MemoryCommand,
+	memoryCommand,
+	memoryExtension,
+	memoryReply,
+	memorySectionTokens,
+} from "./memory.ts";
 import type { ModelRef } from "./model.ts";
 import { type JudgmentEvent, newSayId, type SayId, type SayOutcome, type StatusData } from "./protocol.ts";
 import { Reach, type ServeOptions, serveConversation } from "./serve.ts";
 import { labelled, type ReadSource, readSources, Snapshot, type SnapshotValue, withTicket } from "./snapshot.ts";
 
 const context = BACKGROUND_CONTEXT;
+
+/** A line Otto answers itself, without the model: `/budget` or `/memory`. */
+type OwnerCommand = { kind: "budget"; command: BudgetCommand } | { kind: "memory"; command: MemoryCommand };
+
+/** The owner command a line is, or undefined for a line the model answers. */
+function ownerCommand(text: string): OwnerCommand | undefined {
+	const budget = budgetCommand(text);
+	if (budget !== undefined) return { kind: "budget", command: budget };
+	const memory = memoryCommand(text);
+	return memory === undefined ? undefined : { kind: "memory", command: memory };
+}
 
 /** Today's spend against the budget, as of one commit. */
 type Spend = { day: string; spent: number; limit: number; budget: BudgetValue };
@@ -81,6 +101,8 @@ export type OttoOptions = {
 	readonly dailyBudgetTokens?: number;
 	/** The clock the budget's UTC day is read from, epoch milliseconds; default `Date.now`. */
 	readonly now?: () => number;
+	/** How many entries a Memory Topic holds, N; default 12. Facts' times are read from `now`. */
+	readonly memoryTopicSize?: number;
 };
 
 /** Otto over one Harness: the Conversation with its owner. */
@@ -90,6 +112,7 @@ export class Otto {
 	readonly #root: Conversation;
 	readonly #dailyBudget: number;
 	readonly #now: () => number;
+	readonly #memoryTopicSize: number;
 	/** The UTC day the budget's ledger is on, as this process last read or rebased it; null before the first check. */
 	#budgetDay: string | null = null;
 	readonly #reach = new Reach();
@@ -100,6 +123,7 @@ export class Otto {
 		this.#wakeHost = options.wakeHost;
 		this.#dailyBudget = options.dailyBudgetTokens ?? DEFAULT_DAILY_BUDGET_TOKENS;
 		this.#now = options.now ?? Date.now;
+		this.#memoryTopicSize = options.memoryTopicSize ?? DEFAULT_MEMORY_TOPIC_SIZE;
 	}
 
 	/**
@@ -109,6 +133,12 @@ export class Otto {
 	static async open(options: OttoOptions): Promise<Otto> {
 		const registry = createRegistry();
 		registry.install(ottoExtension);
+		registry.install(
+			memoryExtension({
+				...(options.memoryTopicSize === undefined ? {} : { topicSize: options.memoryTopicSize }),
+				...(options.now === undefined ? {} : { now: options.now }),
+			}),
+		);
 		registry.install(factoryExtension(options.factory ?? NO_BRIDGE));
 		registry.install(githubExtension(options.github ?? NO_GITHUB));
 		const harness = await Harness.open(
@@ -138,6 +168,11 @@ export class Otto {
 		return otto;
 	}
 
+	/** The tokens the Memory's root Topic (the `memory` section) puts before the model in each request, as committed. */
+	async memorySectionTokens(): Promise<number> {
+		return memorySectionTokens(this.#harness, this.#memoryTopicSize, context);
+	}
+
 	/** When the Harness next needs a running process. */
 	wake(): Wake {
 		return this.#harness.wake();
@@ -154,8 +189,9 @@ export class Otto {
 	 * finds the same line and its answer instead of saying it twice.
 	 */
 	async say({ sayId, text }: { sayId: SayId; text: string }): Promise<SayOutcome> {
-		if (budgetCommand(text) !== undefined) {
-			return { kind: "answer", text: await this.#ownerCommand(text, `say:${sayId}`) };
+		const command = ownerCommand(text);
+		if (command !== undefined) {
+			return { kind: "answer", text: await this.#ownerCommand(command, text, `say:${sayId}`) };
 		}
 		await this.#wakeHost({ ...this.#harness.wake(), active: true });
 		// A new UTC day starts its spend before this work spends anything.
@@ -324,8 +360,9 @@ export class Otto {
 
 	async #sayOverChord(text: string, waitForAnswer: boolean, ctx: Context): Promise<void> {
 		// Answered at once, in the Conversation: there is no answer to wait for.
-		if (budgetCommand(text) !== undefined) {
-			await this.#ownerCommand(text, undefined);
+		const command = ownerCommand(text);
+		if (command !== undefined) {
+			await this.#ownerCommand(command, text, undefined);
 			return;
 		}
 		await this.#wakeHost({ ...this.#harness.wake(), active: true });
@@ -427,44 +464,59 @@ export class Otto {
 	}
 
 	/**
-	 * Answer a `/budget` line without the model: the line and Otto's reply go in the Conversation as one entry (an owner
-	 * line and Otto's), in the commit that reads or sets the budget. Nothing runs, so the host's wake-up isn't armed. A
-	 * `requestId` seen before finds the reply given then instead.
+	 * Answer an owner command (`/budget`, `/memory`) without the model: the line and Otto's reply go in the Conversation
+	 * as one entry (an owner line and Otto's), in the commit that reads or sets the budget. Nothing runs, so the host's
+	 * wake-up isn't armed. A `requestId` seen before finds the reply given then instead.
 	 */
-	async #ownerCommand(text: string, requestId: string | undefined): Promise<string> {
-		const command = budgetCommand(text);
-		if (command === undefined) throw new Error(`not an owner command: ${text}`);
-		const reply = await this.#root.commit(async (tx) => {
+	async #ownerCommand(command: OwnerCommand, text: string, requestId: string | undefined): Promise<string> {
+		// Memory is read as committed, before the commit that places the line: it reads, and writes nothing.
+		const memory =
+			command.kind === "memory"
+				? await memoryReply(this.#harness, command.command, this.#memoryTopicSize, context)
+				: undefined;
+		return this.#root.commit(async (tx) => {
 			if (requestId !== undefined) {
 				const known = await tx.submissionByRequest(this.#root.id, requestId);
 				const entry = known?.entry === undefined ? undefined : await tx.entry(known.entry);
 				const data = entry === undefined ? undefined : ownerCommandOf(entry);
 				if (data !== undefined) return data.reply;
 			}
-			const state = await this.#spendIn(tx);
-			const { day: today, spent, budget } = state;
-			let reply: string;
-			if (command.kind === "set") {
-				budget.limit = command.tokens;
-				reply = budgetSetText(today, spent, command.tokens);
-			} else {
-				const limit = budget.limit ?? this.#dailyBudget;
-				reply = command.kind === "show" ? budgetText(today, spent, limit) : budgetUsage(limit);
-			}
-			// The first to see today's spend at or over the budget (a lowered limit, say) records it here, with the notice in
-			// this entry: a limit changed later can't take it back.
-			const limit = budget.limit ?? this.#dailyBudget;
-			const notify = reached(spent, limit) && !budget.notified;
-			if (notify) budget.notified = true;
-			const data: OwnerCommandData = { text, reply, ...(notify ? { notice: budgetNotice(today, spent, limit) } : {}) };
+			const data: OwnerCommandData =
+				command.kind === "budget" ? await this.#budgetReply(tx, command.command, text) : { text, reply: memory ?? "" };
 			await this.#root.admit(tx, {
 				type: "write",
 				entry: { kind: OWNER_COMMAND_ENTRY, data },
 				...(requestId === undefined ? {} : { requestId }),
 			});
-			return reply;
+			return data.reply;
 		}, context);
-		return reply;
+	}
+
+	/** A `/budget` line's entry, in the commit `tx` that reads or sets the budget. */
+	async #budgetReply(tx: Tx, command: BudgetCommand, text: string): Promise<OwnerCommandData> {
+		const { day: today, spent, budget } = await this.#spendIn(tx);
+		let reply: string;
+		if (command.kind === "set") {
+			budget.limit = command.tokens;
+			reply = budgetSetText(today, spent, command.tokens);
+		} else {
+			const limit = budget.limit ?? this.#dailyBudget;
+			reply = command.kind === "show" ? budgetText(today, spent, limit) : budgetUsage(limit);
+		}
+		// The first to see today's spend at or over the budget (a lowered limit, say) records it here, with the notice in
+		// this entry: a limit changed later can't take it back.
+		const limit = budget.limit ?? this.#dailyBudget;
+		const notify = reached(spent, limit) && !budget.notified;
+		if (notify) budget.notified = true;
+		return { text, reply, ...(notify ? { notice: budgetNotice(today, spent, limit) } : {}) };
+	}
+
+	/**
+	 * Start a fresh context for the model: what was said before stays in the Conversation for the owner, but the model no
+	 * longer sees it, so what it knows of earlier days comes from Memory. For tests and debugging.
+	 */
+	async resetContext(): Promise<void> {
+		await this.#root.reset(undefined, context);
 	}
 
 	async close(): Promise<void> {

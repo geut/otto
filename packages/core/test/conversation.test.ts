@@ -100,6 +100,26 @@ describe("Otto's Conversation over Chord", () => {
 		expect(conversation.answering.value).toBe(false);
 	});
 
+	it("shows /memory lines and Otto's replies, said over Chord or through `say`, without the model", async () => {
+		const calls = { count: 0 };
+		const { otto, conversation } = await linked({ calls });
+		await conversation.say({ text: "/memory", waitForAnswer: true }, context);
+		await otto.say({ sayId: toSayId("m1"), text: "/memory f4" });
+		await conversation.say({ text: "/memory everything" }, context);
+		const lines = await until(
+			() => texts(conversation),
+			(seen) => seen.length === 6,
+		);
+		expect(lines[0]).toBe("owner: /memory");
+		expect(lines[1]).toMatch(/^otto: Otto's Memory, root Topic t0: 0 of 12 entries, \d+ tokens in each request/);
+		expect(lines[2]).toBe("owner: /memory f4");
+		expect(lines[3]).toMatch(/^otto: There is no Fact f4\. Usage: \/memory /);
+		expect(lines[4]).toBe("owner: /memory everything");
+		expect(lines[5]).toMatch(/^otto: "everything" isn't a Topic or Fact id\. Usage: \/memory /);
+		expect(calls.count).toBe(0);
+		expect(conversation.answering.value).toBe(false);
+	});
+
 	it("answers a line said over Chord, in the Conversation `say` continues", async () => {
 		const { otto, conversation } = await linked();
 		await otto.say({ sayId: toSayId("s1"), text: "one" });

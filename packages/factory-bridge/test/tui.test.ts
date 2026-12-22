@@ -628,6 +628,33 @@ describe("the TUI's screen", () => {
 		]);
 	});
 
+	it("shows a /memory line and Otto's reply, one entry per line", () => {
+		const reply = [
+			"Otto's Memory, root Topic t0: 2 of 12 entries, 300 tokens in each request to the model.",
+			'- t1 (topic): "Work"',
+			'- f2 (fact): "Coffee"',
+		].join("\n");
+		const lines = screen(
+			{
+				...base,
+				entries: [
+					{ id: "1", who: "owner", text: "/memory" },
+					{ id: "1:reply", who: "otto", text: reply },
+				],
+			},
+			{ columns: 120, rows: 20 },
+		);
+		expect(lines).toEqual([
+			"Otto",
+			"",
+			"you  /memory",
+			"otto Otto's Memory, root Topic t0: 2 of 12 entries, 300 tokens in each request to the model.",
+			'     - t1 (topic): "Work"',
+			'     - f2 (fact): "Coffee"',
+			"> ",
+		]);
+	});
+
 	it("keeps the newest lines that fit, wraps long ones, and shows a failed say", () => {
 		const entries = Array.from({ length: 10 }, (_, i) => ({ id: String(i), who: "owner" as const, text: `line ${i}` }));
 		entries.push({ id: "x", who: "owner", text: "a".repeat(30) });

@@ -24,6 +24,14 @@ export {
 	PROTOCOL_MISMATCH_CODE,
 	READ_TIMEOUT_MS,
 } from "./link.ts";
+export {
+	DEFAULT_MEMORY_TOPIC_SIZE,
+	FACT_TEXT_LIMIT,
+	HOOK_LIMIT,
+	memoryExtension,
+	memorySectionTokens,
+	ROOT_TOPIC,
+} from "./memory.ts";
 export { DEFAULT_MODEL, type ModelRef, parseModelRef } from "./model.ts";
 export { Otto, type OttoOptions } from "./otto.ts";
 export { isSayId, newSayId, type SayId, SayOutcome, toSayId } from "./protocol.ts";
