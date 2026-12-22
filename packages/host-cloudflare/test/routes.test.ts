@@ -18,6 +18,12 @@ describe("the Worker's route decision, after Access let the caller through", () 
 		}
 	});
 
+	it("serves the service worker at /sw.js, as an app file: the owner's only", () => {
+		expect(APP_PATHS.has("/sw.js")).toBe(true);
+		expect(route(at("/sw.js", "GET"), "owner")).toEqual({ to: "app" });
+		expect(route(at("/sw.js", "GET"), "bridge")).toMatchObject({ to: "refuse", status: 403 });
+	});
+
 	it("never serves the app's files to the bridge's token", () => {
 		for (const path of APP) expect(route(at(path, "GET"), "bridge"), path).toMatchObject({ to: "refuse", status: 403 });
 	});
@@ -85,9 +91,17 @@ describe("the app's responses", () => {
 		expect(csp).not.toContain("unsafe-eval");
 		expect(csp).toContain("connect-src 'self' wss://otto.example.com");
 		expect(csp).toContain("frame-ancestors 'none'");
+		expect(csp).toContain("img-src 'self';");
 		expect(contentSecurityPolicy(new URL("http://127.0.0.1:8787/"))).toContain(
 			"connect-src 'self' ws://127.0.0.1:8787",
 		);
+	});
+
+	it("let only the service worker show `data:` images: its notifications' icon, carried in the worker", () => {
+		expect(contentSecurityPolicy(new URL("https://otto.example.com/sw.js"))).toContain("img-src 'self' data:;");
+		for (const path of ["/", "/app.js", "/index.html"]) {
+			expect(contentSecurityPolicy(new URL(path, "https://otto.example.com")), path).toContain("img-src 'self';");
+		}
 	});
 
 	it("keep the asset's body, status and type, and add the security headers", async () => {

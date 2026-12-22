@@ -1,9 +1,12 @@
 // The phone app's page: Otto's Conversation, the answer Otto is writing, and a composer. Every text said by or to Otto
 // goes into the page as text (`textContent`), never as HTML.
 import { type WebSocketLike, webSocketLink } from "@earendil-works/chord";
+import { needsYouUrl } from "@otto/core/conversation";
 import { BANNER_TICK_MS, factoryText } from "./banner.ts";
 import { chordUrl, PhoneLink, type PhoneState, SayFailure } from "./client.ts";
+import { deepLinkAction, deepLinkOf, deepLinkText, withoutDeepLink } from "./deeplink.ts";
 import { linkInForeground, reachText } from "./foreground.ts";
+import { isIos, type NotificationState, notificationState, notificationText } from "./notify.ts";
 import { checkSession, START_URL } from "./session.ts";
 import { type LineView, lineView, Outbox, type Said } from "./view.ts";
 
@@ -18,6 +21,10 @@ const form = $<HTMLFormElement>("composer");
 const input = $<HTMLTextAreaElement>("input");
 const send = $<HTMLButtonElement>("send");
 const login = $<HTMLButtonElement>("login");
+const notifications = $<HTMLElement>("notifications");
+const notificationsText = $<HTMLParagraphElement>("notifications-text");
+const notificationsOn = $<HTMLButtonElement>("notifications-on");
+const opened = $<HTMLParagraphElement>("opened");
 
 const said = new Outbox();
 
@@ -33,6 +40,7 @@ const WHO = { owner: "You", otto: "Otto" } as const;
 function lineNode(line: LineView): HTMLLIElement {
 	const item = element("li", `line ${line.who}`);
 	item.dataset.id = line.id;
+	if (line.id === marked) mark(item);
 	item.append(element("span", "who", WHO[line.who]));
 	for (const head of line.heads) item.append(element("p", head.kind, head.text));
 	if (line.body !== "") item.append(element("p", "text", line.body));
@@ -94,6 +102,58 @@ const toEnd = () => conversation.scrollTo({ top: conversation.scrollHeight });
 
 let rendered = new Map<string, string>();
 
+// The app opened at a Needs you (`/?needs-you=<id>`, a notification's tap, also through Access's login and back): once
+// the Conversation is live, its line is marked and scrolled to, or the page says why it can't be. The ID stays in the
+// URL until then, so a reload or a login on the way keeps it; used, it leaves the URL.
+let opening = deepLinkOf(location.href);
+/** The line of the Needs you the app opened at, marked. */
+let marked: string | undefined;
+/**
+ * The marked line, kept with its top (the decision) in view while lines still arrive around it, until the owner
+ * scrolls, touches the Conversation or types.
+ */
+let pinned: string | undefined;
+const unpin = () => {
+	pinned = undefined;
+};
+for (const event of ["wheel", "touchstart", "keydown"] as const) {
+	conversation.addEventListener(event, unpin, { passive: true });
+}
+input.addEventListener("focus", unpin);
+
+/** Scrolls the pinned line's top, where the decision is, to the top of the view: a long Needs you may be taller. */
+function toMarked(): void {
+	if (pinned === undefined) return;
+	log.querySelector<HTMLLIElement>(`[data-id="${CSS.escape(pinned)}"]`)?.scrollIntoView({ block: "start" });
+}
+
+function mark(item: HTMLLIElement): void {
+	item.classList.add("marked");
+	item.setAttribute("aria-current", "true");
+}
+
+/** Uses the deep link, if any, once the Conversation can say where its Needs you is. */
+function openAt(state: PhoneState): void {
+	if (opening === undefined) return;
+	const id = opening;
+	const action = deepLinkAction(id, { live: state.reach === "up", entries: state.entries, open: state.needsYou });
+	if (action.kind === "wait") return;
+	opening = undefined;
+	history.replaceState(history.state, "", withoutDeepLink(location.href));
+	opened.textContent = deepLinkText(id, action);
+	opened.hidden = opened.textContent === "";
+	if (action.kind !== "line") {
+		toEnd();
+		return;
+	}
+	marked = action.lineId;
+	pinned = marked;
+	const item = log.querySelector<HTMLLIElement>(`[data-id="${CSS.escape(marked)}"]`);
+	if (item === null) return;
+	mark(item);
+	toMarked();
+}
+
 function render(state: PhoneState = phone.state): void {
 	const follow = atEnd();
 	said.sync(state.entries);
@@ -122,12 +182,15 @@ function render(state: PhoneState = phone.state): void {
 	status.hidden = state.reach === "up";
 	login.hidden = state.reach !== "logged_out";
 	showFactory(state);
+	showNotifications(state);
 	// Not linked, the lines shown are the last the phone had, not live ones: the page shows them as such.
 	document.body.dataset.reach = state.reach;
 	log.setAttribute("aria-busy", String(state.reach !== "up"));
 	// Otto can't take a line now: the composer doesn't send (a line sent anyway fails as not sent).
 	send.disabled = state.reach !== "up";
-	if (follow) toEnd();
+	if (pinned !== undefined) toMarked();
+	else if (follow) toEnd();
+	openAt(state);
 }
 
 // The factory banner: its age is worded from the Snapshot's stamp on the phone's clock, so while it shows, the page words
@@ -142,6 +205,155 @@ function showFactory(state: PhoneState = phone.state): void {
 		factoryTick = undefined;
 	} else factoryTick ??= setInterval(() => showFactory(), BANNER_TICK_MS);
 }
+
+// Otto's notifications. The service worker (`/sw.js`) shows each push; the page turns them on: permission, a push
+// subscription with Otto's VAPID key, given to Otto over its `Push` contract, and a confirmation push.
+const supportsPush = "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+const worker = supportsPush ? navigator.serviceWorker.register("/sw.js", { scope: "/" }) : undefined;
+/** Why the service worker didn't register, if it didn't: notifications can't be turned on here, and nothing asks again. */
+let workerFailed: string | undefined;
+worker?.catch((error) => {
+	console.error("otto: service worker", error);
+	workerFailed = error instanceof Error ? error.message : String(error);
+	showNotifications();
+});
+/**
+ * This browser's push subscription, as Otto keeps it: none here; held here, not yet asked of Otto; kept by Otto; or
+ * held here but not kept by Otto (dropped as gone, say), which can't get Otto's pushes. Only `kept` is "on": another
+ * device's subscription doesn't make this one on.
+ */
+let here: "none" | "unknown" | "kept" | "dropped" = "unknown";
+/**
+ * What `here` was last asked of Otto for: this link (`since` changes each time Otto becomes reachable) and Otto's kept
+ * subscriptions (`membership` changes whenever one is kept or dropped). Asked once per change, never again from the
+ * render that a read ends with, so a read that fails doesn't start another.
+ */
+let askedFor = "";
+/** Counts reads, so only the latest one sets `here`. */
+let reads = 0;
+/** While turning on: the button waits; or why the last try failed. */
+let turningOn = false;
+let turnOnError = "";
+
+const notificationFacts = (state: PhoneState) => ({
+	supportsPush,
+	standalone:
+		(navigator as Navigator & { standalone?: boolean }).standalone === true ||
+		matchMedia("(display-mode: standalone)").matches,
+	ios: isIos(navigator.userAgent, navigator.maxTouchPoints),
+	permission: supportsPush ? Notification.permission : ("default" as const),
+	subscribed: here === "kept" && state.push?.subscribed === true,
+});
+
+function showNotifications(state: PhoneState = phone.state): void {
+	if (workerFailed !== undefined) {
+		notifications.hidden = false;
+		notifications.dataset.state = "failed";
+		notificationsOn.hidden = true;
+		const text = `Notifications can't be turned on here: Otto's service worker didn't load (${workerFailed}).`;
+		if (notificationsText.textContent !== text) notificationsText.textContent = text;
+		return;
+	}
+	const shown: NotificationState = notificationState(notificationFacts(state));
+	// Turning on, or saying they are on, needs Otto's word: until the phone has linked once, nothing shows for those.
+	const known = state.push !== undefined && state.push.publicKey !== "" && here !== "unknown";
+	// Not while turning on: its end asks again (see `turnOn`), with whatever changed meanwhile.
+	if (state.reach === "up" && state.push !== undefined && !turningOn) {
+		const key = `${state.since}|${state.push.membership}`;
+		if (askedFor !== key) {
+			askedFor = key;
+			void readSubscription();
+		}
+	}
+	const hidden = (shown === "off" || shown === "on") && !known;
+	notifications.hidden = hidden;
+	notifications.dataset.state = shown;
+	notificationsOn.hidden = shown !== "off";
+	notificationsOn.disabled = turningOn || state.reach !== "up";
+	const text = shown === "off" && turnOnError !== "" ? turnOnError : notificationText(shown);
+	if (notificationsText.textContent !== text) notificationsText.textContent = text;
+}
+
+/**
+ * Reads whether this browser holds a push subscription and, while linked, whether Otto keeps it, then shows the
+ * notifications' state again. Unlinked, a subscription held here stays as Otto last said. A read that fails leaves
+ * `here` as it was: the next link or change of Otto's subscriptions asks again.
+ */
+async function readSubscription(): Promise<void> {
+	if (worker === undefined || workerFailed !== undefined) return;
+	const read = ++reads;
+	try {
+		const subscription = await (await worker).pushManager.getSubscription();
+		let next = here;
+		if (subscription === null) next = "none";
+		else if (phone.state.reach === "up") next = (await phone.keepsPush(subscription.endpoint)) ? "kept" : "dropped";
+		else if (here === "none") next = "unknown";
+		if (read === reads && !turningOn) here = next;
+	} catch (error) {
+		console.error("otto: notifications", error);
+	}
+	showNotifications();
+}
+
+/** The VAPID key as `applicationServerKey` takes it: its bytes, from base64url. */
+function keyBytes(base64url: string): Uint8Array<ArrayBuffer> {
+	const base64 = base64url.replace(/-/g, "+").replace(/_/g, "/");
+	return Uint8Array.from(atob(base64.padEnd(Math.ceil(base64.length / 4) * 4, "=")), (c) => c.charCodeAt(0));
+}
+
+const sameKey = (a: ArrayBuffer | null | undefined, b: Uint8Array) =>
+	a != null && a.byteLength === b.byteLength && new Uint8Array(a).every((byte, i) => byte === b[i]);
+
+async function turnOn(permission: Promise<NotificationPermission>): Promise<void> {
+	turningOn = true;
+	turnOnError = "";
+	showNotifications();
+	try {
+		if ((await permission) !== "granted" || worker === undefined) return;
+		const publicKey = phone.state.push?.publicKey ?? "";
+		if (publicKey === "") throw new Error("Otto can't be reached");
+		const key = keyBytes(publicKey);
+		const { pushManager } = await worker;
+		let subscription = await pushManager.getSubscription();
+		// Replaced: one made with another key (Otto's storage started over), which can't get Otto's pushes, and one Otto
+		// dropped (its push service said it is gone), whose endpoint would only be dropped again. A new one has a new
+		// endpoint.
+		const dropped = subscription !== null && !(await phone.keepsPush(subscription.endpoint));
+		if (subscription !== null && (dropped || !sameKey(subscription.options.applicationServerKey, key))) {
+			await subscription.unsubscribe();
+			subscription = null;
+		}
+		subscription ??= await pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
+		const { endpoint, keys } = subscription.toJSON();
+		if (endpoint === undefined || keys?.p256dh === undefined || keys.auth === undefined) {
+			throw new Error("the browser gave no subscription keys");
+		}
+		await phone.turnOnPush({ endpoint, keys: { p256dh: keys.p256dh, auth: keys.auth } });
+		// Otto may already have dropped it (its confirmation answered 410, say): "on" only if Otto keeps it now.
+		const kept = await phone.keepsPush(endpoint);
+		reads += 1;
+		here = kept ? "kept" : "dropped";
+	} catch (error) {
+		console.error("otto: notifications", error);
+		turnOnError = `Notifications couldn't be turned on: ${error instanceof Error ? error.message : String(error)}`;
+	} finally {
+		turningOn = false;
+		// Whatever Otto's subscriptions did meanwhile, ask again about this browser's: a read begun while turning on was
+		// set aside, and a change seen then started none.
+		askedFor = "";
+		showNotifications();
+	}
+}
+
+// Permission is asked in the tap itself, before anything is awaited: iOS asks only from a user gesture.
+notificationsOn.addEventListener("click", () => {
+	if (!supportsPush || turningOn) return;
+	void turnOn(Notification.requestPermission());
+});
+// Permission may change in the settings while the app is away: read it all again when it is shown.
+document.addEventListener("visibilitychange", () => {
+	if (document.visibilityState === "visible") void readSubscription();
+});
 
 async function say(text: string): Promise<void> {
 	const id = said.saying(text, phone.state.entries);
@@ -160,13 +372,19 @@ async function say(text: string): Promise<void> {
 // The owner's login ended: on their tap (not on its own, which would surprise an app brought back from the background),
 // the whole app goes to its start URL. Access sends it through its login (GitHub or a one-time PIN) and back to the
 // start URL, in the app's scope, where the page loads afresh and links.
-login.addEventListener("click", () => location.assign(START_URL));
+// A deep link not used yet goes through the login with the app, in its URL.
+login.addEventListener("click", () => location.assign(opening === undefined ? START_URL : needsYouUrl(opening)));
+// What the page said about the Needs you it opened at goes once read: a tap on it, or the owner's next line.
+opened.addEventListener("click", () => {
+	opened.hidden = true;
+});
 
 form.addEventListener("submit", (event) => {
 	event.preventDefault();
 	const text = input.value.trim();
 	if (text === "") return;
 	input.value = "";
+	opened.hidden = true;
 	fit();
 	void say(text);
 });
@@ -194,7 +412,8 @@ if (viewport) {
 		const root = document.documentElement.style;
 		root.setProperty("--visible-height", `${viewport.height}px`);
 		root.setProperty("--visible-top", `${viewport.offsetTop}px`);
-		if (follow) toEnd();
+		if (pinned !== undefined) toMarked();
+		else if (follow) toEnd();
 	};
 	viewport.addEventListener("resize", fitViewport);
 	viewport.addEventListener("scroll", fitViewport);
@@ -212,6 +431,7 @@ const phone = new PhoneLink({
 	session: () => checkSession(),
 });
 render();
+void readSubscription();
 // Linked only while the app is in the foreground: the object hibernates while it is in the background.
 linkInForeground(phone, { document, window });
 void phone.start();

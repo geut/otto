@@ -188,4 +188,27 @@ describe("the installed phone app when the owner's Access login ends", () => {
 			),
 		);
 	});
+	it("opens at a Needs you from its notification's URL through Access's login, and marks its line", async () => {
+		// Otto raises a Needs you.
+		await app.locator("#input").fill("unsure PR 11");
+		await app.locator("#send").click();
+		let id = "";
+		await eventually(async () => {
+			const text = (await app.locator("#log").textContent()) ?? "";
+			id = /\[Needs you ([0-9a-f]{8}): "What to do about PR 11\?"\]/.exec(text)?.[1] ?? "";
+			return id !== "";
+		});
+		// The login ends (its cookie is gone), and the owner taps the notification: the app opens at its URL, which Access
+		// sends through its login page and back.
+		await browser.clearCookies();
+		const logins = access.loginPages.length;
+		await app.goto(`${appUrl()}?needs-you=${id}`);
+		await eventually(() => access.loginPages.length === logins + 1);
+		expect(access.loginPages.at(-1)).toBe(`${appUrl()}?needs-you=${id}`);
+		const marked = app.locator("#log .line.marked");
+		await eventually(async () => (await marked.count().catch(() => 0)) === 1);
+		expect(await marked.locator(".text").textContent()).toContain(`[Needs you ${id}: "What to do about PR 11?"]`);
+		expect(await marked.isVisible()).toBe(true);
+		await eventually(() => app.url() === appUrl());
+	});
 });

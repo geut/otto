@@ -2,8 +2,11 @@
 // the TUI). Chord only, so a client imports it without the Harness.
 import { arr, bool, evolve, hostKind, lit, method, obj, oneOf, opt, remote, str, union } from "@earendil-works/chord";
 
-/** Who someone is to Otto's Chord host. */
-export type OttoPrincipal = { readonly kind: "otto" } | { readonly kind: "owner" };
+/**
+ * Who someone is to Otto's Chord host: Otto itself, the owner (their Access login), or the factory bridge's service
+ * token (`otto tui`), which holds the Conversation but may not change where the owner's notifications go.
+ */
+export type OttoPrincipal = { readonly kind: "otto" } | { readonly kind: "owner" } | { readonly kind: "bridge" };
 
 /** Otto's object: the host that serves its Conversation. */
 export const OttoHost = hostKind("otto");
@@ -81,6 +84,12 @@ export const JUDGMENT_HEADLINE = /^\[Ticket \S+ [^\n]*\]$/;
  * `needsYouText` makes the whole line.
  */
 export const NEEDS_YOU_HEADLINE = /^\[Needs you (\S+): [^\n]*\]$/;
+
+/** The query parameter of the app's URL that names a Needs you to open at: `/?needs-you=<id>`. */
+export const NEEDS_YOU_PARAM = "needs-you";
+
+/** The app's URL that opens at the Needs you `id`: what its notification's tap opens. */
+export const needsYouUrl = (id: string) => `/?${NEEDS_YOU_PARAM}=${encodeURIComponent(id)}`;
 
 /** Model text, quoted on one line: a reader sees where it starts and ends, whatever it says. */
 const quoted = (text: string) => JSON.stringify(text);

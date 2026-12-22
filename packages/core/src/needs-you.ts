@@ -18,6 +18,8 @@ import {
 	type Tx,
 } from "@earendil-works/pi-durable";
 import { arr, obj, opt, str } from "@earendil-works/pi-schema";
+import { needsYouUrl } from "./conversation.ts";
+import { type PushMessage, pushToOwner } from "./push.ts";
 
 /** One Needs you, as the owner sees it. */
 export type NeedsYouItem = {
@@ -160,14 +162,28 @@ export const NeedsYouWaiter = defineTask<WaiterInput, WaiterState, null>({
 		runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context),
 });
 
+/** The notification of a new Needs you: the decision, and a tap opens the app at its line. One per Needs you (its tag). */
+export const needsYouPush = (item: Pick<NeedsYouItem, "id" | "decision">): PushMessage => ({
+	title: "Otto needs you",
+	body: item.decision,
+	url: needsYouUrl(item.id),
+	tag: `needs-you:${item.id}`,
+	urgency: "high",
+});
+
 /** Where a Needs you is admitted: the Conversation it belongs to (a `Conversation`, or a task's or tool's handle). */
 type Admitter = { readonly id: ConversationId; admit(tx: Tx, draft: SubmissionDraft): Promise<SubmissionId> };
 
 export type RaiseNeedsYou = Pick<NeedsYouItem, "id" | "decision" | "options" | "reasoning"> & { askedAt: number };
 
 /**
- * Raise a Needs you in `tx`: its record, its line in the Conversation, and its waiter. Idempotent by `id`: a Needs you
- * already raised is left as it is. It admits, so it must come before the commit's own table writes, once per commit.
+ * Raise a Needs you in `tx`: its record, its line in the Conversation, its waiter, and a push to the owner's phones
+ * (`needsYouPush`). Idempotent by `id`: a Needs you already raised is left as it is and pushes nothing more. The
+ * push is asked for once per Needs you and delivered at least once: a send the push service took just before the
+ * process stopped is sent again on the next start (see `pushSendTask`). The phone shows that replay under the same
+ * tag, replacing the first notification while it is still shown; one the owner already tapped or dismissed shows
+ * again. The service worker can't drop it: every push must show a notification, or Safari revokes the subscription.
+ * It admits, so it must come before the commit's own table writes, once per commit.
  * Any caller can raise one, not only the model's `ask_owner` (the Second opinion, #12, will).
  */
 export async function raiseNeedsYou(tx: Tx, conversation: Admitter, ask: RaiseNeedsYou): Promise<NeedsYouItem> {
@@ -187,6 +203,8 @@ export async function raiseNeedsYou(tx: Tx, conversation: Admitter, ask: RaiseNe
 		{ id: ask.id, conversationId: conversation.id },
 		{ ownership: { kind: "conversation" }, conversationId: conversation.id, background: true },
 	);
+	// After the admission, as `pushToOwner` asks: one send task per kept subscription, none without one.
+	await pushToOwner(tx, needsYouPush(data));
 	const record: Record = {
 		...data,
 		askedAt: ask.askedAt,
