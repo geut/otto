@@ -6,7 +6,7 @@ import { createHost, type Link, memoryLinkPair, type WebSocketLike, webSocketLin
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { MemoryStorage } from "@earendil-works/pi-durable";
 import { Otto, toSayId } from "@otto/core";
-import { ECHO_MODEL, echoModels } from "@otto/core/testing";
+import { ECHO_MODEL, echoModels, type ScriptedToolCall } from "@otto/core/testing";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocketServer, type WebSocket as WsSocket } from "ws";
 import { ensureTuiNode } from "../src/tui/node.ts";
@@ -40,10 +40,10 @@ async function until<T>(read: () => T, check: (value: T) => boolean, ms = 10_000
 }
 
 /** Otto serving its Conversation in this process, and a dial that links to it over memory, counting open links. */
-async function ottoInMemory() {
+async function ottoInMemory(models: Parameters<typeof echoModels>[0] = { tokensPerSecond: 20 }) {
 	const otto = await Otto.open({
 		storage: new MemoryStorage(),
-		models: echoModels({ tokensPerSecond: 20 }),
+		models: echoModels(models),
 		model: ECHO_MODEL,
 		wakeHost: async () => {},
 	});
@@ -119,7 +119,79 @@ async function tuiClient(url: string, tokenFile: string) {
 	return view;
 }
 
+/** "unsure <topic>" makes the scripted model ask the owner about <topic>, with two options. */
+const ASK: ScriptedToolCall = {
+	line: /^unsure/,
+	tool: "ask_owner",
+	args: (line) => {
+		const topic = line.slice("unsure ".length);
+		return {
+			decision: `What to do about ${topic}?`,
+			options: [`Merge ${topic}`, `Wait on ${topic}`],
+			reasoning: `I lean to waiting on ${topic}: its tests are flaky.`,
+		};
+	},
+};
+
 describe("otto tui's served side", () => {
+	it("shows each Needs you and the open ones, keeps them while Otto can't be reached, and answers one", async () => {
+		const { otto, dial, reachable } = await ottoInMemory({ toolCalls: [ASK] });
+		const dataDir = mkdtempSync(join(tmpdir(), "otto-tui-"));
+		cleanup.push(() => rmSync(dataDir, { recursive: true, force: true }));
+		const server = await serveTui({ dataDir, dial, retryMinMs: 20, retryMaxMs: 100, onError: () => {} });
+		cleanup.push(() => server.close());
+		const view = await tuiClient(server.url, server.ownerTokenFile);
+		const lines = () => view.entries.value.map((line) => `${line.who}: ${line.text}`);
+		await until(
+			() => view.reach.value.state,
+			(state) => state === "up",
+		);
+		expect(view.needsYou.value).toEqual([]);
+		await view.say({ text: "unsure PR 7", waitForAnswer: true }, context);
+		const [item] = await until(
+			() => view.needsYou.value,
+			(items) => items.length === 1,
+		);
+		const id = item?.id ?? "";
+		expect(item).toEqual({
+			id,
+			decision: "What to do about PR 7?",
+			options: ["Merge PR 7", "Wait on PR 7"],
+			reasoning: "I lean to waiting on PR 7: its tests are flaky.",
+		});
+		const asked = [
+			`otto: [Needs you ${id}: "What to do about PR 7?"]`,
+			'1. "Merge PR 7"',
+			'2. "Wait on PR 7"',
+			`Otto's reasoning: "I lean to waiting on PR 7: its tests are flaky."`,
+			`Answer with /answer ${id} <option number or your own words>.`,
+		].join("\n");
+		await until(lines, (seen) => seen.includes(asked));
+
+		// Otto out of reach: the last known items stay, as the entries do.
+		reachable.stop();
+		await until(
+			() => view.reach.value.state,
+			(state) => state === "down",
+		);
+		expect(view.needsYou.value.map((open) => open.id)).toEqual([id]);
+		reachable.start();
+		await until(
+			() => view.reach.value.state,
+			(state) => state === "up",
+		);
+
+		// Answered from the TUI like any line: Otto carries on, the item leaves the open list, its line stays.
+		await view.say({ text: `/answer ${id} 2`, waitForAnswer: true }, context);
+		await until(lines, (seen) => seen.includes(`otto: Carrying on with Needs you ${id}: option 2, "Wait on PR 7"`));
+		await until(
+			() => view.needsYou.value,
+			(items) => items.length === 0,
+		);
+		expect(lines()).toContain(asked);
+		expect(await otto.needsYou()).toEqual([]);
+	});
+
 	it("re-exposes Otto's Conversation to the TUI, answers streaming, and links only while it runs", async () => {
 		const { otto, dial, links } = await ottoInMemory();
 		await otto.say({ sayId: toSayId("s1"), text: "before the tui" });
@@ -970,5 +1042,181 @@ describe("the TUI's screen", () => {
 
 	it("says when it is still connecting", () => {
 		expect(screen({ ...base, live: false }, { columns: 40, rows: 10 })[0]).toBe("Otto · connecting…");
+	});
+
+	const asked = (id: string, topic: string) => ({
+		id,
+		who: "otto" as const,
+		text: [
+			`[Needs you ${id}: "What to do about ${topic}?"]`,
+			`1. "Merge ${topic}"`,
+			`2. "Wait on ${topic}"`,
+			`Otto's reasoning: "I lean to waiting on ${topic}: its tests are flaky."`,
+			`Answer with /answer ${id} <option number or your own words>.`,
+		].join("\n"),
+	});
+	const open = (id: string, topic: string) => ({
+		id,
+		decision: `What to do about ${topic}?`,
+		options: [`Merge ${topic}`, `Wait on ${topic}`],
+		reasoning: `I lean to waiting on ${topic}: its tests are flaky.`,
+	});
+	const TITLE = "/show [id] · /answer <id> <n>";
+
+	it("shows the open Needs you items under the header, and none once answered", () => {
+		const entries = [{ id: "0", who: "owner" as const, text: "unsure PR 7" }, asked("1a2b3c4d", "PR 7")];
+		const lines = screen({ ...base, entries, needsYou: [open("1a2b3c4d", "PR 7")] }, { columns: 80, rows: 20 });
+		expect(lines).toEqual([
+			"Otto",
+			"",
+			`Needs you · 1 open · ${TITLE}`,
+			'  1a2b3c4d "What to do about PR 7?"',
+			"you  unsure PR 7",
+			'otto [Needs you 1a2b3c4d: "What to do about PR 7?"]',
+			'     1. "Merge PR 7"',
+			'     2. "Wait on PR 7"',
+			`     Otto's reasoning: "I lean to waiting on PR 7: its tests are flaky."`,
+			"     Answer with /answer 1a2b3c4d <option number or your own words>.",
+			"> ",
+		]);
+		// Answered: the section goes, the line stays in the Conversation.
+		expect(screen({ ...base, entries }, { columns: 80, rows: 20 })).toEqual([...lines.slice(0, 2), ...lines.slice(4)]);
+	});
+
+	it("keeps the open items in view as the Conversation scrolls, on a narrow short pane", () => {
+		const entries = Array.from({ length: 40 }, (_, i) => ({ id: String(i), who: "otto" as const, text: `line ${i}` }));
+		const ids = ["aaaaaaa1", "aaaaaaa2", "aaaaaaa3", "aaaaaaa4", "aaaaaaa5"];
+		const needsYou = ids.map((id) => open(id, `the very long ticket ${id}`));
+		const columns = 24;
+		const rows = 12;
+		const lines = screen({ ...base, entries, needsYou, input: "typing" }, { columns, rows });
+		expect(lines).toHaveLength(rows);
+		for (const line of lines) expect(line.length).toBeLessThanOrEqual(columns);
+		expect(lines.slice(0, 6)).toEqual([
+			"Otto",
+			"",
+			"Needs you · 5 open · /s…",
+			'  aaaaaaa1 "What to do …',
+			'  aaaaaaa2 "What to do …',
+			"  +3 more (/show)",
+		]);
+		// The newest lines fill what is left, the prompt last.
+		expect(lines.slice(6)).toEqual([
+			"otto line 35",
+			"otto line 36",
+			"otto line 37",
+			"otto line 38",
+			"otto line 39",
+			"> typing",
+		]);
+		// Not live while Otto can't be reached: the last known items, marked, under the outage header.
+		const down = screen(
+			{ ...base, reach: { state: "down", since: 0 }, entries, needsYou: needsYou.slice(0, 1) },
+			{ columns: 80, rows, time: () => "12:34:56" },
+		);
+		expect(down.slice(0, 4)).toEqual([
+			"Otto · Otto can't be reached since 12:34:56; trying again…",
+			"",
+			`Needs you · 1 open (not live) · ${TITLE}`,
+			'  aaaaaaa1 "What to do about the very long ticket aaaaaaa1?"',
+		]);
+		expect(down.at(-1)).toBe("> ");
+		// A pane with no room to spare still shows the header and the prompt.
+		const tiny = screen({ ...base, entries, needsYou }, { columns, rows: 3 });
+		expect(tiny).toEqual(["Otto", "", "> "]);
+	});
+
+	it("compacts the open items in a short pane, so Otto carrying on after an answer stays in view", () => {
+		const ids = ["aaaaaaa1", "aaaaaaa2", "aaaaaaa3", "aaaaaaa4"];
+		const entries = [
+			{ id: "1", who: "owner" as const, text: "/answer aaaaaaa1 2" },
+			{
+				id: "1:reply",
+				who: "otto" as const,
+				text: "Answered Needs you aaaaaaa1 with option 2. Otto carries on with it.",
+			},
+			{ id: "2", who: "otto" as const, text: "Carrying on with Needs you aaaaaaa1" },
+		];
+		// One of four answered: three still open, in an 80×7 pane.
+		const needsYou = ids.slice(1).map((id) => open(id, `PR ${id}`));
+		const lines = screen({ ...base, entries, needsYou }, { columns: 80, rows: 7 });
+		expect(lines).toEqual([
+			"Otto",
+			"",
+			`Needs you · 3 open · ${TITLE}`,
+			"  +3 more (/show)",
+			"otto Answered Needs you aaaaaaa1 with option 2. Otto carries on with it.",
+			"otto Carrying on with Needs you aaaaaaa1",
+			"> ",
+		]);
+		// Taller, the items show, and the Conversation keeps at least half the rows between the header and the prompt.
+		const taller = screen({ ...base, entries, needsYou }, { columns: 80, rows: 12 });
+		expect(taller.slice(2, 7)).toEqual([
+			`Needs you · 3 open · ${TITLE}`,
+			'  aaaaaaa2 "What to do about PR aaaaaaa2?"',
+			'  aaaaaaa3 "What to do about PR aaaaaaa3?"',
+			'  aaaaaaa4 "What to do about PR aaaaaaa4?"',
+			"you  /answer aaaaaaa1 2",
+		]);
+		expect(taller.slice(-3)).toEqual([
+			"otto Answered Needs you aaaaaaa1 with option 2. Otto carries on with it.",
+			"otto Carrying on with Needs you aaaaaaa1",
+			"> ",
+		]);
+	});
+
+	it("shows every open item in full with `/show`, a page at a time, wherever its line is in the Conversation", () => {
+		const entries = Array.from({ length: 40 }, (_, i) => ({ id: String(i), who: "otto" as const, text: `line ${i}` }));
+		const needsYou = ["aaaaaaa1", "aaaaaaa2", "aaaaaaa3"].map((id) => open(id, `PR ${id}`));
+		const full = (id: string) => [
+			`otto [Needs you ${id}: "What to do about PR ${id}?"]`,
+			`     1. "Merge PR ${id}"`,
+			`     2. "Wait on PR ${id}"`,
+			`     Otto's reasoning: "I lean to waiting on PR ${id}: its tests are flaky."`,
+			`     Answer with /answer ${id} <option number or your own words>.`,
+		];
+		const options = { columns: 80, rows: 24 };
+		const shown = (show: { id?: string; page: number }) =>
+			screen({ ...base, entries, needsYou, show }, options).slice(6, -1);
+		// All of them, over pages of the Conversation's rows (17 here, less the row saying where it is).
+		const all = [...full("aaaaaaa1"), "", ...full("aaaaaaa2"), "", ...full("aaaaaaa3")];
+		expect(shown({ page: 0 })).toEqual([...all.slice(0, 16), "Page 1 of 2 · Enter for more"]);
+		expect(shown({ page: 1 })).toEqual([...all.slice(16), "Page 2 of 2 · Enter goes back"]);
+		// Past the last page, the Conversation again.
+		expect(shown({ page: 2 }).at(-1)).toBe("otto line 39");
+		// One by its ID; an ID no longer open says so.
+		expect(shown({ id: "aaaaaaa2", page: 0 })).toEqual([...full("aaaaaaa2"), "Enter goes back"]);
+		expect(shown({ id: "gone", page: 0 })).toEqual(["Needs you gone isn't open.", "Enter goes back"]);
+	});
+
+	it("opens `/show` from the prompt, turns its pages with Enter, and leaves it when a line is said", () => {
+		const said: string[] = [];
+		const prompt = createPrompt(
+			async (text) => void said.push(text),
+			() => {},
+			() => {},
+		);
+		prompt.onInput("/show\r");
+		expect(prompt.state.show).toEqual({ page: 0 });
+		prompt.onInput("\r");
+		expect(prompt.state.show).toEqual({ page: 1 });
+		prompt.onInput("/show 1a2b3c4d\r");
+		expect(prompt.state.show).toEqual({ id: "1a2b3c4d", page: 0 });
+		prompt.onInput("/answer 1a2b3c4d 2\r");
+		expect(prompt.state.show).toBeUndefined();
+		expect(said).toEqual(["/answer 1a2b3c4d 2"]);
+	});
+
+	it("keeps a Needs you's headline in view when its line is cut at the top", () => {
+		const entries = [asked("1a2b3c4d", "PR 7")];
+		const lines = screen({ ...base, entries }, { columns: 80, rows: 6 });
+		expect(lines).toEqual([
+			"Otto",
+			"",
+			'otto [Needs you 1a2b3c4d: "What to do about PR 7?"]',
+			`     Otto's reasoning: "I lean to waiting on PR 7: its tests are flaky."`,
+			"     Answer with /answer 1a2b3c4d <option number or your own words>.",
+			"> ",
+		]);
 	});
 });

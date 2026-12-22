@@ -5,14 +5,20 @@ import { defineFacet, OttoView } from "@otto/factory-bridge/v1";
 import { otto } from "@otto/factory-bridge/v1/server";
 
 export default defineFacet((host) => {
-	host.serve(OttoView, (_params, _principal, self) => {
-		const view = self.follow(otto.view);
-		return {
-			entries: self.derive([view], ([v]) => v.entries),
-			answering: self.derive([view], ([v]) => v.answering),
-			answer: self.derive([view], ([v]) => v.answer),
-			reach: self.derive([view], ([v]) => v.reach),
-			say: ({ text, waitForAnswer }, ctx) => otto.say(text, waitForAnswer ?? false, ctx),
-		};
-	});
+	host.serve(
+		OttoView,
+		(_params, _principal, self) => {
+			const view = self.follow(otto.view);
+			return {
+				entries: self.derive([view], ([v]) => v.entries),
+				answering: self.derive([view], ([v]) => v.answering),
+				answer: self.derive([view], ([v]) => v.answer),
+				needsYou: self.derive([view], ([v]) => v.needsYou),
+				reach: self.derive([view], ([v]) => v.reach),
+				say: ({ text, waitForAnswer }, ctx) => otto.say(text, waitForAnswer ?? false, ctx),
+			};
+			// A TUI bundle built before `needsYou` still binds: an added member needs no mapping.
+		},
+		{ accepts: { 1: {} } },
+	);
 });

@@ -1,0 +1,667 @@
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createHost, type Host, memoryLinkPair, type Reference } from "@earendil-works/chord";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import {
+	createRegistry,
+	type EntryRecord,
+	Harness,
+	MemoryStorage,
+	ROOT_CONVERSATION_ID,
+	type Storage,
+	type Wake,
+} from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { Conversation, type OttoPrincipal } from "../src/conversation.ts";
+import { NEEDS_YOU_ENTRY, NEEDS_YOU_RESUME_ENTRY, needsYouOf, readAnswer, resumePrompt } from "../src/needs-you.ts";
+import { Otto, type OttoOptions } from "../src/otto.ts";
+import { type JudgmentEvent, toSayId } from "../src/protocol.ts";
+import { ECHO_MODEL, echoModels, type ScriptedToolCall } from "../src/testing.ts";
+
+const context = BACKGROUND_CONTEXT;
+const cleanup: Array<() => Promise<void>> = [];
+afterEach(async () => {
+	for (const close of cleanup.splice(0).reverse()) await close();
+});
+
+/** "unsure <topic>" makes the model ask the owner about <topic>, with two options. */
+const ASK: ScriptedToolCall = {
+	line: /^unsure/,
+	tool: "ask_owner",
+	args: (line) => {
+		const topic = line.slice("unsure ".length);
+		return {
+			decision: `What to do about ${topic}?`,
+			options: [`Merge ${topic}`, `Wait on ${topic}`],
+			reasoning: `I lean to waiting on ${topic}: its tests are flaky.`,
+		};
+	},
+};
+
+async function openOtto(options: Partial<OttoOptions> = {}) {
+	const errors: unknown[] = [];
+	const otto = await Otto.open({
+		storage: new MemoryStorage(),
+		models: echoModels({ toolCalls: [ASK] }),
+		model: ECHO_MODEL,
+		wakeHost: async () => {},
+		...options,
+	});
+	let closed = false;
+	const close = async () => {
+		if (closed) return;
+		closed = true;
+		await otto.close();
+	};
+	cleanup.push(close);
+	const server = await otto.serveConversation({ onError: (error) => errors.push(error) });
+	cleanup.push(() => server.close(context));
+	const client: Host<OttoPrincipal> = createHost<OttoPrincipal>({ onError: (error) => errors.push(error) });
+	await client.load([], context);
+	cleanup.push(() => client.close(context));
+	const [near, far] = memoryLinkPair();
+	server.accept(far, { principal: { kind: "owner" } }, context);
+	client.connect(near, { principal: { kind: "otto" } }, context);
+	const conversation = await client.get(Conversation, {}, context);
+	cleanup.push(async () => conversation.release());
+	return { otto, conversation, close };
+}
+
+const texts = (conversation: Reference<typeof Conversation>) =>
+	conversation.entries.value.map((line) => `${line.who}: ${line.text}`);
+
+const until = <T>(read: () => T, check: (value: T) => boolean) =>
+	vi.waitFor(
+		() => {
+			const value = read();
+			if (!check(value)) throw new Error(`not yet: ${JSON.stringify(value)}`);
+			return value;
+		},
+		{ timeout: 5_000, interval: 10 },
+	);
+
+const say = async (otto: Otto, sayId: string, text: string) => {
+	const outcome = await otto.say({ sayId: toSayId(sayId), text });
+	if (outcome.kind !== "answer") throw new Error(`unanswered: ${JSON.stringify(outcome)}`);
+	return outcome.text;
+};
+
+const sqliteFile = () => join(mkdtempSync(join(tmpdir(), "otto-needs-")), "otto.sqlite");
+
+/** Every entry of the root Conversation, read by a Harness of its own on the closed Otto's file. */
+async function recordedEntries(file: string): Promise<EntryRecord[]> {
+	const harness = await Harness.open(
+		(await openNodeSqliteStorage(file)) as Storage,
+		{ models: echoModels(), registry: createRegistry() },
+		context,
+	);
+	try {
+		const root = await harness.conversation(ROOT_CONVERSATION_ID, context);
+		if (root === undefined) return [];
+		return [...(await root.entries({ order: "ascending" }, 1_000, undefined, context)).items];
+	} finally {
+		await harness.close(context);
+	}
+}
+
+const KEY = "geut-otto-11-3e389142";
+const judgment = (revision: number): JudgmentEvent => ({
+	revision,
+	ticket: KEY,
+	kind: "question",
+	data: {
+		ticket: {
+			key: KEY,
+			displayRef: "geut/otto#11",
+			title: "Needs you",
+			stage: "work",
+			status: "waiting_for_user",
+			statusReason: "The agent asked a question.",
+			needsUser: true,
+			progress: { done: 0, total: 3, current: null },
+			updatedAt: "2026-12-21T09:30:00.000Z",
+		},
+		attention: [{ kind: "agent_question", status: "open", question: "Which storage?" }],
+		runs: [],
+		moreRuns: false,
+		newerRuns: false,
+	},
+	readAt: Date.now(),
+});
+
+const carryingOn = (id: string, answer: string) => `otto: Carrying on with Needs you ${id}: ${answer}`;
+
+describe("a Needs you", () => {
+	it("is put in the Conversation with the decision, options and reasoning, and the run ends without waiting", async () => {
+		const file = sqliteFile();
+		const { otto, close } = await openOtto({ storage: await openNodeSqliteStorage(file) });
+		const answer = await say(otto, "s1", "unsure PR 7");
+		expect(answer).toMatch(/^ask_owner answered: Asked the owner: Needs you [0-9a-f]{8} /);
+		const [item] = await otto.needsYou();
+		expect(item).toMatchObject({
+			decision: "What to do about PR 7?",
+			options: ["Merge PR 7", "Wait on PR 7"],
+			reasoning: "I lean to waiting on PR 7: its tests are flaky.",
+		});
+		// Waiting holds no process and no alarm.
+		expect(otto.wake()).toEqual({ active: false });
+		await close();
+		const entries = await recordedEntries(file);
+		const shown = entries.flatMap((entry) => {
+			const data = needsYouOf(entry);
+			return data === undefined ? [] : [data];
+		});
+		expect(shown).toEqual([
+			{ id: item?.id, decision: item?.decision, options: item?.options, reasoning: item?.reasoning },
+		]);
+		// Written, not said to the model: it starts no run.
+		expect(entries.find((entry) => entry.kind === NEEDS_YOU_ENTRY)?.model).toBeUndefined();
+	});
+
+	it("leaves the Conversation free: a new line is answered and a judgment event runs while it is open", async () => {
+		const { otto, conversation } = await openOtto();
+		await say(otto, "s1", "unsure PR 7");
+		expect(await say(otto, "s2", "hello")).toBe('heard "hello" (line 2)');
+		await otto.judge(judgment(1));
+		await until(
+			() => texts(conversation),
+			(lines) =>
+				lines.at(-1) ===
+				'otto: [Ticket geut/otto#11 an agent asks a question: "Which storage?".]\nSuggestion: look into geut/otto#11 (question) and answer it.',
+		);
+		expect(await otto.needsYou()).toHaveLength(1);
+	});
+
+	it("resumes the work with the option the owner picks by number", async () => {
+		const file = sqliteFile();
+		const { otto, conversation, close } = await openOtto({ storage: await openNodeSqliteStorage(file) });
+		await say(otto, "s1", "unsure PR 7");
+		const [item] = await otto.needsYou();
+		const id = item?.id ?? "";
+		expect(await otto.answer(id, "2")).toMatchObject({
+			result: "answered",
+			answer: { option: 2, text: "Wait on PR 7" },
+		});
+		await until(
+			() => texts(conversation),
+			(lines) => lines.at(-1) === carryingOn(id, 'option 2, "Wait on PR 7"'),
+		);
+		expect(await otto.needsYou()).toEqual([]);
+		await close();
+		// The resume's input carries the decision, the options, the reasoning and the answer.
+		const resume = (await recordedEntries(file)).find((entry) => entry.kind === NEEDS_YOU_RESUME_ENTRY);
+		const told = resume?.model?.[0];
+		const content = told?.role === "user" ? told.content : undefined;
+		expect(content).toBe(
+			resumePrompt({
+				id,
+				decision: "What to do about PR 7?",
+				options: ["Merge PR 7", "Wait on PR 7"],
+				reasoning: "I lean to waiting on PR 7: its tests are flaky.",
+				answer: { option: 2, text: "Wait on PR 7" },
+			}),
+		);
+		expect(content).toContain('Decision: "What to do about PR 7?"');
+		expect(content).toContain('1. "Merge PR 7"');
+		expect(content).toContain('Otto\'s reasoning then: "I lean to waiting on PR 7: its tests are flaky."');
+	});
+
+	it("resumes the work with the owner's own words", async () => {
+		const { otto, conversation } = await openOtto();
+		await say(otto, "s1", "unsure PR 7");
+		const id = (await otto.needsYou())[0]?.id ?? "";
+		expect(await otto.answer(id, "  Ask Ana first  ")).toMatchObject({
+			result: "answered",
+			answer: { text: "Ask Ana first" },
+		});
+		await until(
+			() => texts(conversation),
+			(lines) => lines.at(-1) === carryingOn(id, '"Ask Ana first"'),
+		);
+	});
+
+	it("is answered after Otto is closed and opened again on the same storage", async () => {
+		const file = sqliteFile();
+		const first = await openOtto({ storage: await openNodeSqliteStorage(file) });
+		await say(first.otto, "s1", "unsure PR 7");
+		const id = (await first.otto.needsYou())[0]?.id ?? "";
+		await first.close();
+
+		const { otto, conversation } = await openOtto({ storage: await openNodeSqliteStorage(file) });
+		expect((await otto.needsYou()).map((item) => item.id)).toEqual([id]);
+		expect(otto.wake()).toEqual({ active: false });
+		expect(await otto.answer(id, "1")).toMatchObject({ result: "answered" });
+		await until(
+			() => texts(conversation),
+			(lines) => lines.at(-1) === carryingOn(id, 'option 1, "Merge PR 7"'),
+		);
+	});
+
+	it("keeps several open at once, oldest first, each answered and resumed on its own", async () => {
+		const { otto, conversation } = await openOtto();
+		await say(otto, "s1", "unsure PR 7");
+		await say(otto, "s2", "unsure PR 8");
+		const open = await otto.needsYou();
+		expect(open.map((item) => item.decision)).toEqual(["What to do about PR 7?", "What to do about PR 8?"]);
+		const [seven, eight] = open.map((item) => item.id);
+		await otto.answer(eight ?? "", "1");
+		await until(
+			() => texts(conversation),
+			(lines) => lines.at(-1) === carryingOn(eight ?? "", 'option 1, "Merge PR 8"'),
+		);
+		expect((await otto.needsYou()).map((item) => item.id)).toEqual([seven]);
+		await otto.answer(seven ?? "", "2");
+		await until(
+			() => texts(conversation),
+			(lines) => lines.at(-1) === carryingOn(seven ?? "", 'option 2, "Wait on PR 7"'),
+		);
+		expect(await otto.needsYou()).toEqual([]);
+	});
+
+	it("resumes once when answered twice, and reports unknown IDs and options out of range", async () => {
+		const calls = { count: 0 };
+		const { otto, conversation } = await openOtto({ models: echoModels({ toolCalls: [ASK], calls }) });
+		await say(otto, "s1", "unsure PR 7");
+		const id = (await otto.needsYou())[0]?.id ?? "";
+		expect(await otto.answer("nope", "1")).toEqual({ result: "not_found" });
+		expect(await otto.answer(id, "3")).toMatchObject({ result: "invalid" });
+		expect(await otto.answer(id, "0")).toMatchObject({ result: "invalid" });
+		expect(await otto.answer(id, "-1")).toMatchObject({ result: "invalid" });
+		expect(await otto.answer(id, "   ")).toMatchObject({ result: "invalid" });
+		// Still open after the invalid answers.
+		expect(await otto.needsYou()).toHaveLength(1);
+		expect(await otto.answer(id, "1")).toMatchObject({ result: "answered" });
+		expect(await otto.answer(id, "2")).toMatchObject({ result: "already_answered" });
+		await until(
+			() => texts(conversation),
+			(lines) => lines.at(-1) === carryingOn(id, 'option 1, "Merge PR 7"'),
+		);
+		const before = calls.count;
+		expect(await otto.answer(id, "Something else")).toMatchObject({ result: "already_answered" });
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		expect(calls.count).toBe(before);
+		expect(texts(conversation).filter((line) => line.startsWith("otto: Carrying on"))).toHaveLength(1);
+	});
+
+	it("leaves the host's wake-up alone for an answer that starts nothing", async () => {
+		const wakes: Wake[] = [];
+		const { otto, conversation } = await openOtto({ wakeHost: async (wake) => void wakes.push(wake) });
+		await say(otto, "s1", "unsure PR 7");
+		const id = (await otto.needsYou())[0]?.id ?? "";
+		expect(otto.wake()).toEqual({ active: false });
+		wakes.length = 0;
+		for (const [to, answer] of [
+			["nope", "1"],
+			[id, "3"],
+			[id, "-1"],
+			[id, " "],
+		] as const) {
+			expect((await otto.answer(to, answer)).result).toMatch(/^(not_found|invalid)$/);
+		}
+		expect(wakes).toEqual([]);
+		// A good answer arms the host first.
+		expect(await otto.answer(id, "1")).toMatchObject({ result: "answered" });
+		expect(wakes[0]?.active).toBe(true);
+		await until(
+			() => texts(conversation),
+			(lines) => lines.at(-1) === carryingOn(id, 'option 1, "Merge PR 7"'),
+		);
+		await vi.waitFor(() => expect(otto.wake()).toEqual({ active: false }));
+		wakes.length = 0;
+		expect(await otto.answer(id, "2")).toMatchObject({ result: "already_answered" });
+		expect(wakes).toEqual([]);
+	});
+
+	it("never sets back the host's wake-up that another answer armed and hasn't committed yet", async () => {
+		const wakes: Wake[] = [];
+		// Active wake-ups wait on these, in turn, once recorded: the test holds a caller between its arming and its commit.
+		const holds: Array<Promise<void>> = [];
+		const wakeHost = async (wake: Wake) => {
+			wakes.push(wake);
+			if (wake.active) await holds.shift();
+		};
+		const { otto, conversation } = await openOtto({ wakeHost });
+		await say(otto, "s1", "unsure PR 7");
+		await say(otto, "s2", "unsure PR 8");
+		const [seven, eight] = (await otto.needsYou()).map((item) => item.id ?? "");
+		const held = () => {
+			let release = () => {};
+			holds.push(new Promise<void>((resolve) => (release = resolve)));
+			return () => release();
+		};
+		const armed = (count: number) => vi.waitFor(() => expect(wakes.filter((wake) => wake.active)).toHaveLength(count));
+		wakes.length = 0;
+		// A duplicate passes its check before the winning answer commits, and waits there.
+		const releaseDuplicate = held();
+		const duplicate = otto.answer(seven ?? "", "2");
+		await armed(1);
+		expect(await otto.answer(seven ?? "", "1")).toMatchObject({ result: "answered" });
+		await until(
+			() => texts(conversation),
+			(lines) => lines.at(-1) === carryingOn(seven ?? "", 'option 1, "Merge PR 7"'),
+		);
+		await vi.waitFor(() => expect(otto.wake()).toEqual({ active: false }));
+		// The answer to PR 8 arms the host and waits before its signal is committed.
+		const releaseEight = held();
+		const answering = otto.answer(eight ?? "", "2");
+		const before = wakes.filter((wake) => wake.active).length;
+		await armed(before + 1);
+		const armedAt = wakes.length;
+		// The duplicate ends with nothing started: it must not set the host's wake-up back while PR 8 is in flight.
+		releaseDuplicate();
+		expect(await duplicate).toMatchObject({ result: "already_answered" });
+		expect(wakes.slice(armedAt)).toEqual([]);
+		releaseEight();
+		expect(await answering).toMatchObject({ result: "answered" });
+		await until(
+			() => texts(conversation),
+			(lines) => lines.at(-1) === carryingOn(eight ?? "", 'option 2, "Wait on PR 8"'),
+		);
+	});
+
+	it("keeps the host armed when a run goes idle while an answer waits before its signal", async () => {
+		const wakes: Wake[] = [];
+		// Once set, the next active wake-up the host gets waits here: the answer's own arming, held before its signal.
+		let gate: Promise<void> | undefined;
+		const wakeHost = async (wake: Wake) => {
+			wakes.push(wake);
+			if (wake.active && gate !== undefined) {
+				const held = gate;
+				gate = undefined;
+				await held;
+			}
+		};
+		const { otto, conversation } = await openOtto({
+			models: echoModels({ toolCalls: [ASK], slowMs: 300 }),
+			wakeHost,
+		});
+		await say(otto, "s1", "unsure PR 7");
+		const id = (await otto.needsYou())[0]?.id ?? "";
+		// A run is going.
+		const running = say(otto, "s2", "slow hello");
+		await until(
+			() => conversation.answering.value,
+			(answering) => answering,
+		);
+		let release = () => {};
+		gate = new Promise<void>((resolve) => (release = resolve));
+		const answering = otto.answer(id, "1");
+		await vi.waitFor(() => expect(gate).toBeUndefined());
+		const armedAt = wakes.length;
+		// The run ends and the Harness goes idle, while the answer waits before its signal is committed.
+		expect(await running).toBe('heard "slow hello" (line 2)');
+		await vi.waitFor(() => expect(otto.wake()).toEqual({ active: false }));
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		expect(wakes.slice(armedAt).filter((wake) => !wake.active)).toEqual([]);
+		release();
+		expect(await answering).toMatchObject({ result: "answered" });
+		await until(
+			() => texts(conversation),
+			(lines) => lines.at(-1) === carryingOn(id, 'option 1, "Merge PR 7"'),
+		);
+		// Once nothing is in flight and the resume is done, the host is told the Harness is idle.
+		await vi.waitFor(() => expect(wakes.at(-1)).toEqual({ active: false }));
+	});
+
+	it("resumes even past today's budget", async () => {
+		const { otto, conversation } = await openOtto({ dailyBudgetTokens: 1 });
+		await say(otto, "s1", "unsure PR 7");
+		expect(await otto.mayWorkUnprompted()).toBe(false);
+		const id = (await otto.needsYou())[0]?.id ?? "";
+		expect(await otto.answer(id, "2")).toMatchObject({ result: "answered" });
+		await until(
+			() => texts(conversation),
+			(lines) => lines.at(-1) === carryingOn(id, 'option 2, "Wait on PR 7"'),
+		);
+	});
+});
+
+describe("a Needs you's answer", () => {
+	it("is an option's number, or the owner's own words", () => {
+		const options = ["Merge", "Wait"];
+		expect(readAnswer("1", options)).toEqual({ option: 1, text: "Merge" });
+		expect(readAnswer(" 2 ", options)).toEqual({ option: 2, text: "Wait" });
+		expect(readAnswer("3", options)).toBeUndefined();
+		expect(readAnswer("0", options)).toBeUndefined();
+		expect(readAnswer("-1", options)).toBeUndefined();
+		expect(readAnswer("+2", options)).toEqual({ option: 2, text: "Wait" });
+		expect(readAnswer("", options)).toBeUndefined();
+		expect(readAnswer("merge it, 2 reviewers agree", options)).toEqual({ text: "merge it, 2 reviewers agree" });
+	});
+});
+
+describe("the owner's /needs and /answer", () => {
+	const ID = /Needs you ([0-9a-f]{8}) /;
+	const idOf = (reply: string) => ID.exec(reply)?.[1] ?? "";
+
+	it("lists the open items with their IDs, decisions and numbered options, without the model", async () => {
+		const calls = { count: 0 };
+		const { otto, conversation } = await openOtto({ models: echoModels({ toolCalls: [ASK], calls }) });
+		expect(await say(otto, "n0", "/needs")).toBe("No Needs you is open.");
+		const seven = idOf(await say(otto, "s1", "unsure PR 7"));
+		const eight = idOf(await say(otto, "s2", "unsure PR 8"));
+		const before = calls.count;
+		expect(await say(otto, "n1", "/needs")).toBe(
+			[
+				"2 Needs you items are open:",
+				`${seven}: "What to do about PR 7?"`,
+				'  1. "Merge PR 7"',
+				'  2. "Wait on PR 7"',
+				`${eight}: "What to do about PR 8?"`,
+				'  1. "Merge PR 8"',
+				'  2. "Wait on PR 8"',
+				"Answer one with /answer <id> <option number or your own words>.",
+			].join("\n"),
+		);
+		expect(calls.count).toBe(before);
+		// The line and Otto's reply show in the Conversation.
+		await until(
+			() => texts(conversation),
+			(lines) =>
+				lines.at(-2) === "owner: /needs" && (lines.at(-1) ?? "").startsWith("otto: 2 Needs you items are open:"),
+		);
+		expect(await say(otto, "n2", "/needs please")).toMatch(/^Usage: \/needs lists/);
+	});
+
+	it("answers one by option number through `say`, and Otto carries on with it", async () => {
+		const { otto, conversation } = await openOtto();
+		const id = idOf(await say(otto, "s1", "unsure PR 7"));
+		expect(await say(otto, "a1", `/answer ${id} 2`)).toBe(
+			`Answered Needs you ${id} with option 2, "Wait on PR 7". Otto carries on with it.`,
+		);
+		await until(
+			() => texts(conversation),
+			(lines) => lines.at(-1) === carryingOn(id, 'option 2, "Wait on PR 7"'),
+		);
+		expect(texts(conversation).slice(-3)).toEqual([
+			`owner: /answer ${id} 2`,
+			`otto: Answered Needs you ${id} with option 2, "Wait on PR 7". Otto carries on with it.`,
+			carryingOn(id, 'option 2, "Wait on PR 7"'),
+		]);
+		expect(await say(otto, "n1", "/needs")).toBe("No Needs you is open.");
+	});
+
+	it("answers one in the owner's own words over Chord", async () => {
+		const { otto, conversation } = await openOtto();
+		const id = idOf(await say(otto, "s1", "unsure PR 7"));
+		await conversation.say({ text: `/answer ${id}   ask Ana, she knows` }, context);
+		await until(
+			() => texts(conversation),
+			(lines) => lines.at(-1) === carryingOn(id, '"ask Ana, she knows"'),
+		);
+		expect(texts(conversation)).toContain(
+			`otto: Answered Needs you ${id} in your own words, "ask Ana, she knows". Otto carries on with it.`,
+		);
+	});
+
+	it("says what was recorded for a repeated, unknown, out of range or malformed answer", async () => {
+		const { otto } = await openOtto();
+		const id = idOf(await say(otto, "s1", "unsure PR 7"));
+		expect(await say(otto, "a0", "/answer nope 1")).toBe('No Needs you "nope". /needs lists the open ones.');
+		expect(await say(otto, "a1", `/answer ${id} 3`)).toBe(
+			`Usage: /answer <id> <option number or your own words>. Needs you ${id} has options 1 to 2; it is still open.`,
+		);
+		expect(await say(otto, "a2", `/answer ${id}`)).toMatch(/^Usage: \/answer <id> /);
+		expect(await say(otto, "a3", "/answer")).toMatch(/^Usage: \/answer <id> /);
+		expect(await say(otto, "a4", `/answer ${id} 1`)).toMatch(/^Answered Needs you /);
+		expect(await say(otto, "a5", `/answer ${id} 2`)).toBe(
+			`Needs you ${id} was already answered: this answer changes nothing.`,
+		);
+	});
+
+	it("gives the same reply to the same say again and resumes the work once", async () => {
+		const calls = { count: 0 };
+		const { otto, conversation } = await openOtto({ models: echoModels({ toolCalls: [ASK], calls }) });
+		const id = idOf(await say(otto, "s1", "unsure PR 7"));
+		const reply = await say(otto, "a1", `/answer ${id} 1`);
+		await until(
+			() => texts(conversation),
+			(lines) => lines.at(-1) === carryingOn(id, 'option 1, "Merge PR 7"'),
+		);
+		const before = calls.count;
+		expect(await say(otto, "a1", `/answer ${id} 1`)).toBe(reply);
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		expect(calls.count).toBe(before);
+		expect(texts(conversation).filter((line) => line.startsWith("otto: Carrying on"))).toHaveLength(1);
+		expect(texts(conversation).filter((line) => line === `owner: /answer ${id} 1`)).toHaveLength(1);
+	});
+
+	it("arms the host before the answer wakes the waiter, and leaves it alone for /needs", async () => {
+		const wakes: Wake[] = [];
+		const { otto, conversation } = await openOtto({ wakeHost: async (wake) => void wakes.push(wake) });
+		const id = idOf(await say(otto, "s1", "unsure PR 7"));
+		await vi.waitFor(() => expect(otto.wake()).toEqual({ active: false }));
+		wakes.length = 0;
+		await say(otto, "n1", "/needs");
+		await say(otto, "a0", `/answer ${id} 9`);
+		expect(wakes).toEqual([]);
+		await say(otto, "a1", `/answer ${id} 1`);
+		expect(wakes[0]?.active).toBe(true);
+		await until(
+			() => texts(conversation),
+			(lines) => lines.at(-1) === carryingOn(id, 'option 1, "Merge PR 7"'),
+		);
+	});
+
+	it("lists and answers after Otto is closed and opened again", async () => {
+		const file = sqliteFile();
+		const first = await openOtto({ storage: await openNodeSqliteStorage(file) });
+		const id = idOf(await say(first.otto, "s1", "unsure PR 7"));
+		await first.close();
+
+		const { otto, conversation } = await openOtto({ storage: await openNodeSqliteStorage(file) });
+		expect(await say(otto, "n1", "/needs")).toContain(`${id}: "What to do about PR 7?"`);
+		await say(otto, "a1", `/answer ${id} 2`);
+		await until(
+			() => texts(conversation),
+			(lines) => lines.at(-1) === carryingOn(id, 'option 2, "Wait on PR 7"'),
+		);
+	});
+
+	it("keeps the host armed when the process stops between storing the answer and delivering it", async () => {
+		const file = sqliteFile();
+		const wakes: Wake[] = [];
+		let armings = 0;
+		let failAt = Number.POSITIVE_INFINITY;
+		const first = await openOtto({
+			storage: await openNodeSqliteStorage(file),
+			wakeHost: async (wake) => {
+				wakes.push(wake);
+				if (wake.active && ++armings === failAt) throw new Error("the process stops here");
+			},
+		});
+		const id = idOf(await say(first.otto, "s1", "unsure PR 7"));
+		await vi.waitFor(() => expect(first.otto.wake()).toEqual({ active: false }));
+		// The arming before the reply's commit goes through; the one before the delivery stops the process.
+		failAt = armings + 2;
+		wakes.length = 0;
+		await expect(first.otto.say({ sayId: toSayId("a1"), text: `/answer ${id} 2` })).rejects.toThrow(/stops here/);
+		// Armed before the answer was stored, and never set back: the host's wake-up brings the object back.
+		expect(wakes[0]?.active).toBe(true);
+		expect(wakes.at(-1)?.active).toBe(true);
+		expect(await first.otto.needsYou()).toEqual([]);
+		await first.close();
+
+		// The host's wake-up fires on a new process: it delivers the answer, without the say coming again.
+		const { otto, conversation } = await openOtto({ storage: await openNodeSqliteStorage(file) });
+		await otto.resume();
+		await until(
+			() => texts(conversation),
+			(lines) => lines.at(-1) === carryingOn(id, 'option 2, "Wait on PR 7"'),
+		);
+		// The bridge sends the say again: the same reply, and no second resume.
+		expect(await say(otto, "a1", `/answer ${id} 2`)).toMatch(/^Answered Needs you /);
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		expect(texts(conversation).filter((line) => line.startsWith("otto: Carrying on"))).toHaveLength(1);
+	});
+
+	it("posts the budget notice when the resumed work crosses today's budget", async () => {
+		const { otto, conversation } = await openOtto();
+		const id = idOf(await say(otto, "s1", "unsure PR 7"));
+		const spent = Number(/has spent ([\d,]+) tokens?/.exec(await say(otto, "b1", "/budget"))?.[1]?.replaceAll(",", ""));
+		await say(otto, "b2", `/budget ${spent + 1}`);
+		expect(await otto.mayWorkUnprompted()).toBe(true);
+		await say(otto, "a1", `/answer ${id} 1`);
+		await until(
+			() => texts(conversation),
+			(lines) => lines.some((line) => line.startsWith("otto: Otto reached today's budget")),
+		);
+		expect(await otto.mayWorkUnprompted()).toBe(false);
+	});
+
+	it("keeps the host armed while a reopened Otto delivers a stored answer", async () => {
+		const file = sqliteFile();
+		let failAt = Number.POSITIVE_INFINITY;
+		let armings = 0;
+		const first = await openOtto({
+			storage: await openNodeSqliteStorage(file),
+			wakeHost: async (wake) => {
+				if (wake.active && ++armings === failAt) throw new Error("the process stops here");
+			},
+		});
+		const id = idOf(await say(first.otto, "s1", "unsure PR 7"));
+		await vi.waitFor(() => expect(first.otto.wake()).toEqual({ active: false }));
+		failAt = armings + 2;
+		await expect(first.otto.say({ sayId: toSayId("a1"), text: `/answer ${id} 2` })).rejects.toThrow(/stops here/);
+		await first.close();
+
+		// Each wake-up the host gets on reopening, with how many times the model had started by then.
+		const calls = { count: 0 };
+		const wakes: Array<{ wake: Wake; calls: number }> = [];
+		const { conversation } = await openOtto({
+			storage: await openNodeSqliteStorage(file),
+			models: echoModels({ toolCalls: [ASK], calls }),
+			wakeHost: async (wake) => void wakes.push({ wake, calls: calls.count }),
+		});
+		await until(
+			() => texts(conversation),
+			(lines) => lines.at(-1) === carryingOn(id, 'option 2, "Wait on PR 7"'),
+		);
+		await vi.waitFor(() => expect(wakes.at(-1)?.wake).toEqual({ active: false }));
+		// Never idle before the resumed run started: a recovery wake-up is never replaced while Otto starts.
+		expect(wakes.filter(({ wake, calls }) => !wake.active && calls === 0)).toEqual([]);
+	});
+
+	it("checks the budget after a resumed run whose answer a stopped process delivered", async () => {
+		const file = sqliteFile();
+		const first = await openOtto({ storage: await openNodeSqliteStorage(file) });
+		const id = idOf(await say(first.otto, "s1", "unsure PR 7"));
+		const spent = Number(
+			/has spent ([\d,]+) tokens?/.exec(await say(first.otto, "b1", "/budget"))?.[1]?.replaceAll(",", ""),
+		);
+		await say(first.otto, "b2", `/budget ${spent + 1}`);
+		// Delivered, and the process stops before the resumed run is answered.
+		await say(first.otto, "a1", `/answer ${id} 1`);
+		await first.close();
+
+		const { otto, conversation } = await openOtto({ storage: await openNodeSqliteStorage(file) });
+		await until(
+			() => texts(conversation),
+			(lines) => lines.some((line) => line.startsWith("otto: Otto reached today's budget")),
+		);
+		expect(texts(conversation)).toContain(carryingOn(id, 'option 1, "Merge PR 7"'));
+		expect(await otto.mayWorkUnprompted()).toBe(false);
+	});
+});

@@ -45,6 +45,7 @@ export class OttoLink implements OttoSide {
 			entries: [],
 			answering: false,
 			answer: "",
+			needsYou: [],
 			reach: { state: "connecting", since: this.#options.now() },
 		};
 	}
@@ -73,6 +74,7 @@ export class OttoLink implements OttoSide {
 		this.#follow(conversation.entries, (entries) => this.#set({ entries }));
 		this.#follow(conversation.answering, (answering) => this.#set({ answering }));
 		this.#follow(conversation.answer, (answer) => this.#set({ answer }));
+		this.#follow(conversation.needsYou, (needsYou) => this.#set({ needsYou }));
 		this.#connect(this.#options.dial());
 	}
 

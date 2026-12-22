@@ -59,21 +59,47 @@ import {
 	memorySectionTokens,
 } from "./memory.ts";
 import type { ModelRef } from "./model.ts";
+import {
+	type AnswerResult,
+	answerNeedsYou,
+	answerText,
+	checkAnswer,
+	deliverAnswer,
+	markChecked,
+	NeedsYou,
+	type NeedsYouCommand,
+	type NeedsYouItem,
+	type NeedsYouValue,
+	needsYouCommand,
+	needsYouExtension,
+	needsYouListText,
+	needsYouRequestId,
+	needsYouUsage,
+	openNeedsYou,
+	pendingAnswers,
+	takeAnswer,
+	uncheckedResumes,
+} from "./needs-you.ts";
+import { NO_NOTION, type NotionReads, notionExtension } from "./notion.ts";
 import { type JudgmentEvent, newSayId, type SayId, type SayOutcome, type StatusData } from "./protocol.ts";
 import { Reach, type ServeOptions, serveConversation } from "./serve.ts";
 import { labelled, type ReadSource, readSources, Snapshot, type SnapshotValue, withTicket } from "./snapshot.ts";
 
 const context = BACKGROUND_CONTEXT;
 
-/** A line Otto answers itself, without the model: `/budget` or `/memory`. */
-type OwnerCommand = { kind: "budget"; command: BudgetCommand } | { kind: "memory"; command: MemoryCommand };
+/** A line Otto answers itself, without the model. */
+type OwnerCommand =
+	| { kind: "budget"; command: BudgetCommand }
+	| { kind: "memory"; command: MemoryCommand }
+	| { kind: "needs"; command: NeedsYouCommand };
 
-/** The owner command a line is, or undefined for a line the model answers. */
 function ownerCommand(text: string): OwnerCommand | undefined {
 	const budget = budgetCommand(text);
 	if (budget !== undefined) return { kind: "budget", command: budget };
 	const memory = memoryCommand(text);
-	return memory === undefined ? undefined : { kind: "memory", command: memory };
+	if (memory !== undefined) return { kind: "memory", command: memory };
+	const needs = needsYouCommand(text);
+	return needs === undefined ? undefined : { kind: "needs", command: needs };
 }
 
 /** Today's spend against the budget, as of one commit. */
@@ -97,6 +123,11 @@ export type OttoOptions = {
 	 * GitHub credential is set.
 	 */
 	readonly github?: GitHubReads;
+	/**
+	 * Where Otto's Notion read tools read (`notionClient`, on the host's `fetch`). Without one, every read answers that no
+	 * Notion token is set.
+	 */
+	readonly notion?: NotionReads;
 	/** The daily budget in tokens until the owner sets one with `/budget <n>`; default 2,000,000. */
 	readonly dailyBudgetTokens?: number;
 	/** The clock the budget's UTC day is read from, epoch milliseconds; default `Date.now`. */
@@ -116,6 +147,13 @@ export class Otto {
 	/** The UTC day the budget's ledger is on, as this process last read or rebased it; null before the first check. */
 	#budgetDay: string | null = null;
 	readonly #reach = new Reach();
+	/**
+	 * Calls between arming the host's wake-up and committing what they start (a line, a judgment event, an answer): the
+	 * Harness's own wake-up doesn't show them yet, so nothing may set the host's wake-up back while one is in flight.
+	 */
+	#admitting = 0;
+	/** Whether a wake-up was held back while calls were in flight: the Harness's is sent once the last one ends. */
+	#restore = false;
 
 	private constructor(harness: Harness, root: Conversation, options: OttoOptions) {
 		this.#harness = harness;
@@ -131,6 +169,12 @@ export class Otto {
 	 * wake-up is armed before anything runs.
 	 */
 	static async open(options: OttoOptions): Promise<Otto> {
+		// The Harness tells the host about its wake-up from here; once Otto exists, through `#onWake`.
+		// Until Otto has looked for answers stored and not delivered yet, which the Harness can't see (their waiters still
+		// sleep), the host stays armed: a recovery wake-up is never replaced by an idle one while Otto starts.
+		const wake: { to: (next: Wake) => void } = {
+			to: (next) => void options.wakeHost({ ...next, active: true }).catch(() => {}),
+		};
 		const registry = createRegistry();
 		registry.install(ottoExtension);
 		registry.install(
@@ -141,6 +185,8 @@ export class Otto {
 		);
 		registry.install(factoryExtension(options.factory ?? NO_BRIDGE));
 		registry.install(githubExtension(options.github ?? NO_GITHUB));
+		registry.install(needsYouExtension);
+		registry.install(notionExtension(options.notion ?? NO_NOTION));
 		const harness = await Harness.open(
 			options.storage,
 			{
@@ -149,12 +195,12 @@ export class Otto {
 				// What waits behind a run that fails (a judgment event Otto already acknowledged, say) runs next, as after an
 				// answer: nothing else would start it, as the bridge no longer sends it.
 				settings: { afterFailedRun: "continue" },
-				onWake: (wake) => void options.wakeHost(wake).catch(() => {}),
+				onWake: (next) => wake.to(next),
 				...(options.onReport ? { onReport: options.onReport } : {}),
 			},
 			context,
 		);
-		await options.wakeHost(harness.wake());
+		await options.wakeHost({ ...harness.wake(), active: true });
 		const root = await harness.root(context, { agent: { model: options.model } });
 		// The model is chosen when the Conversation starts; a changed setting moves it to the new one.
 		const { model } = await root.agent(context);
@@ -162,9 +208,18 @@ export class Otto {
 			await root.configure({ model: options.model }, context);
 		}
 		const otto = new Otto(harness, root, options);
-		// Today's spend counts from here when Otto has no day yet, or from now when its day is past.
-		await otto.#startDay();
-		harness.resume();
+		wake.to = (next) => otto.#onWake(next);
+		// In flight until the stored answers are delivered: then the host gets the Harness's own wake-up.
+		otto.#restore = true;
+		await otto.#admission(async () => {
+			// Today's spend counts from here when Otto has no day yet, or from now when its day is past.
+			await otto.#startDay();
+			harness.resume();
+			// An `/answer` whose reply was stored before the last process stopped, and not delivered to its waiter yet.
+			await otto.#deliverAnswers();
+			// Resumed runs a stopped process delivered, whose budget check it never ran.
+			await otto.#checkResumes();
+		});
 		return otto;
 	}
 
@@ -180,8 +235,43 @@ export class Otto {
 
 	/** The host's wake-up fired: run what is due. */
 	async resume(): Promise<void> {
-		await this.#wakeHost({ ...this.#harness.wake(), active: true });
-		this.#harness.resume();
+		await this.#admission(async () => {
+			await this.#wakeHost({ ...this.#harness.wake(), active: true });
+			this.#harness.resume();
+		});
+		// An `/answer` recorded before this process stopped (or failed) and not delivered to its waiter yet.
+		await this.#deliverAnswers();
+	}
+
+	/**
+	 * Run `work`, which arms the host's wake-up and then commits what it starts, counted as in flight meanwhile. When the
+	 * last one in flight ends and a wake-up was held back meanwhile (see `#onWake`), the host gets the Harness's own.
+	 */
+	async #admission<T>(work: () => Promise<T>): Promise<T> {
+		this.#admitting += 1;
+		try {
+			return await work();
+		} finally {
+			this.#admitting -= 1;
+			if (this.#admitting === 0 && this.#restore) {
+				this.#restore = false;
+				await this.#wakeHost(this.#harness.wake()).catch(() => {});
+			}
+		}
+	}
+
+	/**
+	 * The Harness's wake-up changed. While a call is in flight between arming the host and committing what it starts,
+	 * the Harness can't see that work: an idle wake-up then would disarm it. The host stays active meanwhile (with the
+	 * Harness's `at`), and gets the Harness's own wake-up once the last call ends.
+	 */
+	#onWake(wake: Wake): void {
+		if (this.#admitting > 0 && !wake.active) {
+			this.#restore = true;
+			void this.#wakeHost({ ...wake, active: true }).catch(() => {});
+			return;
+		}
+		void this.#wakeHost(wake).catch(() => {});
 	}
 
 	/**
@@ -193,10 +283,12 @@ export class Otto {
 		if (command !== undefined) {
 			return { kind: "answer", text: await this.#ownerCommand(command, text, `say:${sayId}`) };
 		}
-		await this.#wakeHost({ ...this.#harness.wake(), active: true });
-		// A new UTC day starts its spend before this work spends anything.
-		await this.#startDay();
-		const submission = await this.#root.submit({ type: "input", content: text, requestId: `say:${sayId}` }, context);
+		const submission = await this.#admission(async () => {
+			await this.#wakeHost({ ...this.#harness.wake(), active: true });
+			// A new UTC day starts its spend before this work spends anything.
+			await this.#startDay();
+			return this.#root.submit({ type: "input", content: text, requestId: `say:${sayId}` }, context);
+		});
 		const settled = await submission.wait(context);
 		// The answer may have crossed the budget: the notice goes in before the answer is returned.
 		await this.#checkBudget();
@@ -231,6 +323,10 @@ export class Otto {
 	 * its headline and a note, under the same request ID, and nothing runs for it.
 	 */
 	async judge(event: JudgmentEvent): Promise<void> {
+		await this.#admission(() => this.#judge(event));
+	}
+
+	async #judge(event: JudgmentEvent): Promise<void> {
 		// Armed ahead when it looks like the event will run; whether it does is decided at admission, below.
 		let armed = await this.mayWorkUnprompted();
 		if (armed) await this.#wakeHost({ ...this.#harness.wake(), active: true });
@@ -365,11 +461,13 @@ export class Otto {
 			await this.#ownerCommand(command, text, undefined);
 			return;
 		}
-		await this.#wakeHost({ ...this.#harness.wake(), active: true });
-		// A new UTC day starts its spend before this work spends anything.
-		await this.#startDay();
-		// No requestId: a Chord call is not resent, so each one is a new line (and never collides with `say:<sayId>`).
-		const submission = await this.#root.submit({ type: "input", content: text }, ctx);
+		const submission = await this.#admission(async () => {
+			await this.#wakeHost({ ...this.#harness.wake(), active: true });
+			// A new UTC day starts its spend before this work spends anything.
+			await this.#startDay();
+			// No requestId: a Chord call is not resent, so each one is a new line (and never collides with `say:<sayId>`).
+			return this.#root.submit({ type: "input", content: text }, ctx);
+		});
 		this.#checkAfter(submission.id);
 		if (!waitForAnswer) return;
 		const settled = await submission.wait(ctx);
@@ -464,37 +562,68 @@ export class Otto {
 	}
 
 	/**
-	 * Answer an owner command (`/budget`, `/memory`) without the model: the line and Otto's reply go in the Conversation
-	 * as one entry (an owner line and Otto's), in the commit that reads or sets the budget. Nothing runs, so the host's
-	 * wake-up isn't armed. A `requestId` seen before finds the reply given then instead.
+	 * Answer an owner command (`/budget`, `/memory`, `/needs`, `/answer`) without the model: the line and Otto's reply go in the
+	 * Conversation as one entry (an owner line and Otto's), in the commit that reads or changes what it is about. A
+	 * `requestId` seen before finds the reply given then instead. Only an `/answer` starts work: the answer it takes is
+	 * delivered to the Needs you's waiter after the reply is stored, with the host's wake-up armed first.
 	 */
 	async #ownerCommand(command: OwnerCommand, text: string, requestId: string | undefined): Promise<string> {
-		// Memory is read as committed, before the commit that places the line: it reads, and writes nothing.
+		const needs = command.kind === "needs" ? command.command : undefined;
+		// Read committed Memory before opening the Conversation write transaction.
 		const memory =
 			command.kind === "memory"
 				? await memoryReply(this.#harness, command.command, this.#memoryTopicSize, context)
 				: undefined;
-		return this.#root.commit(async (tx) => {
-			if (requestId !== undefined) {
-				const known = await tx.submissionByRequest(this.#root.id, requestId);
-				const entry = known?.entry === undefined ? undefined : await tx.entry(known.entry);
-				const data = entry === undefined ? undefined : ownerCommandOf(entry);
-				if (data !== undefined) return data.reply;
-			}
-			const data: OwnerCommandData =
-				command.kind === "budget" ? await this.#budgetReply(tx, command.command, text) : { text, reply: memory ?? "" };
-			await this.#root.admit(tx, {
-				type: "write",
-				entry: { kind: OWNER_COMMAND_ENTRY, data },
-				...(requestId === undefined ? {} : { requestId }),
-			});
-			return data.reply;
-		}, context);
+		const write = () =>
+			this.#root.commit(async (tx) => {
+				if (requestId !== undefined) {
+					const known = await tx.submissionByRequest(this.#root.id, requestId);
+					const entry = known?.entry === undefined ? undefined : await tx.entry(known.entry);
+					const data = entry === undefined ? undefined : ownerCommandOf(entry);
+					if (data !== undefined) return data.reply;
+				}
+				const data: OwnerCommandData =
+					command.kind === "budget"
+						? await this.#budgetReply(tx, text, command.command)
+						: {
+								text,
+								reply: command.kind === "needs" ? await this.#needsYouReply(tx, command.command) : (memory ?? ""),
+							};
+				await this.#root.admit(tx, {
+					type: "write",
+					entry: { kind: OWNER_COMMAND_ENTRY, data },
+					...(requestId === undefined ? {} : { requestId }),
+				});
+				return data.reply;
+			}, context);
+		if (needs?.kind !== "answer") return write();
+		// An answer that takes nothing (unknown, already answered, invalid, or this say's own, stored before) starts no work:
+		// the host's wake-up is left as it is. One that will take it arms the host before the commit that records it, so a
+		// process that stops between that commit and the delivery comes back (`resume`, `open`) and delivers it.
+		const valid = await this.#root.commit(
+			async (tx) => "record" in checkAnswer((await tx.doc(NeedsYou)) as NeedsYouValue, needs.id, needs.answer),
+			context,
+		);
+		if (!valid) {
+			const reply = await write();
+			// The same say before a restart may have taken an answer it never delivered.
+			await this.#deliverAnswers();
+			return reply;
+		}
+		return this.#admission(async () => {
+			await this.#wakeHost({ ...this.#harness.wake(), active: true });
+			const reply = await write();
+			// The answer taken above resumes the work now. Taken meanwhile by another caller: nothing started here, so the
+			// host's wake-up goes back to what is due once no other call is in flight (see `answer`).
+			if (!(await this.#deliverAnswers())) this.#restore = true;
+			return reply;
+		});
 	}
 
-	/** A `/budget` line's entry, in the commit `tx` that reads or sets the budget. */
-	async #budgetReply(tx: Tx, command: BudgetCommand, text: string): Promise<OwnerCommandData> {
-		const { day: today, spent, budget } = await this.#spendIn(tx);
+	/** The reply to a `/budget` line in `tx`, which reads or sets the budget. */
+	async #budgetReply(tx: Tx, text: string, command: BudgetCommand): Promise<OwnerCommandData> {
+		const state = await this.#spendIn(tx);
+		const { day: today, spent, budget } = state;
 		let reply: string;
 		if (command.kind === "set") {
 			budget.limit = command.tokens;
@@ -511,10 +640,117 @@ export class Otto {
 		return { text, reply, ...(notify ? { notice: budgetNotice(today, spent, limit) } : {}) };
 	}
 
+	/** The reply to a `/needs` or `/answer` line in `tx`: the open items, or what was recorded for the answer. */
+	async #needsYouReply(tx: Tx, command: NeedsYouCommand): Promise<string> {
+		switch (command.kind) {
+			case "list":
+				return needsYouListText(openNeedsYou((await tx.doc(NeedsYou)) as NeedsYouValue));
+			case "answer":
+				return answerText(command.id, await takeAnswer(tx, command.id, command.answer));
+			case "malformed":
+				return needsYouUsage(command.command);
+			default: {
+				const _exhaustive: never = command;
+				return _exhaustive;
+			}
+		}
+	}
+
 	/**
-	 * Start a fresh context for the model: what was said before stays in the Conversation for the owner, but the model no
-	 * longer sees it, so what it knows of earlier days comes from Memory. For tests and debugging.
+	 * Deliver the answers owner commands took and haven't delivered yet (see `takeAnswer`), each to its waiter in a commit
+	 * of its own, with the host's wake-up armed first: each wakes its waiter, which resumes the work, and the budget is
+	 * checked once that run is answered, as after an owner's line. Nothing pending leaves the host's wake-up as it is.
+	 * Whether it delivered any.
 	 */
+	async #deliverAnswers(): Promise<boolean> {
+		const pending = await this.#root.commit(
+			async (tx) => pendingAnswers((await tx.doc(NeedsYou)) as NeedsYouValue),
+			context,
+		);
+		if (pending.length === 0) return false;
+		return this.#admission(async () => {
+			await this.#wakeHost({ ...this.#harness.wake(), active: true });
+			// A new UTC day starts its spend before this work spends anything.
+			await this.#startDay();
+			let delivered = false;
+			for (const id of pending) {
+				const waiter = await this.#root.commit((tx) => deliverAnswer(tx, id), context);
+				if (waiter === undefined) continue;
+				delivered = true;
+			}
+			await this.#checkResumes();
+			// Delivered meanwhile by another caller: nothing started here (see `answer`).
+			if (!delivered) this.#restore = true;
+			return delivered;
+		});
+	}
+
+	/** The Needs you items whose resumed run this process is waiting on, to check the budget once it is answered. */
+	readonly #checking = new Set<string>();
+
+	/**
+	 * Check the budget once each run a Needs you's answer resumed is answered, in the background: it is the owner's own
+	 * work, and it may cross the budget. Kept in the document (see `uncheckedResumes`), so a run whose answer a stopped
+	 * process delivered is checked too. The waiter admits that run as it ends, under the Needs you's request ID.
+	 */
+	async #checkResumes(): Promise<void> {
+		const unchecked = await this.#root.commit(
+			async (tx) => uncheckedResumes((await tx.doc(NeedsYou)) as NeedsYouValue),
+			context,
+		);
+		for (const { id, taskId } of unchecked) {
+			if (this.#checking.has(id)) continue;
+			this.#checking.add(id);
+			void (async () => {
+				await this.#harness.waitForTask(taskId, context);
+				const resumed = await this.#root.commit(
+					(tx) => tx.submissionByRequest(this.#root.id, needsYouRequestId(id)),
+					context,
+				);
+				if (resumed !== undefined) await (await this.#harness.submission(resumed.id, context))?.wait(context);
+				await this.#checkBudget();
+				await this.#root.commit((tx) => markChecked(tx, id), context);
+			})()
+				.catch(() => {})
+				.finally(() => this.#checking.delete(id));
+		}
+	}
+
+	/**
+	 * Answer the Needs you `id` with an option's number (1-based) or the owner's own words. The answer wakes its waiter,
+	 * which admits a follow-up input carrying the decision, the options, Otto's reasoning and the answer, and Otto
+	 * carries on with that choice in a new run. That run is the owner's own work: it runs whatever the daily budget says.
+	 * Resolves once the answer is stored: `already_answered` for one answered before, `not_found` for an unknown ID,
+	 * `invalid` for an empty answer or an option number out of range.
+	 */
+	async answer(id: string, answer: string): Promise<AnswerResult> {
+		// An answer that delivers nothing (unknown, already answered, invalid) starts no work: the host's wake-up is left
+		// as it is, so an idle Otto stays idle.
+		const checked = await this.#root.commit(
+			async (tx) => checkAnswer((await tx.doc(NeedsYou)) as NeedsYouValue, id, answer),
+			context,
+		);
+		if (!("record" in checked)) return checked;
+		return this.#admission(async () => {
+			// Armed before the signal: it wakes the waiter, which starts a run.
+			await this.#wakeHost({ ...this.#harness.wake(), active: true });
+			// A new UTC day starts its spend before this work spends anything.
+			await this.#startDay();
+			// The resume's spend is counted by the next check (the next line, judgment event or answer).
+			const result = await this.#root.commit((tx) => answerNeedsYou(tx, id, answer), context);
+			// Answered meanwhile by another caller: nothing started here, so the host's wake-up goes back to what is due
+			// once no other call armed it for work it hasn't committed yet (the Harness's wake-up doesn't show that).
+			if (result.result !== "answered") this.#restore = true;
+			return result;
+		});
+	}
+
+	/** The open Needs you items, oldest first, with their decision, options and Otto's reasoning. */
+	async needsYou(): Promise<NeedsYouItem[]> {
+		return this.#root.commit(async (tx) => openNeedsYou((await tx.doc(NeedsYou)) as NeedsYouValue), context);
+	}
+
+	/** Reset model context without discarding the owner's Conversation or Memory. For tests and debugging. */
 	async resetContext(): Promise<void> {
 		await this.#root.reset(undefined, context);
 	}

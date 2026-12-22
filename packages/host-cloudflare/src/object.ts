@@ -9,6 +9,7 @@ import {
 	BridgeLink,
 	type FactoryReads,
 	githubClient,
+	notionClient,
 	Otto,
 	type OttoPrincipal,
 	parseDailyBudget,
@@ -51,6 +52,14 @@ export type Env = AccessEnv & {
 	readonly OTTO_GITHUB_TOKEN?: string;
 	/** The GitHub REST API's origin; default `https://api.github.com`. Tests point it at a fake on loopback. */
 	readonly OTTO_GITHUB_API_URL?: string;
+	/**
+	 * A secret: the API token of the owner's Notion internal integration (an internal connection), with only the Read
+	 * content capability, for Otto's Notion read tools. Never a var. Without it, or with another kind of token, only
+	 * those tools fail.
+	 */
+	readonly OTTO_NOTION_TOKEN?: string;
+	/** Notion's REST API origin; default `https://api.notion.com`. Tests point it at a fake on loopback. */
+	readonly OTTO_NOTION_API_URL?: string;
 };
 
 /**
@@ -89,6 +98,12 @@ export class OttoObject extends DurableObject<Env> {
 					fetch: (input, init) => fetch(input, init),
 					token: env.OTTO_GITHUB_TOKEN,
 					apiUrl: env.OTTO_GITHUB_API_URL,
+				}),
+				// Notion too: a missing or refused token or a bad origin fails only the Notion tools.
+				notion: notionClient({
+					fetch: (input, init) => fetch(input, init),
+					token: env.OTTO_NOTION_TOKEN,
+					apiUrl: env.OTTO_NOTION_API_URL,
 				}),
 				storage: await openDurableObjectSqliteStorage(ctx.storage),
 				models: await this.models(),

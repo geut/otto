@@ -1,13 +1,27 @@
-// What the TUI draws, as lines: Otto's Conversation (its newest lines that fit), the answer streaming in, and the
-// prompt. Pure, so it is tested without a terminal.
+// What the TUI draws, as lines: Otto's Conversation (its newest lines that fit), the answer streaming in, the open
+// Needs you items, and the prompt. Pure, so it is tested without a terminal.
 
-import { JUDGMENT_HEADLINE, SNAPSHOT_LABEL } from "@otto/core/conversation";
+import { JUDGMENT_HEADLINE, NEEDS_YOU_HEADLINE, needsYouText, SNAPSHOT_LABEL } from "@otto/core/conversation";
 import stringWidth from "string-width";
 
 export type ScreenLine = { readonly id: string; readonly who: "owner" | "otto"; readonly text: string };
 
+/** An open Needs you: the section above the Conversation shows its ID and decision, `/show` all of it. */
+export type ScreenNeedsYou = {
+	readonly id: string;
+	readonly decision: string;
+	readonly options: readonly string[];
+	readonly reasoning: string;
+};
+
+/**
+ * What `/show` opened in place of the Conversation: the open Needs you items in full (one, by its ID, or all), from
+ * `page` (each page the rows the Conversation would have).
+ */
+export type ScreenShow = { readonly id?: string; readonly page: number };
+
 /** What the owner is typing, and a note about the last say (why it failed). */
-export type ScreenState = { input: string; note?: string; failures?: readonly string[] };
+export type ScreenState = { input: string; note?: string; failures?: readonly string[]; show?: ScreenShow };
 
 export type ScreenInput = ScreenState & {
 	/** Whether the bridge's view of the Conversation is live (false while the TUI's link to the bridge loads). */
@@ -17,6 +31,8 @@ export type ScreenInput = ScreenState & {
 	readonly entries: readonly ScreenLine[];
 	readonly answering: boolean;
 	readonly answer: string;
+	/** The open Needs you items, oldest first (none by default). */
+	readonly needsYou?: readonly ScreenNeedsYou[];
 };
 
 export type ScreenOptions = {
@@ -31,6 +47,9 @@ export type ScreenOptions = {
 const clock = (at: number) => new Date(at).toTimeString().slice(0, 8);
 
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+/** The most rows the open Needs you items take under their title (the last one counts those left out). */
+const NEEDS_YOU_ROWS = 3;
 
 const LABEL = { owner: "you  ", otto: "otto " } as const;
 const INDENT = "     ";
@@ -106,7 +125,7 @@ function compactLabel(label: string): string {
 }
 
 /**
- * One said line's rows, and the rows of its Snapshot label (its first line, when an Otto line has one, or its second
+ * One said line's rows, and the rows of its Snapshot label (or of a Needs you's headline) (its first line, when an Otto line has one, or its second
  * after a judgment event's headline): what isn't live and how old it is, which stays in view with any of the line's
  * text. A headline before the label stays with it, whole or compacted.
  */
@@ -114,6 +133,11 @@ function block(line: ScreenLine, width: number): Block {
 	const rows = said(line.who, line.text, width);
 	if (line.who !== "otto") return { rows, label: 0 };
 	const [first = "", second = ""] = line.text.split("\n", 2);
+	// A Needs you keeps its headline (its ID and decision) in view with any of its options.
+	if (NEEDS_YOU_HEADLINE.test(first)) {
+		const head = said("otto", first, width);
+		return { rows, label: Math.min(head.length, rows.length - 1), compact: head.slice(0, 1) };
+	}
 	const headed = JUDGMENT_HEADLINE.test(first) && SNAPSHOT_LABEL.test(second);
 	const label = headed ? second : first;
 	if (!SNAPSHOT_LABEL.test(label)) return { rows, label: 0 };
@@ -187,14 +211,33 @@ export function screen(input: ScreenInput, options: ScreenOptions): string[] {
 	// shows the end of what is being typed.
 	const typed = row(input.input);
 	const prompt = `> ${tail(typed, width - 2)}`;
-	// The header and the prompt always show; the note gets at most the rows left between them (its start, cut with `…`),
-	// and history what is left after the note. So nothing scrolls the outage and its time off the top.
-	const noteRoom = Math.max(0, options.rows - header.length - 1 - 1);
-	const failures = input.failures ?? [];
+	// One row, cut with `…` when wider than the pane.
 	const short = (text: string) => {
 		const rows = wrap(row(text), width);
 		return rows.length > 1 ? `${wrap(rows[0] ?? "", width - 1)[0] ?? ""}…` : (rows[0] ?? "");
 	};
+	// The open Needs you items stay in view under the header, whatever the Conversation shows: a row saying how many and
+	// how to answer, then one row per item (its ID and decision, cut with `…`), at most `NEEDS_YOU_ROWS`; items that
+	// don't fit are counted on a last row. The section takes at most half the rows between the header and the prompt,
+	// so the newest of the Conversation (an answer's acknowledgment, Otto carrying on) always keeps the other half.
+	const open = input.needsYou ?? [];
+	const between = Math.max(0, options.rows - header.length - 1 - 1);
+	const sectionRoom = Math.min(1 + NEEDS_YOU_ROWS, Math.floor(between / 2));
+	const section: string[] = [];
+	if (open.length > 0 && sectionRoom > 0) {
+		// The last known items, while the view isn't live: as the entries, not what Otto has now.
+		const stale = !input.live || reach !== "up" ? " (not live)" : "";
+		const title = `Needs you · ${open.length} open${stale} · /show [id] · /answer <id> <n>`;
+		section.push(accent(short(title)));
+		const rows = sectionRoom - 1;
+		const shown = open.length > rows ? Math.max(0, rows - 1) : open.length;
+		for (const item of open.slice(0, shown)) section.push(short(`  ${item.id} ${JSON.stringify(item.decision)}`));
+		if (shown < open.length && rows > 0) section.push(muted(short(`  +${open.length - shown} more (/show)`)));
+	}
+	// The header, the open items and the prompt always show; the note gets at most the rows left between them (its
+	// start, cut with `…`), and history what is left after the note. So nothing scrolls the outage off the top.
+	const noteRoom = Math.max(0, options.rows - header.length - 1 - 1 - section.length);
+	const failures = input.failures ?? [];
 	let note = input.note ? wrap(row(input.note), width) : [];
 	if (failures.length > 0) {
 		// Give each failed submission a row before spending space on its full diagnostic.
@@ -208,7 +251,41 @@ export function screen(input: ScreenInput, options: ScreenOptions): string[] {
 		if (last >= 0) note[last] = `${wrap(note[last] ?? "", width - 1)[0] ?? ""}…`;
 	}
 	const footer = [...note, prompt];
-	// The newest lines that fit between the header (all its rows) and the footer.
-	const room = Math.max(0, options.rows - header.length - 1 - footer.length);
-	return [...header, "", ...newest(blocks, room), ...footer];
+	// The newest lines that fit between the header (all its rows), the open Needs you items and the footer.
+	const room = Math.max(0, options.rows - header.length - 1 - footer.length - section.length);
+	const shown =
+		(input.show === undefined ? undefined : showing(input.show, open, width, room, muted)) ?? newest(blocks, room);
+	return [...header, "", ...section, ...shown, ...footer];
+}
+
+/**
+ * What `/show` shows in the Conversation's rows: the open Needs you items it names (one, or all), each whole with its
+ * decision, numbered options, Otto's reasoning and how to answer, a page of `room` rows at a time from the top. The
+ * last row of each page says where it is and what Enter does. Undefined once past the last page: the Conversation
+ * shows again.
+ */
+function showing(
+	show: ScreenShow,
+	open: readonly ScreenNeedsYou[],
+	width: number,
+	room: number,
+	muted: (text: string) => string,
+): string[] | undefined {
+	const items = show.id === undefined ? open : open.filter((item) => item.id === show.id);
+	const rows =
+		items.length === 0
+			? wrap(show.id === undefined ? "No Needs you is open." : `Needs you ${show.id} isn't open.`, width)
+			: items.flatMap((item, i) => [
+					...(i === 0 ? [] : [""]),
+					...said("otto", needsYouText({ ...item, options: [...item.options] }), width),
+				]);
+	// A row of each page says where it is, when the pane has a row to spare for it.
+	const per = Math.max(1, room > 1 ? room - 1 : room);
+	const pages = Math.ceil(rows.length / per);
+	if (show.page >= pages) return undefined;
+	const body = rows.slice(show.page * per, (show.page + 1) * per);
+	if (room <= 1) return body.slice(0, room);
+	const next = show.page + 1 < pages ? "Enter for more" : "Enter goes back";
+	const where = pages > 1 ? `Page ${show.page + 1} of ${pages} · ${next}` : next;
+	return [...body, muted(wrap(where, width)[0] ?? "")];
 }

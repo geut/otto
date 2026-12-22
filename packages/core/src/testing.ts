@@ -80,6 +80,10 @@ const textOf = (content: unknown) =>
 /** The first line of what the model is told about a judgment event: the ticket and the kind. */
 const JUDGMENT = /^A judgment event from the factory on ticket (\S+): (\w+)\./;
 
+/** What the model is told when the owner answers a Needs you: its ID, and the answer's line. */
+const RESUME = /^The owner answered Needs you (\S+)\./;
+const RESUME_ANSWER = /^The owner's answer(?:, in their own words)?: (.*)$/m;
+
 /**
  * Answers each line with `heard "<line>" (line <n>)`, where n counts the owner's lines the model can see: a
  * Conversation that carries on shows a growing n.
@@ -88,6 +92,9 @@ const JUDGMENT = /^A judgment event from the factory on ticket (\S+): (\w+)\./;
  * the answer `<tool> answered: <text>`, or `<tool> failed: <text>` for an error result, one line per result.
  *
  * A judgment event gets `Suggestion: look into <ticket> (<kind>) and answer it.`
+ *
+ * The owner's answer to a Needs you gets `Carrying on with Needs you <id>: <the answer's line>`, such as
+ * `option 2, "Wait"` or `"Ask the team first"`.
  */
 export function echoModels(options: EchoModelOptions = {}): Models {
 	const respond: FauxResponseFactory = async (context: TranscriptContext) => {
@@ -141,6 +148,11 @@ export function echoModels(options: EchoModelOptions = {}): Models {
 			return fauxAssistantMessage(call.preamble === undefined ? calls : [fauxText(call.preamble), ...calls], {
 				stopReason: "toolUse",
 			});
+		}
+		// The owner answered a Needs you (see `resumePrompt`): carry on with the answer.
+		const resumed = RESUME.exec(text);
+		if (resumed !== null) {
+			return fauxAssistantMessage(`Carrying on with Needs you ${resumed[1]}: ${RESUME_ANSWER.exec(text)?.[1] ?? "?"}`);
 		}
 		// A judgment event (see `judgmentPrompt`): a suggestion for the ticket it names.
 		const judged = JUDGMENT.exec(text);

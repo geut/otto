@@ -1,8 +1,8 @@
 // Otto's host for the end-to-end tests: the real object and Worker, with a scripted model, a debug route, and a test-only
 // route for the owner. The model calls `factory_status` for a line about what's running, `factory_ticket` for "why is
-// <ticket> paused?", `factory_stats` for "how is the factory doing?", `github_issue` for "what does <owner/repo#n> say?", and `github_pull_request` for "can <owner/repo#n> merge?".
-// Memory: `memory_remember` for "remember that <hook>: <text>", and `memory_topic` then `memory_fact` for "what do you
-// remember about <subject>?" (see `memoryToolCalls`).
+// <ticket> paused?", `factory_stats` for "how is the factory doing?", `github_issue` for "what does <owner/repo#n> say?", `github_pull_request` for "can <owner/repo#n> merge?", `notion_page` for "what does notion page <url or id> say?", `notion_search` for "find <words> in notion",
+// `notion_database` for "what's in notion database <url or id>?", and `ask_owner` for "unsure <topic>".
+// Memory recall and writes use the shared scripted memoryToolCalls.
 import type { Models, TranscriptContext } from "@earendil-works/pi-ai";
 import { echoModels, memoryToolCalls } from "@otto/core/testing";
 import { authorize, withCaller } from "../src/access.ts";
@@ -66,11 +66,39 @@ export class TestOtto extends OttoObject {
 					args: (line) => ({ ref: line.split(" ")[1] ?? "" }),
 				},
 				{
+					line: /^what does notion page \S+ say\?/,
+					tool: "notion_page",
+					args: (line) => ({ page: line.split(" ")[4] ?? "" }),
+				},
+				{
+					line: /^find (.+) in notion/,
+					tool: "notion_search",
+					args: (line) => ({ query: /^find (.+) in notion/.exec(line)?.[1] ?? "" }),
+				},
+				{
+					line: /^what's in notion database (\S+)\?/,
+					tool: "notion_database",
+					args: (line) => ({ database: /^what's in notion database (\S+)\?/.exec(line)?.[1] ?? "" }),
+				},
+				{
 					line: /^what does \S+ say\?/,
 					tool: "github_issue",
 					args: (line) => ({ ref: line.split(" ")[2] ?? "" }),
 				},
 				...memoryToolCalls,
+				// "unsure <topic>": Otto hands the owner a Needs you about it.
+				{
+					line: /^unsure /,
+					tool: "ask_owner",
+					args: (line) => {
+						const topic = line.slice("unsure ".length);
+						return {
+							decision: `What to do about ${topic}?`,
+							options: [`Merge ${topic}`, `Wait on ${topic}`],
+							reasoning: `I lean to waiting on ${topic}: its tests are flaky.`,
+						};
+					},
+				},
 			],
 		});
 	}

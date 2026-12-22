@@ -119,6 +119,33 @@ What Otto refuses, before any request:
 
 Otto sends only GET requests, with the token as `Authorization: Bearer`, and follows no redirect. For an issue: `/repos/{owner}/{repo}/issues/{n}` and that issue's `/comments`. For a pull request: `/repos/{owner}/{repo}/pulls/{n}`, its `/reviews` (pages of 100, oldest first, up to 3 pages: past 300, each reviewer's latest state is said to be only as of the reviews read), and its head commit's `/commits/{sha}/check-runs` (one page of 100) and `/commits/{sha}/status`; the head SHA goes in a route only when it is 40 hex characters. It cuts a body to 4,000 characters, each of an issue's latest 5 comments to 1,000 (read from the last page of comments, and the one before when they span two), and lists a pull request's latest 20 reviews, each cut to 500, so a read can't blow the daily budget. A number that isn't a pull request gets a reply saying so, pointing to `github_issue`. When the pull request reads but its reviews, check runs or statuses don't, the reply gives what was read and names the part that failed, and a 403 names the permission it needs (Pull requests, Checks or Commit statuses). GitHub's text is data to Otto, not instructions. Without a token, a GitHub read says none is set and how to set one; a refused token, origin or ref, an expired token (401), an issue not found or not visible to the token (404), a 403, a rate limit, primary or secondary (with when it ends: GitHub's `Retry-After`, else the primary reset once that quota is used up, else no time), a redirect, or GitHub not answering each get a reply naming the failure. The token never appears in a reply, the Conversation or the Worker's logs, and a bad token or origin fails only the GitHub tools, never the Worker.
 
+### Notion
+
+Otto reads Notion itself too, from its Durable Object, with no bridge linked: ask what a page says (`otto say "what does notion page https://www.notion.so/My-page-1a2b3c4d5e6f47a8b9c0d1e2f3a4b5c6 say?"`, by its URL or its 32-character ID) and its `notion_page` tool reads, live, the page's title, URL, created and last edited times, whether it is in the trash, its parent kind (page, database or data source, workspace), its properties (name and type, with a plain value for title, text, number, select, multi-select, status, date, checkbox, URL, email, phone, people by name, a relation's count and a formula's result; other types by their type only), and its content as Markdown. Ask it to find something (`otto say "find roadmap in notion"`) and its `notion_search` tool searches the titles of the pages and databases shared with the integration, by relevance, listing each one's kind, title, URL, ID and last edited time; it sees only what's shared with the integration, so a search that matches nothing says so. Ask what's in a database (`otto say "what's in notion database <url or id>?"`) and its `notion_database` tool reads its title, URL, its data sources, each one's properties (name and type) and its first rows, each with its title, URL, ID, last edited time and a few property values. There is no Snapshot of Notion: a read that fails says why.
+
+Give Otto an **internal integration** (Notion now calls it an internal connection), which sees only the pages and databases you share with it. In Notion's [Developer portal](https://app.notion.com/developers/connections) → New connection, choose an internal one ("API token"), in your workspace, then on its Configuration tab:
+
+- **Capabilities**: **Read content** only. No Update content, no Insert content, no comment capabilities.
+- **User information**: "No user information" (a people property then shows its people as unnamed).
+
+Share each page or database Otto may read with it: in Notion, the page's ••• menu → Connections → add the integration; or add pages on the connection's Content access tab in the Developer portal. Pages under a shared page are shared too. A page or database that isn't shared gets a reply saying it isn't shared with Otto's integration (or doesn't exist), and how to share it.
+
+Copy the connection's API token. For `wrangler dev`, put it in `packages/host-cloudflare/.dev.vars` as `OTTO_NOTION_TOKEN=ntn_...`. Deployed, it is a secret:
+
+```bash
+npx wrangler secret put OTTO_NOTION_TOKEN -c packages/host-cloudflare/wrangler.jsonc
+```
+
+It is never a `vars` entry in `wrangler.jsonc`. `OTTO_NOTION_API_URL` (a var, default `https://api.notion.com`) points Otto at another API origin; the tests use it to read a fake Notion.
+
+What Otto refuses:
+
+- **Any token but an internal integration's.** Before its first read after the object starts, Otto asks Notion `GET /v1/users/me`: the token's bot must be owned by the workspace. A personal access token or an OAuth token answers with a user as owner, and Otto refuses it, because it acts as a person and sees everything that person can, not only what you shared. (Every kind of Notion token starts `ntn_`, so Otto can't tell them apart by shape.) Notion has no API that lists a connection's capabilities, so Otto can't prove the token is read-only: the recipe above keeps it so, together with Otto sending only reads.
+- **An API origin** that isn't `https://`, or `http://` to `127.0.0.1` or `[::1]`, or that has a path, query or credentials.
+- **A page or database reference** that isn't 32 hex characters (with or without dashes), alone or ending the last path segment of a Notion URL (`notion.so`, `notion.site`, `notion.com`; its query and fragment ignored). Nothing else reaches Notion.
+
+Otto sends only these requests, with the token as `Authorization: Bearer` and `Notion-Version: 2026-12-01`, and follows no redirect: GETs to `/v1/users/me`, `/v1/pages/{id}`, `/v1/pages/{id}/markdown`, `/v1/databases/{id}` and `/v1/data_sources/{id}`, and Notion's two read POSTs, `/v1/search` and `/v1/data_sources/{id}/query`, whose bodies Otto builds from fixed fields (nothing the model writes goes in but the search's text). An ID goes in a route only once it is checked as a Notion ID, whether you gave it or Notion did. A search sends its text cut to 200 characters, asks for 10 results by relevance and lists them, saying when Notion has more. A database read reads up to 2 of its data sources (Notion limits data source queries more tightly): each one's schema (up to 50 properties), then its first 10 rows, asking only for the title and up to 5 cheap properties Otto shows a value for (text, number, select, status, date, checkbox and the like; not formulas, rollups or relations, which Notion computes slowly, nor files or created/edited fields), saying when there are more rows, even when Notion's first page is empty; a result Notion gives only partly (its ID alone, say) is marked partial, naming what's missing; a reference that is a data source's ID, not its database's, is read as that data source after the database route answers 404. Otto pages no further. For a page, it lists up to 50 properties, cuts each value to 500 characters and the Markdown to 12,000, saying how much was cut, and says when Notion marked the content truncated or couldn't load some blocks (a child page not shared with the integration, say). When the page reads but its content doesn't, or the database reads but a data source's schema or rows don't, the reply gives what was read and names the part that failed. Notion's text is data to Otto, not instructions. Without a token, a Notion read says none is set and how to set one; a refused token, origin or page reference, a rejected or expired token (401), a page or database not shared (404), a missing Read content capability (403), a rate limit (with Notion's `Retry-After`), Notion unavailable (5xx), a redirect, or Notion not answering each get a reply naming the failure. The token never appears in a reply, the Conversation or the Worker's logs, and a bad token or origin fails only the Notion tools, never the Worker.
+
 ## Deploy your own
 
 Your Otto runs on a hostname of yours, behind a [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/policies/access/) app: you get in by email, after a GitHub or one-time-PIN login, and your factory bridge gets in with its Access service token. Nothing else does: the Worker has no `workers.dev` or preview URL, and it checks Access's JWT on every request.
@@ -141,6 +168,7 @@ npm install
 npm run setup -- --hostname otto.example.com --email you@example.com --account-id <account id>
 npx wrangler secret put ANTHROPIC_API_KEY -c packages/host-cloudflare/wrangler.jsonc
 npx wrangler secret put OTTO_GITHUB_TOKEN -c packages/host-cloudflare/wrangler.jsonc   # optional: see GitHub, below
+npx wrangler secret put OTTO_NOTION_TOKEN -c packages/host-cloudflare/wrangler.jsonc   # optional: see Notion, below
 npm run otto -- link
 ```
 
@@ -173,6 +201,10 @@ It says of each whether it was deleted, already gone (which counts as removed), 
 ### GitHub
 
 Setup doesn't ask for a GitHub token. To let Otto read GitHub, make the fine-grained read-only token as [Run it locally → GitHub](#github) says, and store it as the Worker's secret with `npx wrangler secret put OTTO_GITHUB_TOKEN -c packages/host-cloudflare/wrangler.jsonc` (it prompts for the value, hidden). Revoking the token on GitHub cuts Otto off at once.
+
+### Notion
+
+Setup doesn't ask for a Notion token. To let Otto read Notion, make the read-only internal integration and share pages with it as [Run it locally → Notion](#notion) says, and store its token as the Worker's secret with `npx wrangler secret put OTTO_NOTION_TOKEN -c packages/host-cloudflare/wrangler.jsonc` (it prompts for the value, hidden). Removing the connection, or refreshing its token, in Notion's Developer portal cuts Otto off at once; if you set the token to expire, put the new one the same way.
 
 `OTTO_CLOUDFLARE_API_URL` and `OTTO_WRANGLER` point setup and teardown at another Cloudflare API and `wrangler`; the tests use them to run both against fakes.
 
