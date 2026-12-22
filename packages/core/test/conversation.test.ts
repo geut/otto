@@ -163,6 +163,29 @@ describe("Otto's Conversation over Chord", () => {
 		expect(conversation.answering.value).toBe(false);
 	});
 
+	it("routes /budget, /memory, /needs and /answer each to its own reply in one Otto, without the model", async () => {
+		const calls = { count: 0 };
+		const { otto, conversation } = await linked({ calls });
+		await conversation.say({ text: "/budget", waitForAnswer: true }, context);
+		await otto.say({ sayId: toSayId("r1"), text: "/memory" });
+		await conversation.say({ text: "/needs", waitForAnswer: true }, context);
+		await otto.say({ sayId: toSayId("r2"), text: "/answer n9 1" });
+		const lines = await until(
+			() => texts(conversation),
+			(seen) => seen.length === 8,
+		);
+		expect(lines[0]).toBe("owner: /budget");
+		expect(lines[1]).toMatch(/^otto: Today \(\d{4}-\d{2}-\d{2}, UTC\) Otto has spent 0 tokens/);
+		expect(lines[2]).toBe("owner: /memory");
+		expect(lines[3]).toMatch(/^otto: Otto's Memory, root Topic t0: 0 of 12 entries/);
+		expect(lines[4]).toBe("owner: /needs");
+		expect(lines[5]).toBe("otto: No Needs you is open.");
+		expect(lines[6]).toBe("owner: /answer n9 1");
+		expect(lines[7]).toMatch(/^otto: No Needs you "n9"\. \/needs lists the open ones\./);
+		expect(calls.count).toBe(0);
+		expect(conversation.answering.value).toBe(false);
+	});
+
 	it("answers a line said over Chord, in the Conversation `say` continues", async () => {
 		const { otto, conversation } = await linked();
 		await otto.say({ sayId: toSayId("s1"), text: "one" });
