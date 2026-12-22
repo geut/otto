@@ -2,6 +2,7 @@
 // Otto's post about it starts with, whatever the model writes.
 import type { EntryRecord } from "@earendil-works/pi-durable";
 import { ticketText } from "./factory.ts";
+import { NEEDS_YOU_RESUME_ENTRY } from "./needs-you.ts";
 import type { JudgmentEvent, JudgmentKind, TicketData } from "./protocol.ts";
 
 /** The entry kind a judgment event is placed as: an input the model answers, and no owner line. */
@@ -85,8 +86,9 @@ export function heldJudgmentOf(entry: EntryRecord): string | undefined {
 	return typeof headline === "string" ? posted(headline, HELD_NOTE) : undefined;
 }
 
-/** Whether an entry starts a run: the owner's line, or a judgment event. */
-export const isInputEntry = (entry: EntryRecord) => entry.kind === "pi.user" || entry.kind === JUDGMENT_ENTRY;
+/** Whether an entry starts a run: the owner's line, a judgment event, or the owner's answer to a Needs you. */
+export const isInputEntry = (entry: EntryRecord) =>
+	entry.kind === "pi.user" || entry.kind === JUDGMENT_ENTRY || entry.kind === NEEDS_YOU_RESUME_ENTRY;
 
 /** Otto's post as the owner sees it: the headline first, then what the model wrote (already labelled). */
 export const posted = (headline: string | undefined, text: string) =>

@@ -26,6 +26,14 @@ export {
 } from "./link.ts";
 export { DEFAULT_MODEL, type ModelRef, parseModelRef } from "./model.ts";
 export {
+	type AnswerResult,
+	NEEDS_YOU_ENTRY,
+	type NeedsYouAnswer,
+	type NeedsYouItem,
+	needsYouExtension,
+	raiseNeedsYou,
+} from "./needs-you.ts";
+export {
 	DEFAULT_NOTION_API_URL,
 	NO_NOTION,
 	type NotionClientOptions,

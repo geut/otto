@@ -3,12 +3,20 @@
 // that server's link to Otto; nothing imports this file at run time.
 import type { FollowAttach } from "@earendil-works/chord";
 import type { Context } from "@earendil-works/chord/context";
+import type { NeedsYouOpen } from "@otto/core/conversation";
 import type { Reach } from "./v1.ts";
 
 export type ViewLine = { id: string; who: "owner" | "otto"; text: string };
 
 /** What the bridge shows the TUI: its last copy of Otto's Conversation, and whether it reaches Otto now. */
-export type ViewState = { entries: ViewLine[]; answering: boolean; answer: string; reach: Reach };
+export type ViewState = {
+	entries: ViewLine[];
+	answering: boolean;
+	answer: string;
+	/** The open Needs you items, oldest first. */
+	needsYou: NeedsYouOpen[];
+	reach: Reach;
+};
 
 export type OttoSide = {
 	/** The bridge's view, for `self.follow`: live whatever its link to Otto does. */
