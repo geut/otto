@@ -1,13 +1,16 @@
 import type { FactoryReads } from "./factory.ts";
 import type { Otto } from "./otto.ts";
+import type { BridgeRuns } from "./parked.ts";
 import {
 	type BridgeMessage,
+	type CancelMessage,
 	type OttoMessage,
 	outcomeMessage,
 	PROTOCOL_VERSION,
 	parseBridgeMessage,
 	type ReadName,
 	type ReadResult,
+	type RunMessage,
 	type SayId,
 } from "./protocol.ts";
 
@@ -55,18 +58,27 @@ export type BridgeLinkOptions = {
  * It is also Otto's port to the factory ({@link FactoryReads}): a read goes to the bridge as a `read` message (the host
  * sends it only on a welcomed bridge socket), and settles on the `read_result` with its request ID, whichever welcomed
  * socket brings it.
+ *
+ * It is the port of Otto's parked calls too ({@link BridgeRuns}): a call's `run` goes out when a bridge is linked, every
+ * pending one goes out again after each welcome, and a `result` wakes its call and is acknowledged (`ack`).
  */
-export class BridgeLink implements FactoryReads {
+export class BridgeLink implements FactoryReads, BridgeRuns {
 	readonly #otto: Otto;
-	readonly #send: (message: OttoMessage) => void;
+	readonly #send: (message: OttoMessage) => unknown;
 	readonly #linked: () => boolean;
 	readonly #readTimeoutMs: number;
 	/** Says this process already waits on: a say sent again meanwhile needs no second wait. */
 	readonly #waiting = new Set<SayId>();
+	/** Welcome handoffs in flight: from claiming the resends to retracting the claims of those skipped. */
+	readonly #handoffs = new Set<Promise<void>>();
 	/** Reads waiting for their result, by request ID. */
 	readonly #reads = new Map<string, (result: ReadResult) => void>();
 
-	constructor(otto: Otto, send: (message: OttoMessage) => void, options: BridgeLinkOptions) {
+	/**
+	 * `send` hands a message to the bridge socket open now. It answers `false` when no socket took it (none was open, or
+	 * it closed meanwhile), or throws: a parked call's `run` then counts as never sent.
+	 */
+	constructor(otto: Otto, send: (message: OttoMessage) => unknown, options: BridgeLinkOptions) {
 		this.#otto = otto;
 		this.#send = send;
 		this.#linked = options.linked;
@@ -93,6 +105,41 @@ export class BridgeLink implements FactoryReads {
 		});
 	}
 
+	/** Whether a welcomed bridge socket is open now, as the host says. */
+	linked(): boolean {
+		return this.#linked();
+	}
+
+	/** Send a parked call's `run` or `cancel` to the bridge. Says whether a socket took it; else it is dropped. */
+	send(message: RunMessage | CancelMessage): boolean {
+		try {
+			return this.#send(message) !== false;
+		} catch {
+			// No socket took it: a `run` goes out again after the next welcome, and a `cancel` finds nothing to stop then.
+			return false;
+		}
+	}
+
+	/** Resolves once no welcome's handoff is in flight (see {@link BridgeRuns.settled}). */
+	async settled(): Promise<void> {
+		while (this.#handoffs.size > 0) await Promise.allSettled([...this.#handoffs]);
+	}
+
+	/** Claim the resends, hand over those whose deadline hasn't passed, and retract the claims of the others. */
+	async #resend(): Promise<void> {
+		// Not read (Otto's storage failed): they go out after the next welcome.
+		const runs = await this.#otto.pendingRuns().catch(() => []);
+		// The deadline again at the handoff: it may have passed while they were read. One past it isn't handed over.
+		const skipped: string[] = [];
+		for (const run of runs) {
+			if (run.type === "run" && run.deadline <= this.#otto.harnessNow()) skipped.push(run.requestId);
+			// No socket took it (it closed during the handoff): its claim is retracted too, so it isn't counted as sent.
+			else if (!this.send(run) && run.type === "run") skipped.push(run.requestId);
+		}
+		// Not retracted (Otto's storage failed): they count as sent, so their calls say the outcome is unknown.
+		await this.#otto.skippedRuns(skipped).catch(() => {});
+	}
+
 	/**
 	 * Handle one message from `peer`. Says are answered later, through `send`; the promise settles once the say is
 	 * admitted. A judgment event is acknowledged (`judged`) once admitted, before the promise settles. Only a peer welcomed at this protocol gets anything admitted: a bridge of another protocol is refused and
@@ -100,7 +147,7 @@ export class BridgeLink implements FactoryReads {
 	 */
 	async receive(raw: string | ArrayBuffer, peer: BridgePeer): Promise<void> {
 		const message = parseBridgeMessage(raw);
-		if (message === undefined) return this.#send({ type: "refused", reason: "not a bridge message" });
+		if (message === undefined) return void this.#send({ type: "refused", reason: "not a bridge message" });
 		if (message.type === "hello") {
 			if (message.protocol !== PROTOCOL_VERSION) {
 				this.#send({ type: "refused", reason: `protocol ${message.protocol}; Otto speaks ${PROTOCOL_VERSION}` });
@@ -108,9 +155,19 @@ export class BridgeLink implements FactoryReads {
 				return;
 			}
 			peer.welcome();
-			return this.#send({ type: "welcome", protocol: PROTOCOL_VERSION });
+			this.#send({ type: "welcome", protocol: PROTOCOL_VERSION });
+			// The cancels of requests withdrawn lately go first (again after each welcome, so one a dropped socket lost isn't lost). Every request a parked call still waits on goes out again, under the same request ID: the bridge runs each
+			// once, and sends a result it kept again. Marked sent before it is handed over.
+			const handoff = this.#resend();
+			this.#handoffs.add(handoff);
+			try {
+				await handoff;
+			} finally {
+				this.#handoffs.delete(handoff);
+			}
+			return;
 		}
-		if (!peer.welcomed) return this.#send({ type: "refused", reason: "not welcomed: say hello first" });
+		if (!peer.welcomed) return void this.#send({ type: "refused", reason: "not welcomed: say hello first" });
 		return this.#handle(message, peer);
 	}
 
@@ -151,6 +208,16 @@ export class BridgeLink implements FactoryReads {
 			case "factory_reach":
 				peer.reportFactory(message.reachable);
 				return;
+			case "result": {
+				const { requestId, result } = message;
+				// A result no call waits on (taken already, past its deadline, stopped) is acknowledged `unknown_request`, so
+				// the bridge forgets it. Not delivered (Otto's storage failed): no acknowledgment, and it comes again.
+				await this.#otto.deliverRun(requestId, result).then(
+					(outcome) => this.#send({ type: "ack", requestId, outcome }),
+					() => {},
+				);
+				return;
+			}
 			case "read_result":
 				// A result nothing waits on (it came too late, or twice) is dropped.
 				this.#reads.get(message.requestId)?.(message.result);

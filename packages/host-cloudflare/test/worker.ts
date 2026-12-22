@@ -1,9 +1,13 @@
 // Otto's host for the end-to-end tests: the real object and Worker, with a scripted model, a debug route, and a test-only
 // route for the owner. The model calls `factory_status` for a line about what's running, `factory_ticket` for "why is
 // <ticket> paused?", `factory_stats` for "how is the factory doing?", `github_issue` for "what does <owner/repo#n> say?", `github_pull_request` for "can <owner/repo#n> merge?", `notion_page` for "what does notion page <url or id> say?", `notion_search` for "find <words> in notion",
-// `notion_database` for "what's in notion database <url or id>?", and `ask_owner` for "unsure <topic>".
+// `notion_database` for "what's in notion database <url or id>?", and `ask_owner` for "unsure <topic>". The parked
+// tools: `factory_reply` for "reply to <ticket>: <answer>", `factory_retry` for "retry <ticket>", `factory_start` for
+// "start <owner/repo#n>", and `laptop_run` for "run <command>" ("run within <n> min: <command>" sets its deadline).
 // Memory recall and writes use the shared scripted memoryToolCalls.
 import type { Models, TranscriptContext } from "@earendil-works/pi-ai";
+import type { JsonObject } from "@earendil-works/pi-durable";
+import type { Otto } from "@otto/core";
 import { echoModels, memoryToolCalls } from "@otto/core/testing";
 import { authorize, withCaller } from "../src/access.ts";
 import { resetDue } from "../src/expiry.ts";
@@ -30,6 +34,10 @@ const transcriptOf = (request: TranscriptContext | undefined) =>
 		);
 const HOLD_ALARM = "test:hold-alarm";
 const CLOCK_OFFSET = "test:clock-offset";
+const HARNESS_CLOCK_OFFSET = "test:harness-clock-offset";
+const DELAY_RESULTS = "test:delay-results";
+const DELAYED = Symbol("delayed results");
+const RUN_LINE = /^run (?:within (\d+) min: )?(.+)$/s;
 
 export class TestOtto extends OttoObject {
 	/** Changes whenever the object starts again: after eviction, or after hibernating. */
@@ -84,6 +92,24 @@ export class TestOtto extends OttoObject {
 					line: /^what does \S+ say\?/,
 					tool: "github_issue",
 					args: (line) => ({ ref: line.split(" ")[2] ?? "" }),
+				},
+				{
+					line: /^reply to \S+: /,
+					tool: "factory_reply",
+					args: (line) => {
+						const [, ticket = "", answer = ""] = /^reply to (\S+): (.*)$/s.exec(line) ?? [];
+						return { ticket, answer };
+					},
+				},
+				{ line: /^retry \S+$/, tool: "factory_retry", args: (line) => ({ ticket: line.split(" ")[1] ?? "" }) },
+				{ line: /^start \S+#\d+$/, tool: "factory_start", args: (line) => ({ ref: line.split(" ")[1] ?? "" }) },
+				{
+					line: RUN_LINE,
+					tool: "laptop_run",
+					args: (line): JsonObject => {
+						const [, minutes, command = ""] = RUN_LINE.exec(line) ?? [];
+						return minutes === undefined ? { command } : { command, deadline_minutes: Number(minutes) };
+					},
 				},
 				...memoryToolCalls,
 				// "unsure <topic>": Otto hands the owner a Needs you about it.
@@ -161,6 +187,42 @@ export class TestOtto extends OttoObject {
 		return { instance: this.instance };
 	}
 
+	/**
+	 * The Harness's clock, which parked calls' deadlines are on, moved ahead by the test's offset (`/debug/harness-clock`),
+	 * so a test reaches a deadline without waiting minutes. Kept across hibernation and eviction.
+	 */
+	protected override harnessClockOffset(): number {
+		return this.ctx.storage.kv.get<number>(HARNESS_CLOCK_OFFSET) ?? 0;
+	}
+
+	/**
+	 * Move the Harness's clock `ms` further ahead, and arm the alarm for its wake-up on the moved clock, as it would have
+	 * been armed had the clock always read so. Nothing runs here: a parked call's deadline brought near wakes it through
+	 * the real alarm.
+	 */
+	async advanceHarnessClock(ms: number): Promise<{ instance: string; harnessNow: number; alarm: number | null }> {
+		this.ctx.storage.kv.put(HARNESS_CLOCK_OFFSET, this.harnessClockOffset() + ms);
+		await this.armHarnessWake();
+		return { instance: this.instance, harnessNow: this.otto.harnessNow(), alarm: await this.ctx.storage.getAlarm() };
+	}
+
+	/**
+	 * While set (`ms` > 0), each result the bridge sends is delivered to its parked call only `ms` later, past the check
+	 * of the socket it came on: a test replaces that socket meanwhile. Kept across hibernation.
+	 */
+	async delayResults(ms: number): Promise<void> {
+		this.ctx.storage.kv.put(DELAY_RESULTS, ms);
+		const otto = this.otto as Otto & { [DELAYED]?: true };
+		if (otto[DELAYED]) return;
+		otto[DELAYED] = true;
+		const deliver = otto.deliverRun.bind(otto);
+		otto.deliverRun = async (requestId, result) => {
+			const wait = this.ctx.storage.kv.get<number>(DELAY_RESULTS) ?? 0;
+			if (wait > 0) await scheduler.wait(wait);
+			return deliver(requestId, result);
+		};
+	}
+
 	/** Hold the alarm back, or let it go (it runs again from the next time it is armed). */
 	async holdAlarm(hold: boolean): Promise<void> {
 		await this.ctx.storage.put(HOLD_ALARM, hold);
@@ -198,6 +260,12 @@ export class TestOtto extends OttoObject {
 			chords: this.ctx.getWebSockets(CHORD).length,
 			/** Every message a socket sent this instance (since it last started). */
 			received: this.#received,
+			/** The requests parked calls wait on: ID, action, deadline (Harness clock), and whether each may have been sent. */
+			parked: await this.otto.parkedRuns(),
+			/** The Harness's clock (see `/debug/harness-clock`). */
+			harnessNow: this.otto.harnessNow(),
+			/** When the Harness next needs a running process: `active` while work runs, `at` its earliest sleep. */
+			harnessWake: this.otto.wake(),
 		};
 	}
 }
@@ -215,6 +283,15 @@ export default {
 		// `?at=<epoch ms>`: the budget's clock reads that time now, and runs on from there.
 		// The model's context starts fresh (pi-durable's reset), with the Conversation's lines kept.
 		if (pathname === "/debug/reset-context") return Response.json(await otto().resetContext());
+		// `?ms=<n>`: the Harness's clock (parked calls' deadlines) jumps n ms further ahead; the alarm is armed for it.
+		if (pathname === "/debug/harness-clock") {
+			return Response.json(await otto().advanceHarnessClock(Number(url.searchParams.get("ms"))));
+		}
+		// `?ms=<n>`: each bridge result is delivered n ms after it comes (0 stops it).
+		if (pathname === "/debug/delay-results") {
+			await otto().delayResults(Number(url.searchParams.get("ms")));
+			return new Response(null, { status: 204 });
+		}
 		if (pathname === "/debug/clock") return Response.json(await otto().setClock(Number(url.searchParams.get("at"))));
 		// A raw owner socket, no Chord link (the phone's is `/chord`): this verifies an owner's Access login the way the
 		// Worker does and hands the upgrade to the real object, so a test can hold an owner socket next to the bridge's.
