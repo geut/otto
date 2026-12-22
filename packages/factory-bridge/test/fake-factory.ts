@@ -2,14 +2,29 @@
 // The bridge's unit and e2e tests use it, and so can the host's e2e test (import it from this file). It can be stopped,
 // to play a factory that is down. Its event stream (`GET /v1/events`) serves the events a test emits, as the factory's
 // does: `: from revision N` first, `id`/`event`/`data` per event, `since` or `Last-Event-ID` to resume, and heartbeat
-// comments; a test can drop or stall its open streams.
-import { createServer, type IncomingHttpHeaders, type ServerResponse } from "node:http";
+// comments; a test can drop or stall its open streams. Its act routes (`POST /v1/tickets/{key}/replies`, `/retries`,
+// `POST /v1/tickets`) answer `202 {message, revision, ticket}` or a problem, need scope `act`, record the command with
+// its actor (client `otto`, on behalf of the `x-factory-on-behalf-of` header), and answer a repeated `idempotency-key`
+// with its first result.
+import { createServer, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 
 export type FactoryRequest = {
 	readonly method: string;
 	/** The path with its query, as sent. */
 	readonly path: string;
 	readonly headers: IncomingHttpHeaders;
+	/** The body, as sent (empty for a GET). */
+	readonly body: string;
+};
+
+/** A command the fake factory accepted, as it records it. */
+export type FactoryCommand = {
+	readonly kind: "reply" | "retry" | "start";
+	readonly ticket: string;
+	readonly body: unknown;
+	readonly actor: { readonly client: string; readonly onBehalfOf: string | null };
+	readonly idempotencyKey: string | null;
+	readonly revision: number;
 };
 
 export type CannedAnswer = {
@@ -35,7 +50,9 @@ export type FakeFactory = {
 	readonly requests: FactoryRequest[];
 	/** Every request but those for the event stream, which `otto link` holds open whenever it has a token. */
 	readonly reads: FactoryRequest[];
-	/** Answer `path` (with its query, as sent) with this from now on. */
+	/** Every command accepted, once each (a repeated idempotency key isn't applied again). */
+	readonly commands: FactoryCommand[];
+	/** Answer `path` (with its query, as sent) with this from now on; a POST route is keyed `POST <path>`. */
 	set(path: string, answer: CannedAnswer): void;
 	/** Answer `path` as the factory would again (for `/v1/events`, its stream). */
 	unset(path: string): void;
@@ -194,7 +211,7 @@ export function defaultAnswers(): Record<string, CannedAnswer> {
 				workValidation: { ranMs: 0, requested: 0, reused: 0, reusedMs: 0, submissions: 46 },
 			},
 		},
-		"/v1/me": { body: { name: "otto", onBehalfOf: null, scope: "read" } },
+		"/v1/me": { body: { name: "otto", onBehalfOf: null, scope: "act" } },
 		"/v1/tickets?status=open": {
 			body: {
 				items: [
@@ -241,11 +258,71 @@ export function defaultAnswers(): Record<string, CannedAnswer> {
 	};
 }
 
-/** Start a fake factory. Requests without `Authorization: Bearer <token>` get a 401 problem. */
+/** The tickets the fake factory acts on: the paused one (waiting for a reply) and the open one. */
+const ACTIONABLE = new Map([
+	[PAUSED_KEY, { ref: PAUSED_REF, waiting: true }],
+	["geut-otto-7-ab6b5d15", { ref: "geut/otto#7", waiting: false }],
+]);
+
+/**
+ * Start a fake factory. Requests without `Authorization: Bearer <token>` get a 401 problem. `scope` is the token's
+ * (`act` by default): a `read` token gets `insufficient_scope` on the act routes.
+ */
 export async function startFakeFactory(
-	options: { token?: string; answers?: Record<string, CannedAnswer>; port?: number } = {},
+	options: { token?: string; answers?: Record<string, CannedAnswer>; port?: number; scope?: "read" | "act" } = {},
 ): Promise<FakeFactory> {
 	const token = options.token ?? FACTORY_TOKEN;
+	const scope = options.scope ?? "act";
+	const commands: FactoryCommand[] = [];
+	/** The first answer to each idempotency key. */
+	const firstAnswers = new Map<string, CannedAnswer>();
+	let revision = 100;
+	/** An act route's answer, as the factory would give it. */
+	const act = (path: string, headers: IncomingHttpHeaders, body: string): CannedAnswer => {
+		if (scope !== "act") return problem(403, "insufficient_scope", "This route needs scope act.");
+		let parsed: unknown;
+		try {
+			parsed = body === "" ? {} : JSON.parse(body);
+		} catch {
+			return problem(400, "validation_error", "The request is invalid.");
+		}
+		const fields = (typeof parsed === "object" && parsed !== null ? parsed : {}) as Record<string, unknown>;
+		const record = (kind: FactoryCommand["kind"], ticket: string, message: string): CannedAnswer => {
+			revision += 1;
+			const onBehalfOf = headers["x-factory-on-behalf-of"];
+			const key = headers["idempotency-key"];
+			commands.push({
+				kind,
+				ticket,
+				body: parsed,
+				actor: { client: "otto", onBehalfOf: typeof onBehalfOf === "string" ? onBehalfOf : null },
+				idempotencyKey: typeof key === "string" ? key : null,
+				revision,
+			});
+			return { status: 202, body: { message, revision, ticket } };
+		};
+		const route = /^\/v1\/tickets\/([^/?]+)\/(replies|retries)$/.exec(path);
+		if (route !== null) {
+			const [, key = "", kind] = route;
+			const ticket = ACTIONABLE.get(key);
+			if (ticket === undefined) return problem(404, "ticket_not_found", "Ticket not found.");
+			if (kind === "replies") {
+				if (typeof fields.answer !== "string" || fields.answer === "")
+					return problem(400, "validation_error", "The request is invalid.");
+				if (!ticket.waiting) return problem(409, "not_waiting_for_reply", "The ticket isn't waiting for a reply.");
+				return record("reply", key, "Answered the agent; the ticket goes on.");
+			}
+			return record("retry", key, "Retrying the step that failed.");
+		}
+		if (path === "/v1/tickets") {
+			if (typeof fields.ref !== "string" || fields.ref === "")
+				return problem(400, "validation_error", "The request is invalid.");
+			const found = [...ACTIONABLE].find(([, ticket]) => ticket.ref === fields.ref);
+			const key = found?.[0] ?? `${fields.ref.replace(/[^a-z0-9]+/gi, "-").toLowerCase()}-5ca1ab1e`;
+			return record("start", key, `Started ticket ${key}.`);
+		}
+		return problem(404, "not_found", "Not found.");
+	};
 	const answers = new Map(Object.entries(options.answers ?? defaultAnswers()));
 	const requests: FactoryRequest[] = [];
 	const events: FactoryEvent[] = [];
@@ -275,9 +352,13 @@ export async function startFakeFactory(
 		});
 	};
 	const server = createServer((req, res) => {
+		const chunks: Buffer[] = [];
+		req.on("data", (chunk: Buffer) => chunks.push(chunk));
+		req.on("end", () => handle(req, res, Buffer.concat(chunks).toString("utf8")));
+	});
+	const handle = (req: IncomingMessage, res: ServerResponse, body: string) => {
 		const path = req.url ?? "/";
-		requests.push({ method: req.method ?? "", path, headers: req.headers });
-		req.resume();
+		requests.push({ method: req.method ?? "", path, headers: req.headers, body });
 		if (
 			req.method === "GET" &&
 			req.headers.authorization === `Bearer ${token}` &&
@@ -289,14 +370,16 @@ export async function startFakeFactory(
 		const answer =
 			req.headers.authorization !== `Bearer ${token}`
 				? problem(401, "unauthorized", "A valid bearer token is required.")
-				: req.method !== "GET"
-					? problem(405, "method_not_allowed", "Method not allowed.")
-					: (answers.get(path) ??
-						(/^\/v1\/tickets\/[^/?]+(?:\/runs)?(?:\?|$)/.test(path)
-							? problem(404, "ticket_not_found", "Ticket not found.")
-							: /^\/v1\/tickets\?/.test(path)
-								? { body: { items: [], nextCursor: null } }
-								: problem(404, "not_found", "Not found.")));
+				: req.method === "POST"
+					? (answers.get(`POST ${path}`) ?? idempotent(req.headers, () => act(path, req.headers, body)))
+					: req.method !== "GET"
+						? problem(405, "method_not_allowed", "Method not allowed.")
+						: (answers.get(path) ??
+							(/^\/v1\/tickets\/[^/?]+(?:\/runs)?(?:\?|$)/.test(path)
+								? problem(404, "ticket_not_found", "Ticket not found.")
+								: /^\/v1\/tickets\?/.test(path)
+									? { body: { items: [], nextCursor: null } }
+									: problem(404, "not_found", "Not found.")));
 		const respond = () => {
 			if (answer.destroy) return void res.socket?.destroy();
 			if (answer.hang) {
@@ -308,7 +391,15 @@ export async function startFakeFactory(
 		};
 		if (answer.delayMs === undefined) respond();
 		else setTimeout(respond, answer.delayMs);
-	});
+	};
+	/** A repeated idempotency key gets its first answer, and nothing is applied again. */
+	const idempotent = (headers: IncomingHttpHeaders, answer: () => CannedAnswer): CannedAnswer => {
+		const key = headers["idempotency-key"];
+		if (typeof key !== "string") return answer();
+		const first = firstAnswers.get(key) ?? answer();
+		firstAnswers.set(key, first);
+		return first;
+	};
 	// On `port` when given: a factory that comes back where the bridge looks for it.
 	await new Promise<void>((resolve) => server.listen(options.port ?? 0, "127.0.0.1", resolve));
 	const { port } = server.address() as { port: number };
@@ -316,6 +407,7 @@ export async function startFakeFactory(
 		url: `http://127.0.0.1:${port}`,
 		token,
 		requests,
+		commands,
 		get reads() {
 			return requests.filter(({ path }) => !/^\/v1\/events(?:\?|$)/.test(path));
 		},

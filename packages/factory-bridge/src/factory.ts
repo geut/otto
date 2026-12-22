@@ -1,4 +1,5 @@
-// The bridge's side of the factory: its configuration, its read-only token, and the GET-only proxy behind Otto's reads.
+// The bridge's side of the factory: its configuration, its token, the GET-only proxy behind Otto's reads, and the three
+// factory actions Otto may ask for (reply, retry, start) as fixed POST routes.
 //
 // The token never leaves this process except as the `Authorization` header of a request to the configured factory
 // origin. Nothing here puts a configured value in an error message: a message says what is wrong, not what was given.
@@ -9,6 +10,7 @@ import { join } from "node:path";
 import { arr, bool, compile, int, nullable, num, obj, oneOf, opt, type Static, str } from "@earendil-works/pi-schema";
 import {
 	type AgentBrief,
+	type CommandAccepted,
 	isoTime,
 	parseJson,
 	READ_NAMES,
@@ -16,6 +18,8 @@ import {
 	type ReadName,
 	type ReadResult,
 	type RunBrief,
+	type RunFailure,
+	type RunResult,
 	type StatsData,
 	type StatusData,
 	type TicketBrief,
@@ -28,13 +32,13 @@ import { Redactor, urlHoldsSecret } from "./redact.ts";
 export const DEFAULT_FACTORY_URL = "http://127.0.0.1:7731";
 export const TOKEN_FILE = "factory-token";
 export const MAKE_A_TOKEN =
-	"Make one with `factory token create otto --scope read` (run it in the repo that owns .factory/), then set " +
+	"Make one with `factory token create otto --scope act` (run it in the repo that owns .factory/), then set " +
 	`OTTO_FACTORY_TOKEN or write it to $OTTO_HOME/${TOKEN_FILE} with mode 0600.`;
 
 export type FactoryConfig = {
 	/** The factory's origin, such as `http://127.0.0.1:7731`. */
 	readonly url: URL;
-	/** The `otto` client's read token, when one is configured. */
+	/** The `otto` client's token (scope `act`), when one is configured. */
 	readonly token: string | undefined;
 };
 
@@ -230,6 +234,8 @@ const Agent = obj(
 	{ open: true },
 );
 const AgentList = compile(obj({ items: arr(Agent) }, { open: true }));
+// What the factory answers an accepted command. Open: only these three fields leave.
+const Accepted = compile(obj({ message: str(), revision: int({ minimum: 0 }), ticket: str() }, { open: true }));
 const Me = obj({ name: str(), scope: oneOf(["read", "act"]) }, { open: true });
 const me = compile(Me);
 export type FactoryClient = { readonly name: string; readonly scope: Static<typeof Me>["scope"] };
@@ -258,6 +264,22 @@ export type FactoryOptions = {
 };
 
 type Got<T> = { ok: true; data: T } | { ok: false; failure: ReadFailure };
+
+/** The factory actions Otto may ask the bridge for. */
+export const FACTORY_ACTIONS = ["factory_reply", "factory_retry", "factory_start"] as const;
+export type FactoryAction = (typeof FACTORY_ACTIONS)[number];
+export const isFactoryAction = (action: string): action is FactoryAction =>
+	(FACTORY_ACTIONS as readonly string[]).includes(action);
+
+/** Who the bridge acts for, as the factory records it beside the client (`otto`). Stored by the factory, unverified. */
+export const ON_BEHALF_OF = "owner";
+/** An action waits for the factory at most this long, however far its run's deadline is. */
+const MAX_ACTION_MS = 5 * 60_000;
+/** The longest answer the bridge passes on to a ticket. */
+const MAX_ANSWER_LENGTH = 20_000;
+
+/** A POST the bridge makes: its JSON body and its idempotency key (the run's request ID). */
+type Post = { readonly body: unknown; readonly idempotencyKey: string };
 
 /** An attention item as the bridge itself keeps it, to tell one state of a ticket from another. Never sent to Otto. */
 export type AttentionState = { readonly id: string | undefined; readonly kind: string; readonly status: string };
@@ -360,6 +382,90 @@ export class Factory {
 		}
 	}
 
+	/**
+	 * One of Otto's factory actions, as a fixed POST route with the token, `Idempotency-Key: <requestId>` (so sending it
+	 * again gets the factory's first result, never a second command) and `X-Factory-On-Behalf-Of: owner`. Never throws.
+	 * An unknown action, a bad parameter, or no token is refused before the network. It waits for the factory until
+	 * `deadline` (epoch milliseconds), at most five minutes.
+	 */
+	async act(
+		action: string,
+		params: unknown,
+		{ requestId, deadline }: { requestId: string; deadline: number },
+	): Promise<RunResult> {
+		const result = await this.#act(action, params, requestId, deadline);
+		return result.ok ? result : { ok: false as const, failure: runFailure(result.failure) };
+	}
+
+	async #act(action: string, params: unknown, requestId: string, deadline: number): Promise<Got<CommandAccepted>> {
+		if (!isFactoryAction(action)) return refused(`no factory action named ${JSON.stringify(action.slice(0, 64))}`);
+		if (this.#token === undefined) return refused(`no factory token configured. ${MAKE_A_TOKEN}`);
+		if (requestId.length < 1 || requestId.length > 255) return refused("the request ID can't be an idempotency key");
+		const signal = AbortSignal.timeout(Math.max(0, Math.min(deadline - Date.now(), MAX_ACTION_MS)));
+		const post = (route: string, body: unknown) => this.#post(route, { body, idempotencyKey: requestId }, signal);
+		switch (action) {
+			case "factory_reply": {
+				const given = onlyParams(params, ["ticket", "answer"], ["ticket", "answer"]);
+				if (given?.ticket === undefined || given.answer === undefined || given.answer.trim() === "")
+					return refused("factory_reply takes ticket (a key or a ref) and answer (some text)");
+				if (given.answer.length > MAX_ANSWER_LENGTH)
+					return refused(`the answer is longer than ${MAX_ANSWER_LENGTH} characters`);
+				if (!isTicketKey(given.ticket) && !TICKET_REF.test(given.ticket)) return refused(TICKET_PARAM);
+				const key = await this.#keyOf(given.ticket, signal);
+				if (!key.ok) return key;
+				return post(`/v1/tickets/${encodeURIComponent(key.data)}/replies`, { answer: given.answer });
+			}
+			case "factory_retry": {
+				const ticket = onlyParams(params, ["ticket"], ["ticket"])?.ticket;
+				if (ticket === undefined) return refused("factory_retry takes one parameter, ticket: a key or a ref");
+				if (!isTicketKey(ticket) && !TICKET_REF.test(ticket)) return refused(TICKET_PARAM);
+				const key = await this.#keyOf(ticket, signal);
+				if (!key.ok) return key;
+				return post(`/v1/tickets/${encodeURIComponent(key.data)}/retries`, {});
+			}
+			case "factory_start": {
+				const ref = onlyParams(params, ["ref"], ["ref"])?.ref;
+				if (ref === undefined || !TICKET_REF.test(ref))
+					return refused("factory_start takes one parameter, ref: an issue as owner/repo#n");
+				return post("/v1/tickets", { ref });
+			}
+			default: {
+				const _exhaustive: never = action;
+				return refused("unknown action");
+			}
+		}
+	}
+
+	/** A ticket key as given, or a ref's ticket key as the factory finds it (as the `ticket` read does). */
+	async #keyOf(ticket: string, deadline: AbortSignal): Promise<Got<string>> {
+		if (isTicketKey(ticket)) return { ok: true, data: ticket };
+		return this.#keyByRef(ticket, deadline);
+	}
+
+	/** POST one fixed route with a JSON body; the factory's `202` is the command it accepted. */
+	async #post(route: string, post: Post, deadline: AbortSignal): Promise<Got<CommandAccepted>> {
+		const sent = await this.#send(route, "application/json", deadline, { post });
+		if (!sent.ok) return sent;
+		const response = sent.data;
+		let body: string;
+		try {
+			body = await response.text();
+		} catch {
+			this.#reached(false);
+			// Sent, and its answer lost: whether the factory took it is unknown. Sent again, the key gets the first result.
+			return unreachable(deadline.aborted ? TOO_LATE : "the factory's answer broke off");
+		}
+		if (response.status < 200 || response.status >= 300) {
+			return { ok: false, failure: problemOf(response.status, body) };
+		}
+		const accepted = parseJson(body, Accepted.check);
+		if (accepted === undefined) {
+			return { ok: false, failure: { kind: "factory_error", type: "unexpected_response", status: response.status } };
+		}
+		const { message, revision, ticket } = accepted;
+		return { ok: true, data: { message, revision, ticket } };
+	}
+
 	/** Which client the token reads as (`GET /v1/me`). */
 	async me(): Promise<Got<FactoryClient>> {
 		const got = await this.#get("/v1/me", me.check, AbortSignal.timeout(this.#timeoutMs));
@@ -437,12 +543,19 @@ export class Factory {
 
 	/** A ref's ticket: the factory's search by ref (open or finished), then that ticket by its key. */
 	async #ticketByRef(ref: string, deadline: AbortSignal): Promise<ReadResult> {
+		const key = await this.#keyByRef(ref, deadline);
+		if (!key.ok) return key;
+		return this.#ticket(key.data, deadline);
+	}
+
+	/** A ref's ticket key: the factory's search by ref (open or finished). */
+	async #keyByRef(ref: string, deadline: AbortSignal): Promise<Got<string>> {
 		const query = new URLSearchParams({ ref, status: "all" });
 		const page = await this.#get(`/v1/tickets?${query}`, TicketPage.check, deadline);
 		if (!page.ok) return page;
 		const found = page.data.items.find((ticket) => ticket.displayRef === ref) ?? page.data.items[0];
 		if (found === undefined || !isTicketKey(found.key)) return NO_SUCH_TICKET;
-		return this.#ticket(found.key, deadline);
+		return { ok: true, data: found.key };
 	}
 
 	async #ticket(key: string, deadline: AbortSignal): Promise<ReadResult> {
@@ -520,14 +633,15 @@ export class Factory {
 	}
 
 	/**
-	 * Send a GET for one fixed route on the factory's origin, with the token only in `Authorization`, following no
-	 * redirect, straight to a loopback address over plaintext. Every request to the factory goes through here.
+	 * Send a GET (or, with `post`, a POST with a JSON body and an idempotency key) for one fixed route on the factory's
+	 * origin, with the token only in `Authorization`, following no redirect, straight to a loopback address over
+	 * plaintext. Every request to the factory goes through here.
 	 */
 	async #send(
 		route: string,
 		accept: string,
 		deadline: AbortSignal,
-		{ answerReaches = true }: { answerReaches?: boolean } = {},
+		{ answerReaches = true, post }: { answerReaches?: boolean; post?: Post } = {},
 	): Promise<Got<Response>> {
 		const token = this.#token;
 		if (token === undefined) return refused(`no factory token configured. ${MAKE_A_TOKEN}`);
@@ -542,8 +656,19 @@ export class Factory {
 		let response: Response;
 		try {
 			const init: RequestInit & { dispatcher?: Dispatcher } = {
-				method: "GET",
-				headers: { authorization: `Bearer ${token}`, accept },
+				...(post === undefined
+					? { method: "GET", headers: { authorization: `Bearer ${token}`, accept } }
+					: {
+							method: "POST",
+							headers: {
+								authorization: `Bearer ${token}`,
+								accept,
+								"content-type": "application/json",
+								"idempotency-key": post.idempotencyKey,
+								"x-factory-on-behalf-of": ON_BEHALF_OF,
+							},
+							body: JSON.stringify(post.body),
+						}),
 				redirect: "manual",
 				signal: deadline,
 				...(url.protocol === "http:" ? { dispatcher: directAgent() } : {}),
@@ -568,6 +693,13 @@ function problemOf(status: number, body: string): ReadFailure {
 }
 
 const TOO_LATE = "the factory didn't answer in time";
+
+const TICKET_PARAM = "ticket must be a ticket key (<slug>-<hash8>) or a ref (owner/repo#n)";
+
+/** A read's failure as a run's: the bridge itself is never unreachable to itself. */
+function runFailure(failure: ReadFailure): RunFailure {
+	return failure.kind === "bridge_unreachable" ? { kind: "factory_unreachable", detail: failure.detail } : failure;
+}
 
 /**
  * A ticket key as the bridge takes it from Otto: `<slug>-<hash8>`, lower-case letters, digits and hyphens only, so never

@@ -253,7 +253,7 @@ describe("Otto answers what's running from the factory", () => {
 
 	it("answers at once when the only welcomed bridge was replaced, and the new one isn't welcomed yet", async () => {
 		const first = await rawBridge(bridgeUrl());
-		first.send({ type: "hello", protocol: 4 });
+		first.send({ type: "hello", protocol: 5 });
 		await first.next("welcome");
 		// A newer connection replaces it, and says nothing yet: neither can take a read.
 		const second = await rawBridge(bridgeUrl());
@@ -267,7 +267,7 @@ describe("Otto answers what's running from the factory", () => {
 
 	it("with the bridge linked but not answering a read, says within seconds that the bridge can't be reached", async () => {
 		const silent = await rawBridge(bridgeUrl());
-		silent.send({ type: "hello", protocol: 4 });
+		silent.send({ type: "hello", protocol: 5 });
 		await silent.next("welcome");
 		const sent = Date.now();
 		silent.send({ type: "say", sayId: "silent-bridge", text: "what's running, silent bridge?" });

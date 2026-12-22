@@ -143,7 +143,7 @@ describe("otto link and the factory token", () => {
 			});
 
 			const { stdout } = (await otto(env, "status")) as { stdout: string };
-			expect(stdout).toContain(`factory ${factory.url} as otto (scope read)`);
+			expect(stdout).toContain(`factory ${factory.url} as otto (scope act)`);
 			expect(stdout).toMatch(/^events following, last revision 0, 0 judgment events wait$/m);
 
 			// Every factory request was a GET to a fixed read route, with the token as a bearer.
@@ -421,7 +421,7 @@ describe("otto link and the factory token", () => {
 		const env = { OTTO_HOME: home, OTTO_URL: ottoServer.url, OTTO_FACTORY_URL: factory.url };
 		const bridge = link(env);
 		await bridge.until("linked to Otto");
-		expect(bridge.output()).toContain("factory token create otto --scope read");
+		expect(bridge.output()).toContain("factory token create otto --scope act");
 		expect(bridge.output()).toContain("Says to Otto still work");
 
 		const { stdout } = (await otto(env, "say", "hello")) as { stdout: string };

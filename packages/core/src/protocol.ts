@@ -6,6 +6,11 @@
 //
 // Otto asks the bridge for a factory read by name (`read`), and the bridge answers with a `read_result`. The names are an
 // allowlist the bridge keeps; there is no free-form path. The bridge's factory token never crosses the link.
+//
+// Otto asks the bridge to act (`run`: reply to a ticket, retry one, start one, run a command) as a parked call: Otto
+// keeps the request until its `result` comes, sends it again after each `welcome`, and acknowledges the result (`ack`).
+// The bridge runs a request ID at most once, and sends a kept result again when the request comes again. `cancel`
+// tells it Otto no longer waits (a deadline passed, or the owner stopped the call).
 import {
 	arr,
 	bool,
@@ -24,7 +29,7 @@ import {
 	unsafe,
 } from "@earendil-works/pi-schema";
 
-export const PROTOCOL_VERSION = 4;
+export const PROTOCOL_VERSION = 5;
 
 /** The ID the bridge gives a say. Made only by {@link toSayId}, {@link newSayId} or a checked message. */
 export type SayId = string & { readonly __brand: "SayId" };
@@ -190,6 +195,47 @@ const judgmentEvent = compile(JudgmentEvent);
 
 export const isJudgmentEvent = (value: unknown): value is JudgmentEvent => judgmentEvent.check(value);
 
+/** What Otto may ask the bridge to run. An action stays a string on the wire, so a bridge can refuse one it lacks. */
+export const RUN_ACTIONS = ["factory_reply", "factory_retry", "factory_start", "command"] as const;
+export const RunAction = oneOf(RUN_ACTIONS);
+export type RunAction = Static<typeof RunAction>;
+
+/** What the factory answers an accepted command: what it did (for people), the event revision, and the ticket's key. */
+export const CommandAccepted = obj({ message: str(), revision: int({ minimum: 0 }), ticket: str() });
+export type CommandAccepted = Static<typeof CommandAccepted>;
+
+/** How a `command` run ended: its exit code and the tail of its output. */
+export const CommandOutput = obj({ exitCode: int(), output: str() });
+export type CommandOutput = Static<typeof CommandOutput>;
+
+/**
+ * Why a run has no data. `factory_error`, `factory_unreachable` and `refused` mean what they mean for a read.
+ * `interrupted`: the bridge lost the run midway (it restarted while a command ran), so its outcome is unknown.
+ */
+export const RunFailure = union([
+	obj({ kind: lit("factory_unreachable"), detail: opt(str()) }),
+	obj({ kind: lit("factory_error"), type: str(), status: int() }),
+	obj({ kind: lit("refused"), reason: str() }),
+	obj({ kind: lit("interrupted"), detail: opt(str()) }),
+]);
+export type RunFailure = Static<typeof RunFailure>;
+
+/** A run's result: the factory's acceptance of a factory action, a command's output, or why there is none. */
+export const RunResult = union([
+	obj({ ok: lit(true), data: union([CommandAccepted, CommandOutput]) }),
+	obj({ ok: lit(false), failure: RunFailure }),
+]);
+export type RunResult = Static<typeof RunResult>;
+
+/**
+ * What Otto acknowledges a `result` with: the signal's outcome for its parked call (`delivered`; `duplicate`, a result
+ * already taken; `closed`, the call ended first; `invalid`; `not_found`), or `unknown_request` when Otto waits on no
+ * such request (it was taken, its deadline passed, or it was stopped). Every one is final: the bridge may forget it.
+ */
+export const ACK_OUTCOMES = ["delivered", "duplicate", "invalid", "closed", "not_found", "unknown_request"] as const;
+export const AckOutcome = oneOf(ACK_OUTCOMES);
+export type AckOutcome = Static<typeof AckOutcome>;
+
 const Hello = obj({ type: lit("hello"), protocol: int() });
 /** A judgment event, sent once it is recorded and again after each welcome until Otto acknowledges it. */
 const Judgment = obj({ type: lit("judgment"), ...judgmentFields });
@@ -205,6 +251,8 @@ const StatusUpdate = obj({ type: lit("status"), data: StatusData });
  * after each welcome and whenever that changes. Otto keeps the latest with the bridge's socket.
  */
 const FactoryReach = obj({ type: lit("factory_reach"), reachable: bool() });
+/** The result of a run Otto asked for: sent once it is known, and again when the run is sent again, until acknowledged. */
+const ResultMessage = obj({ type: lit("result"), requestId: RequestId, result: RunResult });
 
 const Welcome = obj({ type: lit("welcome"), protocol: int() });
 const Answer = obj({ type: lit("answer"), sayId: SayId, text: str() });
@@ -221,9 +269,37 @@ const Read = obj({ type: lit("read"), requestId: RequestId, read: str(), params:
 /** Otto admitted the judgment event at this revision durably: the bridge may forget it. */
 const Judged = obj({ type: lit("judged"), revision: int({ minimum: 0 }) });
 
-export const BridgeMessage = union([Hello, Say, ReadResultMessage, Judgment, StatusUpdate, FactoryReach]);
+/**
+ * Ask the bridge to run `action` once, under `requestId`, and send its `result`. Sent again with the same request ID
+ * after each welcome until the result comes. `deadline` (epoch milliseconds) is when Otto stops waiting: the bridge
+ * stops a command then, in case the `cancel` never comes. As for a read, the wire checks the envelope: the action and
+ * its `params` are the bridge's to judge, so one it lacks gets a `refused` result.
+ */
+const Run = obj({
+	type: lit("run"),
+	requestId: RequestId,
+	action: str(),
+	params: unknown(),
+	deadline: int({ minimum: 0 }),
+});
+export type RunMessage = Static<typeof Run>;
+/** Otto took the result of `requestId` (or knows no such request): the bridge may forget it. */
+const Ack = obj({ type: lit("ack"), requestId: RequestId, outcome: AckOutcome });
+/** Otto no longer waits on `requestId`: its deadline passed, or the owner stopped the call. */
+const Cancel = obj({ type: lit("cancel"), requestId: RequestId });
+export type CancelMessage = Static<typeof Cancel>;
+
+export const BridgeMessage = union([
+	Hello,
+	Say,
+	ReadResultMessage,
+	Judgment,
+	StatusUpdate,
+	FactoryReach,
+	ResultMessage,
+]);
 export type BridgeMessage = Static<typeof BridgeMessage>;
-export const OttoMessage = union([Welcome, Answer, Unanswered, Refused, Read, Judged]);
+export const OttoMessage = union([Welcome, Answer, Unanswered, Refused, Read, Judged, Run, Ack, Cancel]);
 export type OttoMessage = Static<typeof OttoMessage>;
 
 const bridgeMessage = compile(BridgeMessage);

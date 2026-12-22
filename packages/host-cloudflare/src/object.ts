@@ -7,6 +7,7 @@ import type { Report, Wake } from "@earendil-works/pi-durable";
 import { openDurableObjectSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import {
 	BridgeLink,
+	type BridgeRuns,
 	type FactoryReads,
 	githubClient,
 	notionClient,
@@ -90,8 +91,16 @@ export class OttoObject extends DurableObject<Env> {
 
 			// The factory read tools read through the bridge's link, which exists only once Otto is open.
 			const factory: FactoryReads = { read: (name, params) => this.#link.read(name, params) };
+			// Parked calls go through the same link. A call the Harness resumes while Otto opens finds no link yet: nothing
+			// is linked then, and its request goes out after the bridge's next welcome.
+			const runs: BridgeRuns = {
+				linked: () => this.#link?.linked() ?? false,
+				send: (message) => this.#link?.send(message) ?? false,
+				settled: async () => this.#link?.settled(),
+			};
 			this.#otto = await Otto.open({
 				factory,
+				runs,
 				// The object reads GitHub itself, so it reads while the laptop sleeps. A bad token or origin fails only the
 				// GitHub tools, each time one runs; the client checks them before any request.
 				github: githubClient({
@@ -110,6 +119,7 @@ export class OttoObject extends DurableObject<Env> {
 				model: parseModelRef(env.OTTO_MODEL),
 				dailyBudgetTokens: parseDailyBudget(env.OTTO_DAILY_BUDGET_TOKENS),
 				now: () => Date.now() + this.clockOffset(),
+				harnessNow: () => Date.now() + this.harnessClockOffset(),
 				wakeHost: (wake) =>
 					this.#arm(wake).catch((error: unknown) => {
 						// A missing alarm could strand work: reset, and arm again on the next start.
@@ -152,6 +162,19 @@ export class OttoObject extends DurableObject<Env> {
 	 */
 	protected clockOffset(): number {
 		return 0;
+	}
+
+	/**
+	 * How far ahead of the object's clock the Harness's clock reads, which parked calls' deadlines are on: none. Tests
+	 * move it ahead, to reach a deadline without waiting. Read synchronously: the Harness asks for it inside its commits.
+	 */
+	protected harnessClockOffset(): number {
+		return 0;
+	}
+
+	/** Arm the alarm for the Harness's wake-up as it stands, on the object's clock (after `harnessClockOffset` moved). */
+	protected async armHarnessWake(): Promise<void> {
+		await this.#arm(this.#otto.wake());
 	}
 
 	override async fetch(request: Request): Promise<Response> {
@@ -352,19 +375,27 @@ export class OttoObject extends DurableObject<Env> {
 		return true;
 	}
 
-	#sendToBridge(message: OttoMessage): void {
+	/** Send `message` to the bridge. Says whether a socket took it: a parked call's `run` that none took was never sent. */
+	#sendToBridge(message: OttoMessage): boolean {
 		const text = encode(message);
+		// A read, a parked call's `run` or `cancel`, and the `ack` of a result go only to a welcomed, open bridge socket on
+		// a login that hasn't ended: a socket that replaced the one a result came on, before its hello, gets no `ack` (its
+		// bridge ignores one then). An answer or a refusal goes to whichever bridge socket is there.
+		const answerable =
+			message.type === "read" || message.type === "run" || message.type === "cancel" || message.type === "ack";
+		let taken = false;
 		for (const ws of this.ctx.getWebSockets(BRIDGE)) {
-			// A read goes only where it can be answered; an answer or a refusal to whichever bridge socket is there.
-			if (message.type === "read" && !this.#readable(ws)) continue;
+			if (answerable && !this.#readable(ws)) continue;
 			// Never on an expired login: the bridge sends the say again once it has reconnected, and gets this answer.
 			if (this.#closeIfExpired(ws)) continue;
 			try {
 				ws.send(text);
+				taken = true;
 			} catch {
-				// Closing already: the bridge sends its says again when it reconnects.
+				// Closing already: the bridge sends its says again when it reconnects, and Otto its pending requests.
 			}
 		}
+		return taken;
 	}
 
 	#report(report: Report): void {
@@ -375,8 +406,9 @@ export class OttoObject extends DurableObject<Env> {
 
 	async #arm(wake: Wake): Promise<void> {
 		const heartbeat = wake.active ? Date.now() + HEARTBEAT_MS : undefined;
-		this.#harnessAt =
-			heartbeat === undefined || wake.at === undefined ? (heartbeat ?? wake.at) : Math.min(heartbeat, wake.at);
+		// The Harness's sleeps are on its own clock: moved to the object's.
+		const at = wake.at === undefined ? undefined : wake.at - this.harnessClockOffset();
+		this.#harnessAt = heartbeat === undefined || at === undefined ? (heartbeat ?? at) : Math.min(heartbeat, at);
 		await this.#setAlarm();
 	}
 

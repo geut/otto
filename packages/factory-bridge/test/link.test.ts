@@ -49,14 +49,14 @@ function start(
 	return { link, fake, statuses, journal };
 }
 
-const welcome = { type: "welcome", protocol: 4 };
+const welcome = { type: "welcome", protocol: 5 };
 
 describe("Link", () => {
 	it("says hello on connect, and is online once welcomed", () => {
 		const { fake, statuses } = start({ headers: { "CF-Access-Client-Id": "id" } });
 		expect(fake.last.headers).toEqual({ "CF-Access-Client-Id": "id" });
 		fake.last.open();
-		expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 4 }]);
+		expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 5 }]);
 		expect(statuses).toEqual(["connecting"]);
 		fake.last.receive(welcome);
 		expect(statuses).toEqual(["connecting", "online"]);
@@ -85,7 +85,7 @@ describe("Link", () => {
 		await vi.advanceTimersByTimeAsync(1_000);
 		expect(fake.sockets).toHaveLength(2);
 		fake.last.open();
-		expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 4 }]);
+		expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 5 }]);
 		fake.last.receive(welcome);
 		expect(fake.last.messages().at(-1)).toEqual({ type: "say", sayId, text: "hello" });
 
@@ -199,7 +199,7 @@ describe("Link", () => {
 			link.start();
 			fake.last.open();
 			link.judgment(event(3));
-			expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 4 }]);
+			expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 5 }]);
 		});
 
 		it("sends a status update only while Otto is linked, with every string redacted", () => {
@@ -368,7 +368,7 @@ describe("Link", () => {
 		const { link, fake } = start();
 		fake.last.open();
 		const { sayId } = link.say("early");
-		expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 4 }]);
+		expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 5 }]);
 		fake.last.receive(welcome);
 		expect(fake.last.messages().at(-1)).toEqual({ type: "say", sayId, text: "early" });
 	});
@@ -442,7 +442,7 @@ describe("Link", () => {
 		fake.last.receive({ type: "welcome", protocol: 3 });
 		expect(statuses).not.toContain("online");
 		expect(fake.last.closedWith).toBe(4001);
-		expect(lines.join("\n")).toMatch(/Otto speaks protocol 3; this bridge speaks 4/);
+		expect(lines.join("\n")).toMatch(/Otto speaks protocol 3; this bridge speaks 5/);
 	});
 
 	it("drops and redials when a protocol-3 Otto refuses its hello, as a real one does", async () => {
@@ -578,7 +578,7 @@ describe("Link reads", () => {
 		fake.last.receive({ type: "read", requestId: "r2", read: "status" });
 		await vi.advanceTimersByTimeAsync(0);
 		expect(calls).toEqual([]);
-		expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 4 }]);
+		expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 5 }]);
 	});
 
 	it("drops a read's result when the connection that asked is gone", async () => {
