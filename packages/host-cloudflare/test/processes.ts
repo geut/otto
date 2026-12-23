@@ -48,7 +48,9 @@ export function start({ name, args, env }: { name: string; args: string[]; env: 
 }
 
 /**
- * An idle object's alarm: the next 00:00 UTC, when the daily budget's new day starts. Nothing else is due, so it is the
- * only alarm, and it doesn't keep the object from hibernating.
+ * An idle object's alarm: the next 00:00 UTC, when the daily budget's new day starts, or the next Digest (`nextDigest`,
+ * epoch milliseconds) when a schedule is set and it comes first. Nothing else is due, so it is the only alarm, and it
+ * doesn't keep the object from hibernating.
  */
-export const idleAlarm = () => nextUtcMidnight(Date.now());
+export const idleAlarm = (nextDigest: number | null = null) =>
+	Math.min(nextUtcMidnight(Date.now()), nextDigest ?? Number.POSITIVE_INFINITY);

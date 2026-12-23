@@ -54,6 +54,11 @@ export type FakeFactory = {
 	readonly commands: FactoryCommand[];
 	/** Answer `path` (with its query, as sent) with this from now on; a POST route is keyed `POST <path>`. */
 	set(path: string, answer: CannedAnswer): void;
+	/**
+	 * List these tickets on `GET /v1/tickets?status=all` (without a `ref`) from now on, as the factory does: the last
+	 * updated first, `limit` at a time (at most `pageSize`), with a cursor to the next page.
+	 */
+	listTickets(tickets: ReadonlyArray<{ readonly updatedAt: string }>, pageSize?: number): void;
 	/** Answer `path` as the factory would again (for `/v1/events`, its stream). */
 	unset(path: string): void;
 	/**
@@ -122,6 +127,14 @@ const pausedTicket = {
 	trackerWarnings: [],
 	updatedAt: "2026-12-13T09:30:00.000Z",
 };
+
+/** A ticket as the factory lists it, with `fields` over the paused one's. */
+export const ticketSummary = (key: string, updatedAt: string, fields: Record<string, unknown> = {}) => ({
+	...pausedTicket,
+	key,
+	updatedAt,
+	...fields,
+});
 
 const run = (id: string, task: string, outcomeKind: string, endedAt: string | null) => ({
 	activity: "Reading /home/owner/factory/src/dashboard.ts",
@@ -323,6 +336,21 @@ export async function startFakeFactory(
 		}
 		return problem(404, "not_found", "Not found.");
 	};
+	let listed: { tickets: ReadonlyArray<{ readonly updatedAt: string }>; pageSize: number } = {
+		tickets: [],
+		pageSize: 200,
+	};
+	/** The answer to a GET whose exact path has none: the tickets list, and the stats summary for any window. */
+	const answerByRoute = (path: string): CannedAnswer | undefined => {
+		const { pathname, searchParams: query } = new URL(path, "http://factory.test");
+		if (pathname === "/v1/stats/summary") return answers.get(pathname);
+		if (pathname !== "/v1/tickets") return undefined;
+		if (query.get("status") !== "all" || query.has("ref")) return { body: { items: [], nextCursor: null } };
+		const start = Number(query.get("cursor") ?? 0);
+		const end = start + Math.min(Number(query.get("limit") ?? 50), listed.pageSize);
+		const sorted = listed.tickets.toSorted((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+		return { body: { items: sorted.slice(start, end), nextCursor: end < sorted.length ? `${end}` : null } };
+	};
 	const answers = new Map(Object.entries(options.answers ?? defaultAnswers()));
 	const requests: FactoryRequest[] = [];
 	const events: FactoryEvent[] = [];
@@ -375,11 +403,10 @@ export async function startFakeFactory(
 					: req.method !== "GET"
 						? problem(405, "method_not_allowed", "Method not allowed.")
 						: (answers.get(path) ??
+							answerByRoute(path) ??
 							(/^\/v1\/tickets\/[^/?]+(?:\/runs)?(?:\?|$)/.test(path)
 								? problem(404, "ticket_not_found", "Ticket not found.")
-								: /^\/v1\/tickets\?/.test(path)
-									? { body: { items: [], nextCursor: null } }
-									: problem(404, "not_found", "Not found.")));
+								: problem(404, "not_found", "Not found.")));
 		const respond = () => {
 			if (answer.destroy) return void res.socket?.destroy();
 			if (answer.hang) {
@@ -412,6 +439,9 @@ export async function startFakeFactory(
 			return requests.filter(({ path }) => !/^\/v1\/events(?:\?|$)/.test(path));
 		},
 		set: (path, answer) => void answers.set(path, answer),
+		listTickets: (tickets, pageSize = 200) => {
+			listed = { tickets, pageSize };
+		},
 		unset: (path) => void answers.delete(path),
 		emit: (kind, ticket, emitted = {}) => {
 			const event = {

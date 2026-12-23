@@ -86,9 +86,18 @@ export function heldJudgmentOf(entry: EntryRecord): string | undefined {
 	return typeof headline === "string" ? posted(headline, HELD_NOTE) : undefined;
 }
 
-/** Whether an entry starts a run: the owner's line, a judgment event, or the owner's answer to a Needs you. */
+/**
+ * The entry kind of the input that asks the model for a Digest's proposal (see `digest.ts`): no line of the owner's, and
+ * nothing the model writes in its run is shown. The Digest shows the proposal the run records.
+ */
+export const DIGEST_RUN_ENTRY = "otto.digest-run";
+
+/** Whether an entry starts a run: the owner's line, a judgment event, a Digest, or the owner's answer to a Needs you. */
 export const isInputEntry = (entry: EntryRecord) =>
-	entry.kind === "pi.user" || entry.kind === JUDGMENT_ENTRY || entry.kind === NEEDS_YOU_RESUME_ENTRY;
+	entry.kind === "pi.user" ||
+	entry.kind === JUDGMENT_ENTRY ||
+	entry.kind === DIGEST_RUN_ENTRY ||
+	entry.kind === NEEDS_YOU_RESUME_ENTRY;
 
 /** Otto's post as the owner sees it: the headline first, then what the model wrote (already labelled). */
 export const posted = (headline: string | undefined, text: string) =>

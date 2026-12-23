@@ -42,8 +42,17 @@ export function resetDue(now: number, reset: number | undefined, offset = 0): nu
 }
 
 /**
+ * When the alarm must come back for the next Digest, on the alarm's clock (`now`). `due` is Otto's `nextDigest()`, on its
+ * own clock, which reads `offset` ahead (as for `resetDue`). One already past is due at once: a late or missed time still
+ * gets its Digest. `undefined` with no schedule.
+ */
+export function digestDue(now: number, due: number | undefined, offset = 0): number | undefined {
+	return due === undefined ? undefined : Math.max(now, due - offset);
+}
+
+/**
  * The earliest of the Harness's wake-up (its sleeps and heartbeat) and the other dues (the sockets' login ends, the
- * budget's day end); `undefined` for no alarm.
+ * budget's day end, the next Digest); `undefined` for no alarm.
  */
 export function alarmTime(harnessAt: number | undefined, dues: Iterable<number | undefined>): number | undefined {
 	let at = harnessAt;

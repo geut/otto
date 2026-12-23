@@ -4,9 +4,11 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { compile } from "@earendil-works/pi-schema";
+import { ActivityData } from "@otto/core/protocol";
 import { afterEach, describe, expect, it } from "vitest";
 import { ConfigError } from "../src/config.ts";
-import { Factory, loadFactoryConfig } from "../src/factory.ts";
+import { Factory, loadFactoryConfig, MAX_ACTIVITY_TICKETS } from "../src/factory.ts";
 import {
 	defaultAnswers,
 	FACTORY_TOKEN,
@@ -16,6 +18,7 @@ import {
 	PAUSED_REF,
 	SESSION_FILE,
 	startFakeFactory,
+	ticketSummary,
 } from "./fake-factory.ts";
 
 const cleanup: Array<() => Promise<void> | void> = [];
@@ -583,7 +586,13 @@ describe("the ticket read", () => {
 		const fake = await fakeFactory();
 		fake.set(`/v1/tickets?${new URLSearchParams({ ref: "geut/otto#5", status: "all" })}`, {
 			body: {
-				items: [{ ...(await ticketSummary(fake)), displayRef: "geut/otto#5", key: "geut-otto-no-hash" }],
+				items: [
+					{
+						...ticketSummary("geut-otto-no-hash", "2026-12-13T09:30:00.000Z"),
+						displayRef: "geut/otto#5",
+						key: "geut-otto-no-hash",
+					},
+				],
 				nextCursor: null,
 			},
 		});
@@ -591,17 +600,9 @@ describe("the ticket read", () => {
 			ok: false,
 			failure: { type: "ticket_not_found" },
 		});
-		expect(fake.requests).toHaveLength(2);
+		expect(fake.requests).toHaveLength(1);
 	});
 });
-
-/** The fake factory's paused ticket, as its ref lookup lists it. */
-async function ticketSummary(fake: FakeFactory) {
-	const response = await fetch(`${fake.url}/v1/tickets?${new URLSearchParams({ ref: PAUSED_REF, status: "all" })}`, {
-		headers: { authorization: `Bearer ${fake.token}` },
-	});
-	return ((await response.json()) as { items: Array<Record<string, unknown>> }).items[0];
-}
 
 describe("the stats read", () => {
 	const totals = { started: 11, handedOff: 4, mergeRate: 0.75, costUsd: 110.00177, neededAPerson: 5 };
@@ -633,6 +634,259 @@ describe("the stats read", () => {
 		const fake = await fakeFactory();
 		expect(await proxy(fake).read("stats", params)).toMatchObject({ ok: false, failure: { kind: "refused" } });
 		expect(fake.requests).toEqual([]);
+	});
+});
+
+describe("the activity read", () => {
+	const SINCE = "2026-12-15T09:00:00.000Z";
+	const FIRST_PAGE = `/v1/tickets?status=all&limit=${MAX_ACTIVITY_TICKETS + 1}`;
+	const STATS = `/v1/stats/summary?${new URLSearchParams({ from: SINCE })}`;
+	/** A ticket updated this many minutes after `SINCE`. */
+	const ticket = (n: number, minutes: number, fields: Record<string, unknown> = {}) =>
+		ticketSummary(`geut-otto-${n}-0badc0de`, new Date(Date.parse(SINCE) + minutes * 60_000).toISOString(), {
+			displayRef: `geut/otto#${n}`,
+			...fields,
+		});
+	const activity = async (fake: FakeFactory) => {
+		const result = await proxy(fake).read("activity", { since: SINCE });
+		if (!result.ok) throw new Error(`the read failed: ${JSON.stringify(result.failure)}`);
+		if (!compile(ActivityData).check(result.data)) throw new Error("the answer isn't ActivityData");
+		return result.data;
+	};
+
+	it("reads the tickets updated since a time, in any status, and the totals for the same window", async () => {
+		const fake = await fakeFactory();
+		const pullRequest = (state: string) => ({
+			mergedAt: null,
+			number: 1,
+			state,
+			url: "https://github.com/geut/otto/pull/1",
+		});
+		fake.listTickets([
+			ticket(1, 0, { status: "cancelled", statusReason: "Stopped by the owner.", stage: "done", needsUser: false }),
+			ticket(2, 30, { status: "failed", statusReason: "The run crashed.", pullRequest: pullRequest("closed") }),
+			ticket(3, 60, {
+				status: "complete",
+				statusReason: null,
+				stage: "done",
+				needsUser: false,
+				finishedAt: "2026-12-15T10:00:00.000Z",
+				pullRequest: pullRequest("merged"),
+			}),
+			ticket(4, 10, { status: "ready_for_handoff", statusReason: null, pullRequest: pullRequest("open") }),
+		]);
+		const title = "Show the factory on a dashboard";
+		expect(await activity(fake)).toEqual({
+			tickets: [
+				{
+					key: "geut-otto-3-0badc0de",
+					displayRef: "geut/otto#3",
+					title,
+					stage: "done",
+					status: "complete",
+					statusReason: null,
+					needsUser: false,
+					updatedAt: "2026-12-15T10:00:00.000Z",
+					finishedAt: "2026-12-15T10:00:00.000Z",
+					pullRequest: "merged",
+				},
+				{
+					key: "geut-otto-2-0badc0de",
+					displayRef: "geut/otto#2",
+					title,
+					stage: "work",
+					status: "failed",
+					statusReason: "The run crashed.",
+					needsUser: true,
+					updatedAt: "2026-12-15T09:30:00.000Z",
+					finishedAt: null,
+					pullRequest: "closed",
+				},
+				{
+					key: "geut-otto-4-0badc0de",
+					displayRef: "geut/otto#4",
+					title,
+					stage: "work",
+					status: "ready_for_handoff",
+					statusReason: null,
+					needsUser: true,
+					updatedAt: "2026-12-15T09:10:00.000Z",
+					finishedAt: null,
+					pullRequest: "open",
+				},
+				{
+					key: "geut-otto-1-0badc0de",
+					displayRef: "geut/otto#1",
+					title,
+					stage: "done",
+					status: "cancelled",
+					statusReason: "Stopped by the owner.",
+					needsUser: false,
+					updatedAt: SINCE,
+					finishedAt: null,
+					pullRequest: null,
+				},
+			],
+			more: false,
+			stats: {
+				started: 11,
+				handedOff: 4,
+				mergeRate: 0.75,
+				costUsd: 110.00177,
+				neededAPerson: 5,
+				outcomes: { merged: 3, abandoned: 0, cancelled: 1, open: 7, unknown: 0 },
+				interventions: { questions: 2, replies: 6, limitPauses: 3, stops: 1, manualRetries: 2, manualCompletes: 0 },
+				medianMs: { lead: null, factory: 6489801, waiting: 1705228, handoffToMerge: null },
+			},
+		});
+		expect(fake.requests.map(({ method, path }) => `${method} ${path}`)).toEqual([`GET ${FIRST_PAGE}`, `GET ${STATS}`]);
+	});
+
+	it("takes a date as its first moment, UTC", async () => {
+		const fake = await fakeFactory();
+		expect(await proxy(fake).read("activity", { since: "2026-12-15" })).toMatchObject({ ok: true });
+		expect(fake.requests.at(-1)?.path).toBe("/v1/stats/summary?from=2026-12-15T00%3A00%3A00.000Z");
+	});
+
+	it("leaves out what is updated or started from `until` on, so two windows that meet share nothing", async () => {
+		const fake = await fakeFactory();
+		const until = new Date(Date.parse(SINCE) + 10 * 60_000).toISOString();
+		const later = new Date(Date.parse(until) + 10 * 60_000).toISOString();
+		const read = async (since: string, end: string) => {
+			const result = await proxy(fake).read("activity", { since, until: end });
+			if (!result.ok) throw new Error(`the read failed: ${JSON.stringify(result.failure)}`);
+			return (result.data as ActivityData).tickets.map(({ displayRef }) => displayRef);
+		};
+		// More newer ones than the cap: they don't count toward it.
+		const newer = Array.from({ length: MAX_ACTIVITY_TICKETS + 5 }, (_, i) => ticket(100 + i, 30));
+		const [at, justBefore, first] = [ticket(1, 10), ticket(2, 9), ticket(3, 0)];
+		fake.listTickets([...newer, at, justBefore, first, ticket(4, -1)]);
+		expect(await read(SINCE, until)).toEqual(["geut/otto#2", "geut/otto#3"]);
+		expect(fake.requests.at(-1)?.path).toBe(`/v1/stats/summary?${new URLSearchParams({ from: SINCE, to: until })}`);
+		expect(await read(until, later)).toEqual(["geut/otto#1"]);
+		// Updated while the first read was in flight: only in the second window, though it was in the first before.
+		fake.listTickets([at, ticket(2, 11), first]);
+		expect(await read(SINCE, until)).toEqual(["geut/otto#3"]);
+		expect(await read(until, later)).toEqual(["geut/otto#2", "geut/otto#1"]);
+	});
+
+	it("pages until a ticket is older, and leaves out the older ones on the same page", async () => {
+		const fake = await fakeFactory();
+		// Three pages of two: the second holds the boundary, so the third is never asked for.
+		fake.listTickets([ticket(1, 3), ticket(2, 2), ticket(3, 1), ticket(4, -1), ticket(5, -2)], 2);
+		const { tickets, more } = await activity(fake);
+		expect(tickets.map(({ displayRef }) => displayRef)).toEqual(["geut/otto#1", "geut/otto#2", "geut/otto#3"]);
+		expect(more).toBe(false);
+		expect(fake.requests.map(({ path }) => path)).toEqual([FIRST_PAGE, `${FIRST_PAGE}&cursor=2`, STATS]);
+	});
+
+	it.each([
+		["exactly the cap", 0, 200, false],
+		["one more than the cap", 1, 200, true],
+		["one more than the cap, on a page of its own", 1, MAX_ACTIVITY_TICKETS, true],
+	])("gives at most the cap: %s", async (_what, beyond, pageSize, more) => {
+		const fake = await fakeFactory();
+		const count = MAX_ACTIVITY_TICKETS + beyond;
+		// An older ticket after them never counts as more.
+		fake.listTickets([...Array.from({ length: count }, (_, i) => ticket(i + 1, count - i)), ticket(999, -1)], pageSize);
+		const data = await activity(fake);
+		expect(data.tickets.map(({ key }) => key)).toEqual(
+			Array.from({ length: MAX_ACTIVITY_TICKETS }, (_, i) => `geut-otto-${i + 1}-0badc0de`),
+		);
+		expect(data.more).toBe(more);
+	});
+
+	it("never passes a structured path field, and passes free text as it is", async () => {
+		const fake = await fakeFactory();
+		const reason = `crashed reading ${SESSION_FILE}`;
+		fake.listTickets([
+			ticket(1, 2, { displayRef: "/home/owner/tickets/a.json", sourceRef: "json:/home/owner/tickets/a.json" }),
+			ticket(2, 1, { statusReason: reason, sessionFile: SESSION_FILE }),
+		]);
+		const { tickets } = await activity(fake);
+		expect(tickets.map(({ displayRef, statusReason }) => [displayRef, statusReason])).toEqual([
+			[undefined, "The agent asked a question."],
+			["geut/otto#2", reason],
+		]);
+		expect(JSON.stringify(tickets).replace(JSON.stringify(reason), "")).not.toMatch(/\/home\/|sessionFile|json:/);
+	});
+
+	it.each([
+		["an updated time that is a path", { updatedAt: SESSION_FILE }],
+		["an updated time that doesn't exist", { updatedAt: "2026-12-32T09:00:00.000Z" }],
+		["a finished time that is a path", { finishedAt: SESSION_FILE }],
+	])("is factory_error, with nothing of the answer, for %s", async (_what, fields) => {
+		const fake = await fakeFactory();
+		fake.set(FIRST_PAGE, { body: { items: [ticket(1, 2), ticket(2, 1, fields)], nextCursor: null } });
+		expect(await proxy(fake).read("activity", { since: SINCE })).toEqual({
+			ok: false,
+			failure: { kind: "factory_error", type: "unexpected_response", status: 200 },
+		});
+	});
+
+	it.each([
+		["no parameters", undefined],
+		["no since", {}],
+		["a date that isn't ISO", { since: "12/15/2026" }],
+		["a day that doesn't exist", { since: "2026-02-30" }],
+		["a local time", { since: "2026-12-15T10:00:00+02:00" }],
+		["a query in a date", { since: "2026-12-15&limit=1" }],
+		["an until that isn't ISO", { since: "2026-12-15", until: "now" }],
+		["a number", { since: 1 }],
+		["another parameter", { since: SINCE, to: "2026-12-16" }],
+	])("refuses %s before the network", async (_what, params) => {
+		const fake = await fakeFactory();
+		expect(await proxy(fake).read("activity", params)).toMatchObject({ ok: false, failure: { kind: "refused" } });
+		expect(fake.requests).toEqual([]);
+	});
+
+	it("is factory_unreachable when the factory is down", async () => {
+		const fake = await fakeFactory();
+		await fake.stop();
+		expect(await proxy(fake).read("activity", { since: SINCE })).toEqual({
+			ok: false,
+			failure: { kind: "factory_unreachable", detail: "can't connect to the factory" },
+		});
+	});
+
+	it.each([
+		["the tickets", FIRST_PAGE],
+		["the stats", STATS],
+	])("is factory_error with only the problem's type and status when %s fail", async (_what, route) => {
+		const fake = await fakeFactory();
+		fake.set(route, {
+			status: 403,
+			body: { type: "insufficient_scope", title: `token ${FACTORY_TOKEN}`, status: 403, detail: FACTORY_TOKEN },
+		});
+		expect(await proxy(fake).read("activity", { since: SINCE })).toEqual({
+			ok: false,
+			failure: { kind: "factory_error", type: "insufficient_scope", status: 403 },
+		});
+	});
+
+	it("never puts the token in a request URL, even when the factory's cursor holds it", async () => {
+		const fake = await fakeFactory();
+		fake.set(FIRST_PAGE, { body: { items: [ticket(1, 1)], nextCursor: FACTORY_TOKEN } });
+		expect(await proxy(fake).read("activity", { since: SINCE })).toEqual({
+			ok: false,
+			failure: { kind: "factory_error", type: "unexpected_response", status: 200 },
+		});
+		expect(fake.requests.map(({ path }) => path)).toEqual([FIRST_PAGE]);
+	});
+
+	it("gives the pages and the stats one deadline", async () => {
+		const fake = await fakeFactory();
+		fake.set(FIRST_PAGE, { body: { items: [ticket(1, 1)], nextCursor: "p2" }, delayMs: 250 });
+		fake.set(`${FIRST_PAGE}&cursor=p2`, { body: { items: [], nextCursor: null }, delayMs: 250 });
+		fake.set(STATS, { ...defaultAnswers()["/v1/stats/summary"], delayMs: 250 });
+		const factory = new Factory({ url: new URL(fake.url), token: FACTORY_TOKEN, timeoutMs: 600 });
+		const started = Date.now();
+		// Each request alone is within 600 ms; the three in a row are not.
+		expect(await factory.read("activity", { since: SINCE })).toEqual({
+			ok: false,
+			failure: { kind: "factory_unreachable", detail: "the factory didn't answer in time" },
+		});
+		expect(Date.now() - started).toBeLessThan(800);
 	});
 });
 

@@ -140,7 +140,7 @@ const kindOf = (id: string): "topic" | "fact" | undefined =>
 	idNumber(id, "t") !== undefined ? "topic" : idNumber(id, "f") !== undefined ? "fact" : undefined;
 
 /** A write the tools refuse: thrown inside the commit, so the commit changes nothing. */
-class Refused extends Error {}
+export class Refused extends Error {}
 
 const entriesText = (n: number) => `${n} ${n === 1 ? "entry" : "entries"}`;
 
@@ -381,6 +381,89 @@ const wrote = (text: string) => ({ output: [{ type: "text" as const, text }] });
 
 const iso = (at: number) => new Date(at).toISOString();
 
+/** Topic `id` in `tx`, refused when it doesn't exist. The root is created on first use. */
+async function topicIn(tx: Tx, id: string): Promise<TopicValue> {
+	if (id === ROOT_TOPIC) return (await tx.doc(MemoryTopic, ROOT_TOPIC, ROOT_SEED)) as TopicValue;
+	if (kindOf(id) !== "topic") throw new Refused(`${quoted(id)} isn't a Topic id (Topic ids look like t3).`);
+	const topic = (await tx.doc(MemoryTopic, id, null)) as TopicValue;
+	if (topic.id === "") {
+		const index = (await tx.doc(MemoryIndex)) as IndexValue;
+		throw new Refused(minted(id, index) ? `Topic ${id} was forgotten.` : `There is no Topic ${id}.`);
+	}
+	return topic;
+}
+
+/** Fact `id` in `tx`, refused when it doesn't exist. */
+async function factIn(tx: Tx, id: string): Promise<FactValue> {
+	if (kindOf(id) !== "fact") throw new Refused(`${quoted(id)} isn't a Fact id (Fact ids look like f7).`);
+	const fact = (await tx.doc(MemoryFact, id, null)) as FactValue;
+	if (fact.id === "") {
+		const index = (await tx.doc(MemoryIndex)) as IndexValue;
+		throw new Refused(minted(id, index) ? `Fact ${id} was forgotten.` : `There is no Fact ${id}.`);
+	}
+	return fact;
+}
+
+/** Refuse a text that links a Fact that doesn't exist. */
+async function checkLinks(tx: Tx, text: string): Promise<void> {
+	for (const id of linksOf(text)) {
+		try {
+			await factIn(tx, id);
+		} catch (error) {
+			if (error instanceof Refused)
+				throw new Refused(`The text links [[${id}]], which can't be linked: ${error.message}`);
+			throw error;
+		}
+	}
+}
+
+/** Refuse a write to a Topic that is full, with how to split it. */
+function checkRoom(topic: TopicValue, topicSize: number): void {
+	if (topic.entries.length >= topicSize) {
+		const children = topic.entries.filter((entry) => entry.kind === "topic").map((entry) => entry.id);
+		const full = `Topic ${topic.id} is full: it holds ${entriesText(topic.entries.length)}, the most a Topic holds.`;
+		const split =
+			"split it with memory_split: group all its entries by meaning into child Topics, then write in the child " +
+			"Topic that fits.";
+		throw new Refused(
+			children.length === topic.entries.length
+				? `${full} It holds only child Topics (${children.join(", ")}): write in the one that fits instead ` +
+						"(read them with memory_topic), or split that one if it is full too. Nothing was written."
+				: children.length > 0
+					? `${full} Write in one of its child Topics (${children.join(", ")}) that fits, or ${split} Nothing was written.`
+					: `${full} To keep more here, ${split} Nothing was written.`,
+		);
+	}
+}
+
+function check(problem: string | undefined): void {
+	if (problem !== undefined) throw new Refused(`${problem} Nothing was written.`);
+}
+
+/**
+ * Remember a Fact in `tx` under a Topic, by the Memory's rules (`memory_remember`'s): a hook or text that can't be kept,
+ * a Topic that is full or doesn't exist, or a link to no Fact throws `Refused`, which must end the commit, so nothing is
+ * written. Resolves to the Fact's id and its Topic's.
+ */
+export async function rememberFact(
+	tx: Tx,
+	{ topic: topicId, hook, text }: { topic: string; hook: string; text: string },
+	{ topicSize, at }: { topicSize: number; at: number },
+): Promise<{ id: string; topic: string }> {
+	check(hookProblem(hook));
+	check(textProblem(text));
+	const topic = await topicIn(tx, topicId.trim());
+	checkRoom(topic, topicSize);
+	await checkLinks(tx, text);
+	const index = (await tx.doc(MemoryIndex)) as IndexValue;
+	index.facts += 1;
+	const id = `f${index.facts}`;
+	const fact: FactValue = { id, hook, text, topic: topic.id, created: at, updated: at };
+	await tx.doc(MemoryFact, id, fact as FactValue & JsonObject);
+	topic.entries.push({ id, kind: "fact", hook });
+	return { id, topic: topic.id };
+}
+
 export type MemoryOptions = {
 	/** How many entries a Topic holds, N; default 12. */
 	readonly topicSize?: number;
@@ -395,64 +478,6 @@ export function memoryExtension(options: MemoryOptions = {}) {
 		throw new Error(`a Topic holds a whole number of entries, at least 2, not ${topicSize}`);
 	}
 	const now = options.now ?? Date.now;
-
-	/** Topic `id` in `tx`, refused when it doesn't exist. The root is created on first use. */
-	async function topicIn(tx: Tx, id: string): Promise<TopicValue> {
-		if (id === ROOT_TOPIC) return (await tx.doc(MemoryTopic, ROOT_TOPIC, ROOT_SEED)) as TopicValue;
-		if (kindOf(id) !== "topic") throw new Refused(`${quoted(id)} isn't a Topic id (Topic ids look like t3).`);
-		const topic = (await tx.doc(MemoryTopic, id, null)) as TopicValue;
-		if (topic.id === "") {
-			const index = (await tx.doc(MemoryIndex)) as IndexValue;
-			throw new Refused(minted(id, index) ? `Topic ${id} was forgotten.` : `There is no Topic ${id}.`);
-		}
-		return topic;
-	}
-
-	/** Fact `id` in `tx`, refused when it doesn't exist. */
-	async function factIn(tx: Tx, id: string): Promise<FactValue> {
-		if (kindOf(id) !== "fact") throw new Refused(`${quoted(id)} isn't a Fact id (Fact ids look like f7).`);
-		const fact = (await tx.doc(MemoryFact, id, null)) as FactValue;
-		if (fact.id === "") {
-			const index = (await tx.doc(MemoryIndex)) as IndexValue;
-			throw new Refused(minted(id, index) ? `Fact ${id} was forgotten.` : `There is no Fact ${id}.`);
-		}
-		return fact;
-	}
-
-	/** Refuse a text that links a Fact that doesn't exist. */
-	async function checkLinks(tx: Tx, text: string): Promise<void> {
-		for (const id of linksOf(text)) {
-			try {
-				await factIn(tx, id);
-			} catch (error) {
-				if (error instanceof Refused)
-					throw new Refused(`The text links [[${id}]], which can't be linked: ${error.message}`);
-				throw error;
-			}
-		}
-	}
-
-	function checkRoom(topic: TopicValue): void {
-		if (topic.entries.length >= topicSize) {
-			const children = topic.entries.filter((entry) => entry.kind === "topic").map((entry) => entry.id);
-			const full = `Topic ${topic.id} is full: it holds ${entriesText(topic.entries.length)}, the most a Topic holds.`;
-			const split =
-				"split it with memory_split: group all its entries by meaning into child Topics, then write in the child " +
-				"Topic that fits.";
-			throw new Refused(
-				children.length === topic.entries.length
-					? `${full} It holds only child Topics (${children.join(", ")}): write in the one that fits instead ` +
-							"(read them with memory_topic), or split that one if it is full too. Nothing was written."
-					: children.length > 0
-						? `${full} Write in one of its child Topics (${children.join(", ")}) that fits, or ${split} Nothing was written.`
-						: `${full} To keep more here, ${split} Nothing was written.`,
-			);
-		}
-	}
-
-	function check(problem: string | undefined): void {
-		if (problem !== undefined) throw new Refused(`${problem} Nothing was written.`);
-	}
 
 	/** Run one write as one commit; a refusal is the tool's error result, and nothing changes. */
 	async function write(
@@ -523,19 +548,8 @@ export function memoryExtension(options: MemoryOptions = {}) {
 		}),
 		execute: async (args, api, context) =>
 			write(api, context, async (tx) => {
-				check(hookProblem(args.hook));
-				check(textProblem(args.text));
-				const topic = await topicIn(tx, args.topic.trim());
-				checkRoom(topic);
-				await checkLinks(tx, args.text);
-				const index = (await tx.doc(MemoryIndex)) as IndexValue;
-				index.facts += 1;
-				const id = `f${index.facts}`;
-				const at = now();
-				const fact: FactValue = { id, hook: args.hook, text: args.text, topic: topic.id, created: at, updated: at };
-				await tx.doc(MemoryFact, id, fact as FactValue & JsonObject);
-				topic.entries.push({ id, kind: "fact", hook: args.hook });
-				return `Remembered Fact ${id} under Topic ${topic.id}.`;
+				const { id, topic } = await rememberFact(tx, args, { topicSize, at: now() });
+				return `Remembered Fact ${id} under Topic ${topic}.`;
 			}),
 	});
 
@@ -552,7 +566,7 @@ export function memoryExtension(options: MemoryOptions = {}) {
 			write(api, context, async (tx) => {
 				check(hookProblem(args.hook));
 				const parent = await topicIn(tx, args.parent.trim());
-				checkRoom(parent);
+				checkRoom(parent, topicSize);
 				const index = (await tx.doc(MemoryIndex)) as IndexValue;
 				index.topics += 1;
 				const id = `t${index.topics}`;

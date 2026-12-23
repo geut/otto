@@ -9,6 +9,8 @@ import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { join } from "node:path";
 import { arr, bool, compile, int, nullable, num, obj, oneOf, opt, type Static, str } from "@earendil-works/pi-schema";
 import {
+	type ActivityData,
+	type ActivityTicket,
 	type AgentBrief,
 	type CommandAccepted,
 	isoTime,
@@ -200,6 +202,23 @@ const ticketFields = {
 };
 const Ticket = obj(ticketFields, { open: true });
 const TicketPage = compile(obj({ items: arr(Ticket), nextCursor: nullable(str()) }, { open: true }));
+const ActivityItem = obj(
+	{
+		...ticketFields,
+		finishedAt: nullable(str()),
+		pullRequest: nullable(obj({ state: oneOf(["open", "merged", "closed"]) }, { open: true })),
+	},
+	{ open: true },
+);
+const ActivityPage = obj({ items: arr(ActivityItem), nextCursor: nullable(str()) }, { open: true });
+const activityPage = compile(ActivityPage);
+/** A page whose every time is one: a time is compared with `since` and crosses the link, so it can't be other text. */
+const isActivityPage = (value: unknown): value is Static<typeof ActivityPage> =>
+	activityPage.check(value) &&
+	value.items.every(
+		({ updatedAt, finishedAt }) =>
+			isoTime(updatedAt) !== undefined && (finishedAt === null || isoTime(finishedAt) !== undefined),
+	);
 const Attention = obj({ id: opt(str()), kind: str(), status: str(), question: str() }, { open: true });
 const TicketDetail = compile(obj({ ...ticketFields, attention: arr(Attention) }, { open: true }));
 const Run = obj(
@@ -216,9 +235,40 @@ const Run = obj(
 	{ open: true },
 );
 const RunPage = compile(obj({ items: arr(Run), nextCursor: nullable(str()) }, { open: true }));
-const Stats = compile(
+const statsFields = {
+	started: int(),
+	handedOff: int(),
+	mergeRate: nullable(num()),
+	costUsd: num(),
+	neededAPerson: int(),
+};
+const Stats = compile(obj(statsFields, { open: true }));
+const FullStats = compile(
 	obj(
-		{ started: int(), handedOff: int(), mergeRate: nullable(num()), costUsd: num(), neededAPerson: int() },
+		{
+			...statsFields,
+			outcomes: obj({ merged: int(), abandoned: int(), cancelled: int(), open: int(), unknown: int() }, { open: true }),
+			interventions: obj(
+				{
+					questions: int(),
+					replies: int(),
+					limitPauses: int(),
+					stops: int(),
+					manualRetries: int(),
+					manualCompletes: int(),
+				},
+				{ open: true },
+			),
+			medianMs: obj(
+				{
+					lead: nullable(num()),
+					factory: nullable(num()),
+					waiting: nullable(num()),
+					handoffToMerge: nullable(num()),
+				},
+				{ open: true },
+			),
+		},
 		{ open: true },
 	),
 );
@@ -374,6 +424,16 @@ export class Factory {
 					query.set(key, time);
 				}
 				return this.#stats(query, deadline);
+			}
+			case "activity": {
+				const given = onlyParams(params, ["since", "until"], ["since"]);
+				if (given?.since === undefined)
+					return refused("the activity read takes since, and optionally until: ISO dates or UTC times");
+				const since = isoTime(given.since);
+				const until = given.until === undefined ? undefined : isoTime(given.until);
+				if (since === undefined || (given.until !== undefined && until === undefined))
+					return refused("since and until must be ISO dates or UTC times, such as 2026-12-01");
+				return this.#activity(since, until, deadline);
 			}
 			default: {
 				const _exhaustive: never = name;
@@ -610,6 +670,70 @@ export class Factory {
 		return { ok: true, data };
 	}
 
+	/**
+	 * What ran from `since` up to, not including, `until` (up to now without one): the tickets last updated in that
+	 * window, and the totals for those started in it.
+	 */
+	async #activity(since: string, until: string | undefined, deadline: AbortSignal): Promise<ReadResult> {
+		const before = until === undefined ? Number.POSITIVE_INFINITY : Date.parse(until);
+		const updated = await this.#updatedIn(Date.parse(since), before, deadline);
+		if (!updated.ok) return updated;
+		const query = new URLSearchParams({ from: since, ...(until === undefined ? {} : { to: until }) });
+		const stats = await this.#get(`/v1/stats/summary?${query}`, FullStats.check, deadline);
+		if (!stats.ok) return stats;
+		const { started, handedOff, mergeRate, costUsd, neededAPerson, outcomes, interventions, medianMs } = stats.data;
+		const { merged, abandoned, cancelled, open, unknown } = outcomes;
+		const { questions, replies, limitPauses, stops, manualRetries, manualCompletes } = interventions;
+		const { lead, factory, waiting, handoffToMerge } = medianMs;
+		const data: ActivityData = {
+			...updated.data,
+			stats: {
+				started,
+				handedOff,
+				mergeRate,
+				costUsd,
+				neededAPerson,
+				outcomes: { merged, abandoned, cancelled, open, unknown },
+				interventions: { questions, replies, limitPauses, stops, manualRetries, manualCompletes },
+				medianMs: { lead, factory, waiting, handoffToMerge },
+			},
+		};
+		return { ok: true, data };
+	}
+
+	/**
+	 * The tickets last updated at or after `since` and before `until` (epoch milliseconds), in any status, newest first, at
+	 * most {@link MAX_ACTIVITY_TICKETS}. The factory lists the last updated first: the newer ones are passed over, and the
+	 * first older one ends the paging.
+	 */
+	async #updatedIn(
+		since: number,
+		until: number,
+		deadline: AbortSignal,
+	): Promise<Got<Pick<ActivityData, "tickets" | "more">>> {
+		const tickets: ActivityTicket[] = [];
+		let cursor: string | null = null;
+		do {
+			// One more than the cap, so one page usually tells whether there are more.
+			const query = new URLSearchParams({
+				status: "all",
+				limit: `${MAX_ACTIVITY_TICKETS + 1}`,
+				...(cursor === null ? {} : { cursor }),
+			});
+			const page: Got<Static<typeof ActivityPage>> = await this.#get(`/v1/tickets?${query}`, isActivityPage, deadline);
+			if (!page.ok) return page;
+			for (const ticket of page.data.items) {
+				const at = Date.parse(ticket.updatedAt);
+				if (at >= until) continue;
+				if (at < since) return { ok: true, data: { tickets, more: false } };
+				if (tickets.length === MAX_ACTIVITY_TICKETS) return { ok: true, data: { tickets, more: true } };
+				tickets.push(activityTicket(ticket, this.#redact));
+			}
+			cursor = page.data.nextCursor;
+		} while (cursor !== null);
+		return { ok: true, data: { tickets, more: false } };
+	}
+
 	/** GET one fixed route on the factory's origin, with the token, following no redirect, by `deadline`. */
 	async #get<T>(route: string, check: (value: unknown) => value is T, deadline: AbortSignal): Promise<Got<T>> {
 		const sent = await this.#send(route, "application/json", deadline);
@@ -711,6 +835,8 @@ const isTicketKey = (key: string) => key.length <= 200 && TICKET_KEY.test(key);
 /** The runs the ticket read gives: the latest few. */
 const MAX_RUNS = 10;
 const MAX_RUN_PAGES = 5;
+/** The tickets the activity read gives: the last updated. */
+export const MAX_ACTIVITY_TICKETS = 50;
 /** A ref the factory has no ticket for answers as the factory does for an unknown key. */
 const NO_SUCH_TICKET: { ok: false; failure: ReadFailure } = {
 	ok: false,
@@ -775,6 +901,11 @@ const ticketBrief = (ticket: Static<typeof Ticket>, redact: (text: string) => st
 	},
 	updatedAt: ticket.updatedAt,
 });
+
+const activityTicket = (ticket: Static<typeof ActivityItem>, redact: (text: string) => string): ActivityTicket => {
+	const { progress: _progress, ...brief } = ticketBrief(ticket, redact);
+	return { ...brief, finishedAt: ticket.finishedAt, pullRequest: ticket.pullRequest?.state ?? null };
+};
 
 /**
  * A run ID that crosses the link: opaque letters, digits, `_` and `-` (the factory's are UUIDs). Anything else, such as
