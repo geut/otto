@@ -10,7 +10,7 @@
 // Every text a Notion tool returns has the token scrubbed from it too, whatever Notion sent back.
 import { defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { arr, bool, compile, map, nullable, obj, opt, str, unknown } from "@earendil-works/pi-schema";
-import { checkOrigin, cut, quoted, scrub } from "./remote.ts";
+import { checkOrigin, cut, quoted, retryAtOf, scrub, scrubDeep } from "./remote.ts";
 
 export const DEFAULT_NOTION_API_URL = "https://api.notion.com";
 /** The API version Otto asks for: Notion's latest. On it, page Markdown is Notion-flavored by default. */
@@ -353,33 +353,6 @@ export type NotionClientOptions = {
 	readonly apiUrl?: string | undefined;
 	readonly timeoutMs?: number;
 };
-
-/** When Notion said to retry, as a UTC time: its `Retry-After`, in seconds or as a date. Else none. */
-function retryAtOf(headers: Headers, now: number): string | undefined {
-	const header = headers.get("retry-after");
-	if (header === null || header.trim() === "") return undefined;
-	const seconds = Number(header);
-	const at = Number.isFinite(seconds) ? (seconds >= 0 ? now + seconds * 1000 : Number.NaN) : Date.parse(header);
-	// A date past what a Date can hold is no deadline: the failure stands, with no time.
-	const date = new Date(at);
-	return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
-}
-
-/**
- * `value` with the token replaced in every string, keys included, before any of it is cut or quoted: a cut through the
- * token would leave a part the scrub on the tool's output can't recognize.
- */
-function scrubDeep(value: unknown, secret: string): unknown {
-	if (secret === "") return value;
-	if (typeof value === "string") return scrub(value, secret);
-	if (Array.isArray(value)) return value.map((item) => scrubDeep(item, secret));
-	if (typeof value === "object" && value !== null) {
-		return Object.fromEntries(
-			Object.entries(value).map(([key, item]) => [scrub(key, secret), scrubDeep(item, secret)]),
-		);
-	}
-	return value;
-}
 
 /**
  * A Notion client on `fetch`. The guards (credential, origin, ID) are checked on every read, before any request, and the

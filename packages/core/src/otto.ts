@@ -74,6 +74,7 @@ import {
 	judgmentPrompt,
 	judgmentRequestId,
 } from "./judgment.ts";
+import { type LinearReads, linearExtension, NO_LINEAR } from "./linear.ts";
 import {
 	DEFAULT_MEMORY_TOPIC_SIZE,
 	type MemoryCommand,
@@ -198,6 +199,11 @@ export type OttoOptions = {
 	 */
 	readonly notion?: NotionReads;
 	/**
+	 * Where Otto's Linear read tools read (`linearClient`, on the host's `fetch` and token store). Without one, every read
+	 * answers that Linear isn't connected.
+	 */
+	readonly linear?: LinearReads;
+	/**
 	 * How Otto pushes to the owner's phone (the host's `fetch`, and the VAPID contact). Without one, a push does nothing:
 	 * subscriptions are still kept, and no request is made.
 	 */
@@ -287,6 +293,7 @@ export class Otto {
 		registry.install(githubExtension(options.github ?? NO_GITHUB));
 		registry.install(needsYouExtension);
 		registry.install(notionExtension(options.notion ?? NO_NOTION));
+		registry.install(linearExtension(options.linear ?? NO_LINEAR));
 		registry.install(pushExtension(options.push));
 		registry.install(parkedExtension(options.runs ?? NO_RUNS));
 		const harness = await Harness.open(
