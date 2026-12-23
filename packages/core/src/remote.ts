@@ -1,5 +1,5 @@
-// What Otto's reads of remote services (GitHub, Notion) share: the rule for where a token may be sent, the bounds on
-// text, quoting, and scrubbing a token from a tool's output.
+// What Otto's reads of remote services (GitHub, Notion, Linear) share: the rule for where a token may be sent, the bounds
+// on text, quoting, when to retry, and scrubbing a token from a tool's output.
 
 /** Why `raw` can't be the API origin, or the origin. Only `https://`, or `http://` to a loopback address. */
 export function checkOrigin(raw: string): { ok: true; origin: string } | { ok: false; reason: string } {
@@ -33,4 +33,31 @@ export const quoted = (text: string) => JSON.stringify(text);
 /** `text` with the token replaced, wherever it shows. */
 export function scrub(text: string, secret: string): string {
 	return secret === "" ? text : text.split(secret).join("[redacted]");
+}
+
+/**
+ * `value` with the token replaced in every string, keys included, before any of it is cut or quoted: a cut through the
+ * token would leave a part the scrub on the tool's output can't recognize.
+ */
+export function scrubDeep(value: unknown, secret: string): unknown {
+	if (secret === "") return value;
+	if (typeof value === "string") return scrub(value, secret);
+	if (Array.isArray(value)) return value.map((item) => scrubDeep(item, secret));
+	if (typeof value === "object" && value !== null) {
+		return Object.fromEntries(
+			Object.entries(value).map(([key, item]) => [scrub(key, secret), scrubDeep(item, secret)]),
+		);
+	}
+	return value;
+}
+
+/** When a service said to retry, as a UTC time: its `Retry-After`, in seconds or as a date. Else none. */
+export function retryAtOf(headers: Headers, now: number): string | undefined {
+	const header = headers.get("retry-after");
+	if (header === null || header.trim() === "") return undefined;
+	const seconds = Number(header);
+	const at = Number.isFinite(seconds) ? (seconds >= 0 ? now + seconds * 1000 : Number.NaN) : Date.parse(header);
+	// A date past what a Date can hold is no deadline: the failure stands, with no time.
+	const date = new Date(at);
+	return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
 }

@@ -10,11 +10,14 @@ import {
 	type BridgeRuns,
 	type FactoryReads,
 	githubClient,
+	type LinearToken,
+	linearClient,
 	notionClient,
 	Otto,
 	type OttoPrincipal,
 	parseDailyBudget,
 	parseModelRef,
+	type ReplacedLinearToken,
 } from "@otto/core";
 import { encode, type OttoMessage } from "@otto/core/protocol";
 import { type AccessEnv, type Caller, callerFrom } from "./access.ts";
@@ -32,6 +35,10 @@ const BRIDGE = "bridge";
 export const CHORD = "chord";
 /** Where the object keeps the `https:` origin it was last reached at. */
 const ORIGIN = "otto:origin";
+/** Where the object keeps its Linear token: only the Linear client reads it. */
+const LINEAR_TOKEN = "otto:linear-token";
+/** Where it keeps the replaced ones until they expire, so they stay scrubbed from replies across restarts. */
+const LINEAR_REPLACED_TOKENS = "otto:linear-replaced-tokens";
 
 /**
  * What a socket keeps across hibernation: its Access caller, and for a bridge socket whether Otto welcomed it at its
@@ -64,6 +71,14 @@ export type Env = AccessEnv & {
 	readonly OTTO_NOTION_TOKEN?: string;
 	/** Notion's REST API origin; default `https://api.notion.com`. Tests point it at a fake on loopback. */
 	readonly OTTO_NOTION_API_URL?: string;
+	/**
+	 * Secrets: the client ID and client secret of the owner's Linear OAuth app, with client credentials turned on, for
+	 * Otto's Linear read tools. Never vars. Without both, or with a wrong one, only those tools fail.
+	 */
+	readonly OTTO_LINEAR_CLIENT_ID?: string;
+	readonly OTTO_LINEAR_CLIENT_SECRET?: string;
+	/** Linear's API origin; default `https://api.linear.app`. Tests point it at a fake on loopback. */
+	readonly OTTO_LINEAR_API_URL?: string;
 	/**
 	 * `"true"` lets push subscriptions with an `http:` endpoint on a loopback address be kept and pushed to. Tests only,
 	 * for a fake push service (as `OTTO_GITHUB_API_URL` is): a real push service is `https:`.
@@ -121,6 +136,20 @@ export class OttoObject extends DurableObject<Env> {
 					fetch: (input, init) => fetch(input, init),
 					token: env.OTTO_NOTION_TOKEN,
 					apiUrl: env.OTTO_NOTION_API_URL,
+				}),
+				// And Linear, with a token Otto requests itself and keeps in the object's storage across restarts.
+				linear: linearClient({
+					fetch: (input, init) => fetch(input, init),
+					store: {
+						get: () => ctx.storage.kv.get<LinearToken>(LINEAR_TOKEN),
+						put: (token) => ctx.storage.kv.put(LINEAR_TOKEN, token),
+						clear: () => ctx.storage.kv.delete(LINEAR_TOKEN),
+						replaced: () => ctx.storage.kv.get<ReplacedLinearToken[]>(LINEAR_REPLACED_TOKENS) ?? [],
+						putReplaced: (tokens) => ctx.storage.kv.put(LINEAR_REPLACED_TOKENS, tokens),
+					},
+					clientId: env.OTTO_LINEAR_CLIENT_ID,
+					clientSecret: env.OTTO_LINEAR_CLIENT_SECRET,
+					apiUrl: env.OTTO_LINEAR_API_URL,
 				}),
 				// Pushes go from the object to the browser's push service. The VAPID contact is the owner's email, or the
 				// origin the owner last reached Otto at.

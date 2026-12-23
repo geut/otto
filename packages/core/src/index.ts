@@ -18,6 +18,17 @@ export {
 	judgmentRequestId,
 } from "./judgment.ts";
 export {
+	DEFAULT_LINEAR_API_URL,
+	type LinearClientOptions,
+	type LinearReads,
+	type LinearToken,
+	type LinearTokenStore,
+	linearClient,
+	linearExtension,
+	NO_LINEAR,
+	type ReplacedLinearToken,
+} from "./linear.ts";
+export {
 	BridgeLink,
 	type BridgeLinkOptions,
 	type BridgePeer,
