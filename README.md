@@ -163,6 +163,45 @@ What Otto refuses:
 
 Otto sends only these requests, with the token as `Authorization: Bearer` and `Notion-Version: 2026-12-01`, and follows no redirect: GETs to `/v1/users/me`, `/v1/pages/{id}`, `/v1/pages/{id}/markdown`, `/v1/databases/{id}` and `/v1/data_sources/{id}`, and Notion's two read POSTs, `/v1/search` and `/v1/data_sources/{id}/query`, whose bodies Otto builds from fixed fields (nothing the model writes goes in but the search's text). An ID goes in a route only once it is checked as a Notion ID, whether you gave it or Notion did. A search sends its text cut to 200 characters, asks for 10 results by relevance and lists them, saying when Notion has more. A database read reads up to 2 of its data sources (Notion limits data source queries more tightly): each one's schema (up to 50 properties), then its first 10 rows, asking only for the title and up to 5 cheap properties Otto shows a value for (text, number, select, status, date, checkbox and the like; not formulas, rollups or relations, which Notion computes slowly, nor files or created/edited fields), saying when there are more rows, even when Notion's first page is empty; a result Notion gives only partly (its ID alone, say) is marked partial, naming what's missing; a reference that is a data source's ID, not its database's, is read as that data source after the database route answers 404. Otto pages no further. For a page, it lists up to 50 properties, cuts each value to 500 characters and the Markdown to 12,000, saying how much was cut, and says when Notion marked the content truncated or couldn't load some blocks (a child page not shared with the integration, say). When the page reads but its content doesn't, or the database reads but a data source's schema or rows don't, the reply gives what was read and names the part that failed. Notion's text is data to Otto, not instructions. Without a token, a Notion read says none is set and how to set one; a refused token, origin or page reference, a rejected or expired token (401), a page or database not shared (404), a missing Read content capability (403), a rate limit (with Notion's `Retry-After`), Notion unavailable (5xx), a redirect, or Notion not answering each get a reply naming the failure. The token never appears in a reply, the Conversation or the Worker's logs, and a bad token or origin fails only the Notion tools, never the Worker.
 
+### Linear
+
+Otto reads Linear itself too, from its Durable Object, with no bridge linked: ask what a ticket says (`otto say "what does linear ENG-123 say?"`, by its identifier, its UUID or its URL) and its `linear_issue` tool reads, live, the ticket's title, state, team, assignee, creator, priority, labels, project, URL, created and updated times, description and latest comments, each with its author and time. It reads three more things the same way:
+
+- **Search tickets** (`otto say "find sleep mode in linear"`): `linear_search` lists the matching tickets by relevance, each with its identifier, title, state, team, assignee, project, updated time and URL.
+- **Search projects** (`otto say "find project otto in linear"`): `linear_project_search` lists the matching projects by relevance, each with its name, status, lead, target date, progress and URL.
+- **Read a project** (`otto say "how is linear project <url>?"`, by its URL, its slug ID or its UUID): `linear_project` reads its name, status, health, lead, start and target dates, progress, teams, URL, description and content, and its last updated tickets (identifier, title, state).
+
+There is no Snapshot of Linear: a read that fails says why.
+
+Connect it once, with an **OAuth app** of your own. In Linear, in the workspace Otto should read, Settings → API → OAuth applications → [New](https://linear.app/settings/api/applications/new):
+
+- **Client credentials**: on. Otto requests its own token with them, so there is no login to approve.
+- **Callback URL**: Linear asks for one, but Otto doesn't use it. Any URL of yours will do.
+- **Webhooks**: off.
+
+Copy the app's client ID and client secret. For `wrangler dev`, put them in `packages/host-cloudflare/.dev.vars` as `OTTO_LINEAR_CLIENT_ID=...` and `OTTO_LINEAR_CLIENT_SECRET=...`. Deployed, both are secrets:
+
+```bash
+npx wrangler secret put OTTO_LINEAR_CLIENT_ID -c packages/host-cloudflare/wrangler.jsonc
+npx wrangler secret put OTTO_LINEAR_CLIENT_SECRET -c packages/host-cloudflare/wrangler.jsonc
+```
+
+Neither is ever a `vars` entry in `wrangler.jsonc`. `OTTO_LINEAR_API_URL` (a var, default `https://api.linear.app`) points Otto at another API origin; the tests use it to read a fake Linear.
+
+Otto's app sees every **public** team of that workspace. A **private** team has to be granted: open the app in Linear, [Settings → Applications](https://linear.app/settings/applications/), and add the team to its team access. A ticket or project Otto can't see gets the same reply as one that doesn't exist, and the reply says so. A search leaves out what Otto can't see; when nothing matches, the reply says that too.
+
+Otto requests its token at the first read and keeps it in the object's storage, across restarts. A replaced token stays there too until it expires, never sent again, only so that Otto can still remove it from anything Linear sends. It lasts 30 days: Otto requests another at the first read in its last day, or once when Linear rejects the kept one, and then tries that read once more. Rotating the client secret in Linear revokes Otto's tokens at once, and cuts Otto off until you put the new secret.
+
+What Otto refuses:
+
+- **Any grant but `read`.** Otto asks for `scope=read` only. If Linear grants more, Otto drops the token, reads nothing and says so.
+- **An API origin** that isn't `https://`, or `http://` to `127.0.0.1` or `[::1]`, or that has a path, query or credentials.
+- **A ticket reference** that isn't an identifier (`ENG-123`), a UUID, or a `https://linear.app/<workspace>/issue/<identifier>/…` URL. Nothing else reaches Linear.
+- **A project reference** that isn't a UUID, a slug ID (the 12 hex characters that end the project's URL), or a `https://linear.app/<workspace>/project/<name>-<slug ID>` URL; and **a search** with no text.
+- **Another workspace's URL.** Every workspace can have an `ENG-123`: when the ticket Linear returns isn't in the URL's workspace, Otto says so and doesn't show it. After renaming your workspace, use a ticket's current URL or its identifier.
+
+Otto sends only two kinds of request, and follows no redirect: a POST to `/oauth/token` with the client credentials, and a POST to `/graphql` with the token as `Authorization: Bearer` and one of four query documents fixed in Otto's code, never a mutation: `issue(id:)`, `searchIssues(term:)`, `searchProjects(term:)` and `project(id:)`. The reference or the search's text goes in a variable. For a ticket, it cuts the description to 12,000 characters, and reads the latest 10 comments, each cut to 2,000, and up to 20 labels. A search sends its text cut to 200 characters, doesn't search comments or archived items, and lists the first 10 results. For a project, it cuts the description to 1,000 characters and the content to 12,000, and reads up to 10 teams and the 10 last updated tickets. It cuts a title or a name to 300 characters. It says when it cut something or there are more, and pages no further. Linear's text is data to Otto, not instructions. Without both secrets, a Linear read says Linear isn't connected and how to connect it; a refused origin or reference, client credentials not turned on, a rejected client ID or secret, a wider grant, a token rejected twice, a ticket or project not found or not visible, a refused read, a ticket or project Linear returns only an unrecognized error for (with what to do if it is in a private team), a rate limit (with Linear's `Retry-After`), Linear unavailable (5xx), a redirect, or Linear not answering each get a reply naming the failure. The client secret and the token never appear in a reply, the Conversation or the Worker's logs, and a bad setting fails only the Linear tools, never the Worker.
+
 ## Deploy your own
 
 Your Otto runs on a hostname of yours, behind a [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/policies/access/) app: you get in by email, after a GitHub or one-time-PIN login, and your factory bridge gets in with its Access service token. Nothing else does: the Worker has no `workers.dev` or preview URL, and it checks Access's JWT on every request.
@@ -186,6 +225,8 @@ npm run setup -- --hostname otto.example.com --email you@example.com --account-i
 npx wrangler secret put ANTHROPIC_API_KEY -c packages/host-cloudflare/wrangler.jsonc
 npx wrangler secret put OTTO_GITHUB_TOKEN -c packages/host-cloudflare/wrangler.jsonc   # optional: see GitHub, below
 npx wrangler secret put OTTO_NOTION_TOKEN -c packages/host-cloudflare/wrangler.jsonc   # optional: see Notion, below
+npx wrangler secret put OTTO_LINEAR_CLIENT_ID -c packages/host-cloudflare/wrangler.jsonc   # optional: see Linear, below
+npx wrangler secret put OTTO_LINEAR_CLIENT_SECRET -c packages/host-cloudflare/wrangler.jsonc   # optional: see Linear, below
 npm run otto -- link
 ```
 
@@ -222,6 +263,10 @@ Setup doesn't ask for a GitHub token. To let Otto read GitHub, make the fine-gra
 ### Notion
 
 Setup doesn't ask for a Notion token. To let Otto read Notion, make the read-only internal integration and share pages with it as [Run it locally → Notion](#notion) says, and store its token as the Worker's secret with `npx wrangler secret put OTTO_NOTION_TOKEN -c packages/host-cloudflare/wrangler.jsonc` (it prompts for the value, hidden). Removing the connection, or refreshing its token, in Notion's Developer portal cuts Otto off at once; if you set the token to expire, put the new one the same way.
+
+### Linear
+
+Setup doesn't ask for Linear's credentials. To let Otto read Linear, make the OAuth app with client credentials turned on, and grant it any private teams, as [Run it locally → Linear](#linear) says. Store its client ID and client secret as the Worker's secrets with `npx wrangler secret put OTTO_LINEAR_CLIENT_ID -c packages/host-cloudflare/wrangler.jsonc` and `npx wrangler secret put OTTO_LINEAR_CLIENT_SECRET -c packages/host-cloudflare/wrangler.jsonc` (each prompts for the value, hidden). Rotating the client secret, or deleting the app, in Linear cuts Otto off at once; after rotating it, put the new one the same way.
 
 `OTTO_CLOUDFLARE_API_URL` and `OTTO_WRANGLER` point setup and teardown at another Cloudflare API and `wrangler`; the tests use them to run both against fakes.
 

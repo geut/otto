@@ -34,6 +34,14 @@ describe("the deploy config", () => {
 		expect(text).not.toMatch(/(ntn|secret)_[A-Za-z0-9]{10,}/);
 	});
 
+	it("keeps the Linear client ID and secret out of vars: they are secrets, named in a comment", () => {
+		const text = readFileSync(new URL("../wrangler.jsonc", import.meta.url), "utf8");
+		for (const name of ["OTTO_LINEAR_CLIENT_ID", "OTTO_LINEAR_CLIENT_SECRET"]) {
+			expect(config.vars?.[name]).toBeUndefined();
+			expect(text).toContain(`npx wrangler secret put ${name} -c packages/host-cloudflare/wrangler.jsonc`);
+		}
+	});
+
 	it("never lets requests through without Access", () => {
 		expect(config.vars?.OTTO_LOCAL_DEV).toBeUndefined();
 	});

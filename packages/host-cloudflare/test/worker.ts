@@ -1,7 +1,9 @@
 // Otto's host for the end-to-end tests: the real object and Worker, with a scripted model, a debug route, and a test-only
 // route for the owner. The model calls `factory_status` for a line about what's running, `factory_ticket` for "why is
 // <ticket> paused?", `factory_stats` for "how is the factory doing?", `github_issue` for "what does <owner/repo#n> say?", `github_pull_request` for "can <owner/repo#n> merge?", `notion_page` for "what does notion page <url or id> say?", `notion_search` for "find <words> in notion",
-// `notion_database` for "what's in notion database <url or id>?", and `ask_owner` for "unsure <topic>". The parked
+// `notion_database` for "what's in notion database <url or id>?", `linear_issue` for "what does linear <ticket> say?",
+// `linear_search` for "find <words> in linear", `linear_project_search` for "find project <words> in linear",
+// `linear_project` for "how is linear project <url or id>?", and `ask_owner` for "unsure <topic>". The parked
 // tools: `factory_reply` for "reply to <ticket>: <answer>", `factory_retry` for "retry <ticket>", `factory_start` for
 // "start <owner/repo#n>", and `laptop_run` for "run <command>" ("run within <n> min: <command>" sets its deadline).
 // Memory recall and writes use the shared scripted memoryToolCalls.
@@ -87,6 +89,26 @@ export class TestOtto extends OttoObject {
 					line: /^what's in notion database (\S+)\?/,
 					tool: "notion_database",
 					args: (line) => ({ database: /^what's in notion database (\S+)\?/.exec(line)?.[1] ?? "" }),
+				},
+				{
+					line: /^what does linear \S+ say\?/,
+					tool: "linear_issue",
+					args: (line) => ({ issue: line.split(" ")[3] ?? "" }),
+				},
+				{
+					line: /^find project (.+) in linear$/,
+					tool: "linear_project_search",
+					args: (line) => ({ text: /^find project (.+) in linear$/.exec(line)?.[1] ?? "" }),
+				},
+				{
+					line: /^find (.+) in linear$/,
+					tool: "linear_search",
+					args: (line) => ({ text: /^find (.+) in linear$/.exec(line)?.[1] ?? "" }),
+				},
+				{
+					line: /^how is linear project (\S+)\?/,
+					tool: "linear_project",
+					args: (line) => ({ project: /^how is linear project (\S+)\?/.exec(line)?.[1] ?? "" }),
 				},
 				{
 					line: /^what does \S+ say\?/,
