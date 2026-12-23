@@ -38,10 +38,34 @@ import {
 	utcDay,
 } from "./budget.ts";
 import type { OttoPrincipal } from "./conversation.ts";
+import {
+	applyDigest,
+	composeDigest,
+	DIGEST_ENTRY,
+	Digest,
+	type DigestCommand,
+	type DigestEntryData,
+	type DigestValue,
+	digestCommand,
+	digestEntryOf,
+	digestExtension,
+	digestPrompt,
+	digestPush,
+	digestRequestId,
+	digestRunRequestId,
+	digestStats,
+	endedWith,
+	judgmentsIn,
+	NO_PROPOSAL_TODAY,
+	nextDigestTime,
+	readActivity,
+	readExplanations,
+} from "./digest.ts";
 import { ottoExtension } from "./extension.ts";
 import { type FactoryReads, factoryExtension, NO_BRIDGE } from "./factory.ts";
 import { type GitHubReads, githubExtension, NO_GITHUB } from "./github.ts";
 import {
+	DIGEST_RUN_ENTRY,
 	HELD_JUDGMENT_ENTRY,
 	isInputEntry,
 	JUDGMENT_ENTRY,
@@ -133,12 +157,15 @@ const TEST_PUSH: PushMessage = {
 /** A line Otto answers itself, without the model. */
 type OwnerCommand =
 	| { kind: "budget"; command: BudgetCommand }
+	| { kind: "digest"; command: DigestCommand }
 	| { kind: "memory"; command: MemoryCommand }
 	| { kind: "needs"; command: NeedsYouCommand };
 
 function ownerCommand(text: string): OwnerCommand | undefined {
 	const budget = budgetCommand(text);
 	if (budget !== undefined) return { kind: "budget", command: budget };
+	const digest = digestCommand(text);
+	if (digest !== undefined) return { kind: "digest", command: digest };
 	const memory = memoryCommand(text);
 	if (memory !== undefined) return { kind: "memory", command: memory };
 	const needs = needsYouCommand(text);
@@ -193,7 +220,7 @@ export type OttoOptions = {
 	readonly harnessNow?: () => number;
 	/** The daily budget in tokens until the owner sets one with `/budget <n>`; default 2,000,000. */
 	readonly dailyBudgetTokens?: number;
-	/** The clock the budget's UTC day is read from, epoch milliseconds; default `Date.now`. */
+	/** The clock the budget's UTC day and the Digest's times are read from, epoch milliseconds; default `Date.now`. */
 	readonly now?: () => number;
 	/** How many entries a Memory Topic holds, N; default 12. Facts' times are read from `now`. */
 	readonly memoryTopicSize?: number;
@@ -209,6 +236,11 @@ export class Otto {
 	readonly #harnessNow: () => number;
 	readonly #memoryTopicSize: number;
 	readonly #push: PushPort | undefined;
+	readonly #factory: FactoryReads;
+	/** When the next Digest is due, as last committed; null with no schedule. */
+	#digestDue: number | null = null;
+	/** The Digest being gathered and posted: a second alarm meanwhile waits for it. */
+	#digesting: Promise<void> | undefined;
 	/** The UTC day the budget's ledger is on, as this process last read or rebased it; null before the first check. */
 	#budgetDay: string | null = null;
 	readonly #reach = new Reach();
@@ -229,6 +261,7 @@ export class Otto {
 		this.#harnessNow = options.harnessNow ?? Date.now;
 		this.#memoryTopicSize = options.memoryTopicSize ?? DEFAULT_MEMORY_TOPIC_SIZE;
 		this.#push = options.push;
+		this.#factory = options.factory ?? NO_BRIDGE;
 	}
 
 	/**
@@ -247,6 +280,12 @@ export class Otto {
 		registry.install(
 			memoryExtension({
 				...(options.memoryTopicSize === undefined ? {} : { topicSize: options.memoryTopicSize }),
+				...(options.now === undefined ? {} : { now: options.now }),
+			}),
+		);
+		registry.install(
+			digestExtension({
+				...(options.memoryTopicSize === undefined ? {} : { memoryTopicSize: options.memoryTopicSize }),
 				...(options.now === undefined ? {} : { now: options.now }),
 			}),
 		);
@@ -280,6 +319,7 @@ export class Otto {
 		}
 		const otto = new Otto(harness, root, options);
 		wake.to = (next) => otto.#onWake(next);
+		await otto.#followDigest();
 		// In flight until the stored answers are delivered: then the host gets the Harness's own wake-up.
 		otto.#restore = true;
 		await otto.#admission(async () => {
@@ -290,6 +330,8 @@ export class Otto {
 			await otto.#deliverAnswers();
 			// Resumed runs a stopped process delivered, whose budget check it never ran.
 			await otto.#checkResumes();
+			// Digests posted whose proposal run a stopped process never admitted, or never saw end.
+			await otto.#proposeForDigests();
 		});
 		return otto;
 	}
@@ -312,6 +354,7 @@ export class Otto {
 		});
 		// An `/answer` recorded before this process stopped (or failed) and not delivered to its waiter yet.
 		await this.#deliverAnswers();
+		await this.#proposeForDigests();
 	}
 
 	/**
@@ -666,7 +709,7 @@ export class Otto {
 	}
 
 	/**
-	 * Whether Otto may start model work nobody asked for (a judgment event; later Digests and Second opinions): only
+	 * Whether Otto may start model work nobody asked for (a judgment event, a Digest's proposal; later Second opinions): only
 	 * while today's spend is under the daily budget. The owner's own lines are answered either way. Checking it starts a
 	 * new day when the old one is past, and posts the once-a-day notice when the spend first reached the budget.
 	 */
@@ -691,14 +734,236 @@ export class Otto {
 		return this.#budgetDay === null ? this.#now() : dayEndOf(this.#budgetDay);
 	}
 
+	/**
+	 * Keep `nextDigest()` in step with the stored schedule, whoever changes it (a `/digest` line, the tool, a post), and
+	 * have the host arm its wake-up again then: the Harness doesn't know the Digest's time, so its wake-up stays as it is.
+	 */
+	async #followDigest(): Promise<void> {
+		// The document exists from here on, so it can be followed.
+		await this.#root.commit(async (tx) => void (await tx.doc(Digest)), context);
+		const followed = await this.#harness.observeDoc(
+			Digest,
+			{
+				advance: (call) => {
+					if (call.kind !== "value" || call.value.dueAt === this.#digestDue) return;
+					this.#digestDue = call.value.dueAt;
+					// Not in the observer's call itself, which may not call the Harness.
+					queueMicrotask(() => this.#onWake(this.#harness.wake()));
+				},
+				end: () => {},
+			},
+			context,
+		);
+		this.#digestDue = followed?.value.dueAt ?? null;
+	}
+
+	/**
+	 * When the host must next call `digestIfDue`, on Otto's clock (`now`); undefined with no schedule. A time already
+	 * past stays due until its Digest is posted, so none is skipped.
+	 */
+	nextDigest(): number | undefined {
+		return this.#digestDue ?? undefined;
+	}
+
+	/**
+	 * Post the Digest when its scheduled time has come (the host's alarm): what ran and what got stuck since the last one,
+	 * read from the factory, or from the Snapshot when it can't be reached. A no-op before then. Several times missed make
+	 * one Digest. Its facts need no model and are in the Conversation when this resolves. One with something in it then
+	 * gets a proposal from the model, in a run like a judgment event's (`#proposeForDigests`), or, past the daily budget,
+	 * a note that there is none. The host's wake-up is armed only for that run or a push.
+	 */
+	async digestIfDue(): Promise<void> {
+		const due = this.#digestDue;
+		if (due === null || this.#now() < due) return;
+		this.#digesting ??= this.#digest(due).finally(() => {
+			this.#digesting = undefined;
+		});
+		await this.#digesting;
+	}
+
+	async #digest(due: number): Promise<void> {
+		// The period ends here, before the reads, and the next one starts here: what happens meanwhile, in the factory or in
+		// the Conversation, is the next one's only.
+		const period = await this.#root.commit(async (tx) => {
+			const doc = (await tx.doc(Digest)) as DigestValue;
+			if (doc.dueAt !== due || doc.since === null) return undefined;
+			const end = { at: this.#now(), entry: (await tx.latestEntryId(this.#root.id)) ?? null };
+			return { since: { ...doc.since }, end };
+		}, context);
+		if (period === undefined) return;
+		const { since, end } = period;
+		const activity = await readActivity(this.#factory, since.at, end.at);
+		// One Snapshot for the reads and the text: details found in it now may be evicted from it before the post.
+		const snapshot = ((await this.#harness.snapshot(Snapshot, context)) as SnapshotValue | undefined) ?? {
+			status: null,
+			stats: null,
+			tickets: [],
+		};
+		const explanations = await readExplanations(this.#factory, activity, snapshot);
+		/**
+		 * Whether it started anything (a push, or a proposal's run, still to be admitted); `unarmed`, with nothing written,
+		 * when it would and the host isn't armed; `again` when the budget notice took the commit.
+		 */
+		const post = (armed: boolean) =>
+			this.#root.commit(async (tx): Promise<boolean | "unarmed" | "again"> => {
+				const doc = (await tx.doc(Digest)) as DigestValue;
+				// Changed or turned off during the read.
+				if (doc.schedule === null || doc.dueAt !== due) return false;
+				const requestId = digestRequestId(due);
+				const next = nextDigestTime(doc.schedule, Math.max(this.#now(), due));
+				// Posted already (the clock went back and the schedule was set again): on to the next time.
+				if ((await tx.submissionByRequest(this.#root.id, requestId)) !== undefined) {
+					doc.dueAt = next;
+					return false;
+				}
+				const digest = composeDigest({
+					from: since.at,
+					to: end.at,
+					zone: doc.schedule.zone,
+					activity,
+					judgments: await judgmentsIn(tx, since.entry, end.entry),
+					snapshot,
+					explanations,
+					snapshotNow: this.#harnessNow(),
+				});
+				let data: DigestEntryData = { text: digest.text };
+				if (digest.push !== undefined) {
+					// A proposal or none, decided on the spend as of this commit, as for a judgment event (`#judge`).
+					const state = await this.#spendIn(tx);
+					const held = reached(state.spent, state.limit);
+					if (held && (await this.#notice(tx, state))) return "again";
+					data = held
+						? { text: endedWith(digest.text, NO_PROPOSAL_TODAY) }
+						: { text: digest.text, run: { due, stats: digestStats(activity) } };
+				}
+				const pushes = digest.push !== undefined && ((await tx.doc(PushDoc)) as PushValue).subscriptions.length > 0;
+				const starts = pushes || data.run !== undefined;
+				if (starts && !armed) return "unarmed";
+				// The last time posted is stored with the post: after a restart, this time isn't due again.
+				doc.since = end;
+				doc.last = due;
+				doc.dueAt = next;
+				if (data.run !== undefined) doc.pending.push(due);
+				await this.#root.admit(tx, { type: "write", requestId, entry: { kind: DIGEST_ENTRY, data } });
+				if (digest.push !== undefined) await pushToOwner(tx, digestPush(digest.push, due));
+				return starts;
+			}, context);
+		const posted = async (armed: boolean) => {
+			for (;;) {
+				const outcome = await post(armed);
+				if (outcome !== "again") return outcome;
+			}
+		};
+		if ((await posted(false)) !== "unarmed") return;
+		await this.#admission(async () => {
+			await this.#wakeHost({ ...this.#harness.wake(), active: true });
+			// Nothing started after all: the host's wake-up goes back to what is due.
+			if ((await posted(true)) !== true) this.#restore = true;
+			await this.#proposeForDigests();
+		});
+	}
+
+	/** The Digests (by scheduled time) whose proposal run this process is starting or waiting on. */
+	readonly #proposing = new Set<number>();
+
+	/**
+	 * Ask the model for the proposal of each Digest posted and still without its run's end, in a run of its own, and note
+	 * when that run ends. The Digest is written first, at its time: an input would wait, unseen, behind a run under way,
+	 * and a stop would take it back. It is kept in the document as pending with that post, so a process that stops before
+	 * the admission, or before the run's end is noted, leaves it to the next one. One admission per scheduled time.
+	 *
+	 * One run at a time, oldest Digest first: the next is admitted only once the one before has ended. Only these runs
+	 * record proposals, so the past proposals its input lists, read at its admission, are still all there are when the
+	 * model gets it, however long it waits behind the owner's lines.
+	 */
+	async #proposeForDigests(): Promise<void> {
+		for (;;) {
+			const due = await this.#root.commit(
+				async (tx) => ((await tx.doc(Digest)) as DigestValue).pending[0] ?? null,
+				context,
+			);
+			if (due === null || this.#proposing.has(due)) return;
+			this.#proposing.add(due);
+			let id: SubmissionId | undefined;
+			try {
+				id = await this.#admission(async () => {
+					await this.#wakeHost({ ...this.#harness.wake(), active: true });
+					const admitted = await this.#admitProposal(due);
+					if (admitted === undefined) this.#restore = true;
+					return admitted;
+				});
+			} finally {
+				if (id === undefined) this.#proposing.delete(due);
+			}
+			// None for this one (the budget): on to the next.
+			if (id === undefined) continue;
+			void this.#afterProposal(due, id).catch(() => {});
+			return;
+		}
+	}
+
+	/** Once the proposal run of the Digest of `due` ends: note it, check the budget, and start the next Digest's. */
+	async #afterProposal(due: number, id: SubmissionId): Promise<void> {
+		try {
+			await (await this.#harness.submission(id, context))?.wait(context);
+			// The Harness is idle now and can't see what is still to do here: the host stays armed for it.
+			await this.#admission(async () => {
+				this.#restore = true;
+				await this.#wakeHost({ ...this.#harness.wake(), active: true });
+				await this.#root.commit((tx) => this.#proposalEnded(tx, due), context);
+				await this.#checkBudget();
+				await this.#proposeForDigests();
+			});
+		} finally {
+			this.#proposing.delete(due);
+		}
+	}
+
+	/** The run for the proposal of the Digest of `due`, admitted once; undefined when the budget was reached since. */
+	async #admitProposal(due: number): Promise<SubmissionId | undefined> {
+		for (;;) {
+			const outcome = await this.#root.commit(async (tx): Promise<{ again: true } | { id?: SubmissionId }> => {
+				const requestId = digestRunRequestId(due);
+				const known = await tx.submissionByRequest(this.#root.id, requestId);
+				if (known !== undefined) return { id: known.id };
+				const post = await tx.submissionByRequest(this.#root.id, digestRequestId(due));
+				const entry = post?.entry === undefined ? undefined : await tx.entry(post.entry);
+				const digest = entry === undefined ? undefined : digestEntryOf(entry);
+				const state = await this.#spendIn(tx);
+				if (digest?.run === undefined || reached(state.spent, state.limit)) {
+					if (digest?.run !== undefined && (await this.#notice(tx, state))) return { again: true };
+					await this.#proposalEnded(tx, due);
+					// The Digest then says why it has none, as one posted past the budget does.
+					if (digest?.run !== undefined) ((await tx.doc(Digest)) as DigestValue).heldBack.push(due);
+					return {};
+				}
+				const { proposals } = (await tx.doc(Digest)) as DigestValue;
+				const id = await this.#root.admit(tx, {
+					type: "input",
+					content: digestPrompt({ due, digest: digest.text, stats: digest.run.stats }, proposals),
+					requestId,
+					entry: { kind: DIGEST_RUN_ENTRY, data: { due } },
+				});
+				return { id };
+			}, context);
+			if (!("again" in outcome)) return outcome.id;
+		}
+	}
+
+	/** Note in `tx` that the proposal run of the Digest of `due` is over: without a proposal by now, it has none. */
+	async #proposalEnded(tx: Tx, due: number): Promise<void> {
+		const doc = (await tx.doc(Digest)) as DigestValue;
+		doc.pending = doc.pending.filter((other) => other !== due);
+	}
+
 	/** The UTC day the budget's stored ledger is on (`YYYY-MM-DD`), read as is: reading it never starts a new day. */
 	async budgetDay(): Promise<string | null> {
 		return this.#root.commit(async (tx) => ((await tx.doc(Budget)) as BudgetValue).day, context);
 	}
 
 	/**
-	 * Answer an owner command (`/budget`, `/memory`, `/needs`, `/answer`) without the model: the line and Otto's reply go in the
-	 * Conversation as one entry (an owner line and Otto's), in the commit that reads or changes what it is about. A
+	 * Answer an owner command (`/budget`, `/digest`, `/memory`, `/needs`, `/answer`) without the model: the line and
+	 * Otto's reply go in the Conversation as one entry (an owner line and Otto's), in the commit that reads or changes what it is about. A
 	 * `requestId` seen before finds the reply given then instead. Only an `/answer` starts work: the answer it takes is
 	 * delivered to the Needs you's waiter after the reply is stored, with the host's wake-up armed first.
 	 */
@@ -722,7 +987,12 @@ export class Otto {
 						? await this.#budgetReply(tx, text, command.command)
 						: {
 								text,
-								reply: command.kind === "needs" ? await this.#needsYouReply(tx, command.command) : (memory ?? ""),
+								reply:
+									command.kind === "needs"
+										? await this.#needsYouReply(tx, command.command)
+										: command.kind === "digest"
+											? await applyDigest(tx, command.command, this.#now())
+											: (memory ?? ""),
 							};
 				await this.#root.admit(tx, {
 					type: "write",

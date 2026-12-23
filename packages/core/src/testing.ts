@@ -31,9 +31,9 @@ export type EchoModelOptions = {
 	readonly slowMs?: number;
 	/**
 	 * A line starting with "fail" gets a model error instead of an answer (after `slowMs`, when it also starts with
-	 * "fail slow"), so its run fails.
+	 * "fail slow"), so its run fails. With a pattern, a line that matches it does.
 	 */
-	readonly failLines?: boolean;
+	readonly failLines?: boolean | RegExp;
 	/** Counts the model's requests. */
 	readonly calls?: { count: number };
 	/** Every request the model gets, in order: its transcript, system messages (the prompt's sections) included. */
@@ -143,7 +143,8 @@ export function echoModels(options: EchoModelOptions = {}): Models {
 			return fauxAssistantMessage(results.map(answer).join("\n"));
 		}
 		if (text.startsWith("slow") && options.slowMs) await new Promise((resolve) => setTimeout(resolve, options.slowMs));
-		if (options.failLines && text.startsWith("fail")) {
+		const { failLines } = options;
+		if (failLines instanceof RegExp ? failLines.test(text) : failLines && text.startsWith("fail")) {
 			if (text.startsWith("fail slow") && options.slowMs) {
 				await new Promise((resolve) => setTimeout(resolve, options.slowMs));
 			}

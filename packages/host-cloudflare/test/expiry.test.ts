@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Caller } from "../src/access.ts";
-import { alarmTime, EXPIRED, isExpired, resetDue, socketDue } from "../src/expiry.ts";
+import { alarmTime, digestDue, EXPIRED, isExpired, resetDue, socketDue } from "../src/expiry.ts";
 
 const now = 1_000_000;
 const recheck = 60_000;
@@ -107,6 +107,24 @@ describe("resetDue", () => {
 		// Armed again just after midnight, before the ledger moved on: at once, not tomorrow's midnight.
 		const late = midnight + 500;
 		expect(alarmTime(undefined, [resetDue(late, midnight)])).toBe(late);
+	});
+});
+
+describe("digestDue", () => {
+	const nine = Date.UTC(2026, 11, 18, 9);
+
+	it("is the Digest's time on the alarm's clock, now once it has passed, and nothing with no schedule", () => {
+		expect(digestDue(nine - 5_000, nine)).toBe(nine);
+		expect(digestDue(nine + 5_000, nine)).toBe(nine + 5_000);
+		expect(digestDue(now, nine, nine - 2_000 - now)).toBe(now + 2_000);
+		expect(digestDue(now, undefined)).toBeUndefined();
+	});
+
+	it("shares the idle alarm with the budget's reset: the earliest of the two", () => {
+		const midnight = Date.UTC(2026, 11, 19);
+		const dues = (at: number, due: number) => [resetDue(at, midnight), digestDue(at, due)];
+		expect(alarmTime(undefined, dues(nine - 5_000, nine))).toBe(nine);
+		expect(alarmTime(undefined, dues(nine + 5_000, nine + 86_400_000))).toBe(midnight);
 	});
 });
 

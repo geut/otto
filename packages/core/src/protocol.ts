@@ -145,16 +145,65 @@ export const TicketData = obj({
 });
 export type TicketData = Static<typeof TicketData>;
 
-/** The `stats` read's data: the factory's totals for the tickets started in the window (all time by default). */
-export const StatsData = obj({
+const statsFields = {
 	started: int(),
 	handedOff: int(),
 	/** Merged over merged, abandoned and cancelled; null before any of those. */
 	mergeRate: nullable(num()),
 	costUsd: num(),
 	neededAPerson: int(),
-});
+};
+/** The `stats` read's data: the factory's totals for the tickets started in the window (all time by default). */
+export const StatsData = obj(statsFields);
 export type StatsData = Static<typeof StatsData>;
+
+/**
+ * A ticket as the `activity` read gives it: an allowlist of the factory's `TicketSummary`, with the same rules as
+ * {@link TicketBrief}, plus how it ended. `pullRequest` is the pull request's state, null when it has none.
+ */
+export const ActivityTicket = obj({
+	key: str(),
+	displayRef: opt(str()),
+	title: str(),
+	stage: str(),
+	status: str(),
+	statusReason: nullable(str()),
+	needsUser: bool(),
+	updatedAt: str(),
+	finishedAt: nullable(str()),
+	pullRequest: nullable(oneOf(["open", "merged", "closed"])),
+});
+export type ActivityTicket = Static<typeof ActivityTicket>;
+
+/** The factory's totals as the `activity` read gives them: the `stats` read's, and what grounds a proposal. */
+export const ActivityStats = obj({
+	...statsFields,
+	outcomes: obj({ merged: int(), abandoned: int(), cancelled: int(), open: int(), unknown: int() }),
+	interventions: obj({
+		questions: int(),
+		replies: int(),
+		limitPauses: int(),
+		stops: int(),
+		manualRetries: int(),
+		manualCompletes: int(),
+	}),
+	/** Median times in milliseconds, each null when no ticket has one yet. */
+	medianMs: obj({
+		lead: nullable(num()),
+		factory: nullable(num()),
+		waiting: nullable(num()),
+		handoffToMerge: nullable(num()),
+	}),
+});
+export type ActivityStats = Static<typeof ActivityStats>;
+
+/**
+ * The `activity` read's data: the tickets last updated at or after `since` and before `until` (when given), in any
+ * status, newest first (`more` when the bridge's cap left some out), and the totals for the tickets *started* in the
+ * same window, so the two needn't match.
+ */
+export const ActivityData = obj({ tickets: arr(ActivityTicket), more: bool(), stats: ActivityStats });
+export type ActivityData = Static<typeof ActivityData>;
 
 /** An ISO date (`2026-12-01`) or UTC date-time, as the factory takes it (a full UTC date-time), or undefined. */
 export function isoTime(value: string): string | undefined {
@@ -168,7 +217,7 @@ export function isoTime(value: string): string | undefined {
 }
 
 /** The reads a bridge may be asked for. A name stays a string on the wire, so a bridge can refuse one it lacks. */
-export const READ_NAMES = ["status", "ticket", "stats"] as const;
+export const READ_NAMES = ["status", "ticket", "stats", "activity"] as const;
 export const ReadName = oneOf(READ_NAMES);
 export type ReadName = Static<typeof ReadName>;
 
