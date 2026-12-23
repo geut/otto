@@ -14,6 +14,15 @@ import {
 	fauxToolCall,
 } from "@earendil-works/pi-ai/providers/faux";
 import type { ModelRef } from "./model.ts";
+import {
+	type Bytes,
+	contentKeys,
+	ecdh,
+	exportRaw,
+	fromBase64Url,
+	type SubscriptionKeys,
+	toBase64Url,
+} from "./webpush.ts";
 
 export const ECHO_MODEL: ModelRef = { provider: "faux", modelId: "faux-1" };
 
@@ -222,3 +231,70 @@ export const memoryToolCalls: readonly ScriptedToolCall[] = [
 		],
 	},
 ];
+
+/** A browser's side of a push subscription, for tests: its ECDH key pair and auth secret, and the keys it hands Otto. */
+export type TestSubscriber = {
+	readonly keys: SubscriptionKeys;
+	readonly privateKey: Awaited<ReturnType<typeof crypto.subtle.importKey>>;
+	readonly auth: Bytes;
+};
+
+/** A new browser-side subscriber: what `PushManager.subscribe` makes, without a browser. */
+export async function testSubscriber(): Promise<TestSubscriber> {
+	const pair = (await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"])) as {
+		privateKey: TestSubscriber["privateKey"];
+		publicKey: TestSubscriber["privateKey"];
+	};
+	const raw = await exportRaw(pair.publicKey);
+	const auth = crypto.getRandomValues(new Uint8Array(16));
+	return { keys: { p256dh: toBase64Url(raw), auth: toBase64Url(auth) }, privateKey: pair.privateKey, auth };
+}
+
+/** Decrypt an `aes128gcm` push body (RFC 8291) as the subscriber's browser does: its plaintext, delimiter removed. */
+export async function decryptPush(body: Uint8Array, subscriber: TestSubscriber): Promise<Uint8Array> {
+	const salt = body.slice(0, 16);
+	const idlen = body[20] ?? 0;
+	const asPublic = body.slice(21, 21 + idlen);
+	const ciphertext = body.slice(21 + idlen);
+	const secret = await ecdh(subscriber.privateKey, asPublic);
+	const uaPublic = fromBase64Url(subscriber.keys.p256dh);
+	const { key, nonce } = await contentKeys(secret, subscriber.auth, uaPublic, asPublic, salt);
+	const plain = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: nonce }, key, ciphertext));
+	let end = plain.length - 1;
+	while (end >= 0 && plain[end] === 0) end--;
+	if (plain[end] !== 2) throw new Error("not the last record's delimiter");
+	return plain.slice(0, end);
+}
+
+/**
+ * Check a push request's VAPID `Authorization` header (RFC 8292) as a push service does: its `k` is `publicKey`, the
+ * JWT's ES256 signature verifies with it, and its claims. Throws when it doesn't verify.
+ */
+export async function verifyVapid(
+	authorization: string,
+	publicKey: string,
+): Promise<{ aud: string; exp: number; sub?: string }> {
+	const match = /^vapid t=([^,\s]+),\s*k=(\S+)$/.exec(authorization);
+	if (match === null) throw new Error("not a vapid Authorization header");
+	const [, jwt = "", k = ""] = match;
+	if (k !== publicKey) throw new Error("the header's key isn't Otto's");
+	const [header = "", body = "", signature = ""] = jwt.split(".");
+	const raw = fromBase64Url(publicKey);
+	const key = await crypto.subtle.importKey(
+		"jwk",
+		{ kty: "EC", crv: "P-256", x: toBase64Url(raw.subarray(1, 33)), y: toBase64Url(raw.subarray(33, 65)) },
+		{ name: "ECDSA", namedCurve: "P-256" },
+		false,
+		["verify"],
+	);
+	const ok = await crypto.subtle.verify(
+		{ name: "ECDSA", hash: "SHA-256" },
+		key,
+		fromBase64Url(signature),
+		new TextEncoder().encode(`${header}.${body}`),
+	);
+	if (!ok) throw new Error("the JWT's signature doesn't verify");
+	const decode = (part: string) => JSON.parse(new TextDecoder().decode(fromBase64Url(part)));
+	if (decode(header).alg !== "ES256") throw new Error("the JWT isn't ES256");
+	return decode(body);
+}

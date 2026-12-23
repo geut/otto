@@ -3,13 +3,14 @@
 import type { Role } from "./access.ts";
 
 /**
- * The phone app's files, as the build writes them: the page, its script and styles, its manifest and icons. Nothing
- * else of the build is served.
+ * The phone app's files, as the build writes them: the page, its script and styles, its manifest and icons, and its
+ * service worker (`/sw.js`, at the root so its scope is the whole app). Nothing else of the build is served.
  */
 export const APP_PATHS: ReadonlySet<string> = new Set([
 	"/",
 	"/app.js",
 	"/app.css",
+	"/sw.js",
 	"/manifest.webmanifest",
 	"/icon.svg",
 	"/icon-192.png",
@@ -60,7 +61,9 @@ const refuse = (status: 403 | 404 | 405, message: string): Route => ({ to: "refu
 /**
  * The page's Content Security Policy at `url`: its own script, styles, images and manifest, a WebSocket to its own
  * host (named, for browsers whose `'self'` doesn't cover `wss:`), and nothing else: no inline script or style, no
- * frames, no forms posted anywhere.
+ * frames, no forms posted anywhere. The service worker (`/sw.js`) is allowed by `script-src 'self'`, which `worker-src`
+ * falls back to. The worker's own policy (its response's) also takes `data:` images: its notifications' icon is a
+ * `data:` PNG it carries, since a push may come after the owner's login ended, when `/icon-192.png` can't be fetched.
  */
 export function contentSecurityPolicy(url: URL): string {
 	const socket = `${url.protocol === "https:" ? "wss:" : "ws:"}//${url.host}`;
@@ -68,7 +71,7 @@ export function contentSecurityPolicy(url: URL): string {
 		"default-src 'none'",
 		"script-src 'self'",
 		"style-src 'self'",
-		"img-src 'self'",
+		url.pathname === "/sw.js" ? "img-src 'self' data:" : "img-src 'self'",
 		"manifest-src 'self'",
 		`connect-src 'self' ${socket}`,
 		"base-uri 'none'",

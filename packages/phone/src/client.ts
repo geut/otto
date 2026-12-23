@@ -8,6 +8,7 @@ import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import type { NativeWatchable, Watchable } from "@earendil-works/chord/watch";
 import { Conversation, type OttoPrincipal } from "@otto/core/conversation";
 import { FactoryReach } from "@otto/core/factory-reach";
+import { Push } from "@otto/core/push";
 import type { Session } from "./session.ts";
 import type { Line } from "./view.ts";
 
@@ -25,11 +26,32 @@ export type PhoneState = {
 	readonly entries: readonly Line[];
 	readonly answering: boolean;
 	readonly answer: string;
+	/** The IDs of the open Needs you items, oldest first, as Otto last said; undefined until Otto said them. */
+	readonly needsYou?: readonly string[];
 	/**
 	 * Whether Otto reaches the factory, and when Otto's Snapshot was taken (Otto's `FactoryReach`), as Otto last said;
 	 * undefined until Otto said it. Live only while `reach` is `up`.
 	 */
 	readonly factory?: FactoryState;
+	/**
+	 * Otto's push notifications (Otto's `Push`): the VAPID key a browser subscribes with, and whether Otto keeps a
+	 * subscription; undefined until Otto said both. Live only while `reach` is `up`.
+	 */
+	readonly push?: PushState;
+};
+
+/** Otto's `Push`: its VAPID public key (base64url), and whether it keeps at least one push subscription. */
+export type PushState = {
+	readonly publicKey: string;
+	readonly subscribed: boolean;
+	/** A digest of the kept subscriptions: it changes whenever one is kept or dropped (see `Push.membership`). */
+	readonly membership: string;
+};
+
+/** A push subscription as `PushSubscription.toJSON()` gives it: its endpoint and keys. */
+export type PushSubscriptionJson = {
+	readonly endpoint: string;
+	readonly keys: { readonly p256dh: string; readonly auth: string };
 };
 
 /** Otto's `FactoryReach`: whether the factory can be reached, and when the Snapshot was taken (null: no Snapshot yet). */
@@ -76,6 +98,7 @@ export class PhoneLink {
 	#host: Host<OttoPrincipal> | undefined;
 	#conversation: ReturnType<Host<OttoPrincipal>["hold"]> | undefined;
 	#factoryReach: ReturnType<typeof holdFactoryReach> | undefined;
+	#push: ReturnType<typeof holdPush> | undefined;
 	/** The open (or opening) link, if any. */
 	#link: Link | undefined;
 	/** Whether the page wants the link (the app is in the foreground). */
@@ -123,6 +146,7 @@ export class PhoneLink {
 		this.#follow(conversation.entries, (entries) => this.#set({ entries }));
 		this.#follow(conversation.answering, (answering) => this.#set({ answering }));
 		this.#follow(conversation.answer, (answer) => this.#set({ answer }));
+		this.#follow(conversation.needsYou, (items) => this.#set({ needsYou: items.map((item) => item.id) }));
 		// Held beside the Conversation, on the same link: live whenever the Conversation is.
 		const factory = holdFactoryReach(host);
 		this.#factoryReach = factory;
@@ -138,6 +162,29 @@ export class PhoneLink {
 		this.#follow(factory.snapshotAt, (value) => {
 			snapshotAt = value;
 			known();
+		});
+		// Push too, on the same link.
+		const push = holdPush(host);
+		this.#push = push;
+		let publicKey: string | undefined;
+		let subscribed: boolean | undefined;
+		let membership: string | undefined;
+		const pushKnown = () => {
+			if (publicKey !== undefined && subscribed !== undefined && membership !== undefined) {
+				this.#set({ push: { publicKey, subscribed, membership } });
+			}
+		};
+		this.#follow(push.publicKey, (value) => {
+			publicKey = value;
+			pushKnown();
+		});
+		this.#follow(push.subscribed, (value) => {
+			subscribed = value;
+			pushKnown();
+		});
+		this.#follow(push.membership, (value) => {
+			membership = value;
+			pushKnown();
 		});
 		this.#host = host;
 		if (this.#wanted) this.#dial();
@@ -196,6 +243,28 @@ export class PhoneLink {
 		}
 	}
 
+	/**
+	 * Gives Otto this browser's push subscription to keep, then asks Otto for a confirmation push. Rejects when Otto
+	 * can't be reached or refuses the subscription.
+	 */
+	async turnOnPush(subscription: PushSubscriptionJson): Promise<void> {
+		const push = this.#push;
+		if (this.#stopped || push === undefined || this.#state.reach !== "up") throw new Error("Otto can't be reached");
+		await push.subscribe({ endpoint: subscription.endpoint, keys: subscription.keys }, context);
+		await push.test(context);
+	}
+
+	/**
+	 * Whether Otto keeps the push subscription at `endpoint`: this browser's own, so the app says notifications are on
+	 * only while Otto still pushes to it (Otto drops one its push service says is gone). Rejects when Otto can't be
+	 * reached.
+	 */
+	async keepsPush(endpoint: string): Promise<boolean> {
+		const push = this.#push;
+		if (this.#stopped || push === undefined || this.#state.reach !== "up") throw new Error("Otto can't be reached");
+		return push.keeps({ endpoint }, context);
+	}
+
 	/** Closes the link, so the object sees it close, and releases the Conversation for good. */
 	async close(): Promise<void> {
 		if (this.#stopped) return;
@@ -203,6 +272,7 @@ export class PhoneLink {
 		this.#stopped = true;
 		this.#conversation?.release();
 		this.#factoryReach?.release();
+		this.#push?.release();
 		await this.#host?.close(context);
 	}
 
@@ -312,6 +382,7 @@ export class PhoneLink {
 }
 
 const holdFactoryReach = (host: Host<OttoPrincipal>) => host.hold(FactoryReach, {}, context);
+const holdPush = (host: Host<OttoPrincipal>) => host.hold(Push, {}, context);
 
 /** `link`, also telling `closed` when it closes. */
 function withClose(link: Link, closed: () => void): Link {

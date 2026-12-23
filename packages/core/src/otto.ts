@@ -103,10 +103,31 @@ import {
 	type SayOutcome,
 	type StatusData,
 } from "./protocol.ts";
+import {
+	checkSubscription,
+	keepVapidKeys,
+	PushDoc,
+	type PushMessage,
+	type PushPort,
+	PushRefused,
+	type PushValue,
+	pushExtension,
+	pushToOwner,
+	subscribe,
+} from "./push.ts";
 import { Reach, type ServeOptions, serveConversation } from "./serve.ts";
 import { labelled, type ReadSource, readSources, Snapshot, type SnapshotValue, withTicket } from "./snapshot.ts";
+import { generateVapidKeys } from "./webpush.ts";
 
 const context = BACKGROUND_CONTEXT;
+
+/** The confirmation push the `Push` contract's `test` sends. */
+const TEST_PUSH: PushMessage = {
+	title: "Otto",
+	body: "Notifications are on: Otto will tell you here when it needs you.",
+	url: "/",
+	tag: "otto-test",
+};
 
 /** A line Otto answers itself, without the model. */
 type OwnerCommand =
@@ -150,6 +171,11 @@ export type OttoOptions = {
 	 */
 	readonly notion?: NotionReads;
 	/**
+	 * How Otto pushes to the owner's phone (the host's `fetch`, and the VAPID contact). Without one, a push does nothing:
+	 * subscriptions are still kept, and no request is made.
+	 */
+	readonly push?: PushPort;
+	/**
 	 * Where Otto's parked calls (`factory_reply`, `factory_retry`, `factory_start`, `laptop_run`) go: the bridge's link,
 	 * in a host. Without one, nothing is ever sent, and each call says at its deadline that it did not run.
 	 */
@@ -176,6 +202,7 @@ export class Otto {
 	readonly #now: () => number;
 	readonly #harnessNow: () => number;
 	readonly #memoryTopicSize: number;
+	readonly #push: PushPort | undefined;
 	/** The UTC day the budget's ledger is on, as this process last read or rebased it; null before the first check. */
 	#budgetDay: string | null = null;
 	readonly #reach = new Reach();
@@ -195,6 +222,7 @@ export class Otto {
 		this.#now = options.now ?? Date.now;
 		this.#harnessNow = options.harnessNow ?? Date.now;
 		this.#memoryTopicSize = options.memoryTopicSize ?? DEFAULT_MEMORY_TOPIC_SIZE;
+		this.#push = options.push;
 	}
 
 	/**
@@ -220,6 +248,7 @@ export class Otto {
 		registry.install(githubExtension(options.github ?? NO_GITHUB));
 		registry.install(needsYouExtension);
 		registry.install(notionExtension(options.notion ?? NO_NOTION));
+		registry.install(pushExtension(options.push));
 		registry.install(parkedExtension(options.runs ?? NO_RUNS));
 		const harness = await Harness.open(
 			options.storage,
@@ -476,6 +505,7 @@ export class Otto {
 	async serveConversation(options: Pick<ServeOptions, "onError">): Promise<Host<OttoPrincipal>> {
 		// The Snapshot document exists from here on (its initial value, with no part yet), so it can be followed.
 		await this.#root.commit(async (tx) => void (await tx.doc(Snapshot)), context);
+		await this.vapidPublicKey();
 		return serveConversation(
 			{
 				harness: this.#harness,
@@ -484,9 +514,72 @@ export class Otto {
 				ask: (text) => this.say({ sayId: newSayId(), text }),
 				onError: options.onError,
 				reach: this.#reach,
+				subscribe: async (subscription) => {
+					try {
+						await this.subscribe(subscription);
+					} catch (error) {
+						if (error instanceof PushRefused) throw new PluginError(error.code, error.message);
+						throw error;
+					}
+				},
+				keepsPush: (endpoint) => this.keepsPush(endpoint),
+				testPush: async () => {
+					await this.push(TEST_PUSH);
+				},
 			},
 			context,
 		);
+	}
+
+	/**
+	 * Otto's VAPID public key (base64url, the browser's `applicationServerKey`), made on first use and kept in Otto's
+	 * storage, so it stays the same across restarts. Every subscription is bound to it.
+	 */
+	async vapidPublicKey(): Promise<string> {
+		const kept = await this.#root.commit(
+			async (tx) => ((await tx.doc(PushDoc)) as PushValue).vapid?.publicKey ?? null,
+			context,
+		);
+		if (kept !== null) return kept;
+		const candidate = await generateVapidKeys();
+		// Another call may have kept one meanwhile: the first one kept wins.
+		return (await this.#root.commit((tx) => keepVapidKeys(tx, candidate), context)).publicKey;
+	}
+
+	/**
+	 * Keep the owner's push subscription (the browser's `PushSubscription.toJSON()`): one per endpoint. Throws
+	 * `PushRefused` for an endpoint that isn't `https:` (unless the push port allows loopback `http:` for tests) or keys
+	 * that aren't a subscription's.
+	 */
+	async subscribe(subscription: { endpoint: string; keys: { p256dh: string; auth: string } }): Promise<void> {
+		const allowLoopbackHttp = this.#push?.allowLoopbackHttp === true;
+		// Refused before any commit: a refused subscription leaves the kept ones as they are.
+		await checkSubscription(subscription, allowLoopbackHttp);
+		await this.#root.commit((tx) => subscribe(tx, subscription, { allowLoopbackHttp, now: this.#now() }), context);
+	}
+
+	/** Whether Otto keeps a push subscription at `endpoint` (one its push service said is gone is dropped). */
+	async keepsPush(endpoint: string): Promise<boolean> {
+		return this.#root.commit(
+			async (tx) => ((await tx.doc(PushDoc)) as PushValue).subscriptions.some((kept) => kept.endpoint === endpoint),
+			context,
+		);
+	}
+
+	/**
+	 * Push `message` to every kept subscription: stored as one send task per subscription before this resolves, so it is
+	 * delivered even when the process stops right after (the next start sends it). It costs no model tokens: the daily
+	 * budget doesn't gate it. Resolves to how many subscriptions it goes to. Code already in a commit uses
+	 * `pushToOwner(tx, message)` instead.
+	 */
+	async push(message: PushMessage): Promise<number> {
+		return this.#admission(async () => {
+			await this.#wakeHost({ ...this.#harness.wake(), active: true });
+			const count = await this.#root.commit((tx) => pushToOwner(tx, message), context);
+			// Nothing to send: the host's wake-up goes back to what is due.
+			if (count === 0) this.#restore = true;
+			return count;
+		});
 	}
 
 	async #sayOverChord(text: string, waitForAnswer: boolean, ctx: Context): Promise<void> {

@@ -14,9 +14,16 @@ rmSync(out, { recursive: true, force: true });
 mkdirSync(out, { recursive: true });
 for (const file of readdirSync(join(here, "static"))) copyFileSync(join(here, "static", file), join(out, file));
 
+// The page's script, and the service worker (`/sw.js`, at the root so its scope is the whole app). The worker carries
+// its notifications' icon in itself, as a `data:` PNG: a push may come after the owner's Access login ended, when a
+// fetch of `/icon-192.png` would get Access's login page instead.
 await build({
-	entryPoints: [join(here, "src/main.ts")],
-	outfile: join(out, "app.js"),
+	define: { NOTIFICATION_ICON: JSON.stringify(`data:image/png;base64,${icon(96).toString("base64")}`) },
+	entryPoints: [
+		{ in: join(here, "src/main.ts"), out: "app" },
+		{ in: join(here, "src/sw.ts"), out: "sw" },
+	],
+	outdir: out,
 	bundle: true,
 	format: "esm",
 	platform: "browser",

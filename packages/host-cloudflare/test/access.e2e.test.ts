@@ -7,6 +7,11 @@ import { createServer, request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { createHost, webSocketLink } from "@earendil-works/chord";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { OttoPrincipal } from "@otto/core/conversation";
+import { Push } from "@otto/core/push";
+import { testSubscriber } from "@otto/core/testing";
 import { generateKeyPair } from "jose";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFailed } from "vitest";
 import { Journal } from "../../factory-bridge/src/journal.ts";
@@ -586,6 +591,40 @@ describe("Otto behind Cloudflare Access", () => {
 		expect((await chord(await access.mint({ common_name: "someone-else.access", type: "app" }))).status).toBe(403);
 		// The bridge's token gets through to the object, which wants an upgrade.
 		expect((await chord(await access.mint(bridgeLogin))).status).toBe(426);
+	});
+
+	it("lets only the owner's login, not the bridge's token, subscribe to pushes or send a test push", async () => {
+		const subscriber = await testSubscriber();
+		const holdPush = async (headers: Record<string, string>) => {
+			const client = createHost<OttoPrincipal>({ onError: () => {} });
+			await client.load([], BACKGROUND_CONTEXT);
+			const socket = new WebSocket(`ws://127.0.0.1:${port}/chord`, { headers } as unknown as string[]);
+			client.connect(webSocketLink(socket as never), { principal: { kind: "otto" } }, BACKGROUND_CONTEXT);
+			return { client, push: await client.get(Push, {}, BACKGROUND_CONTEXT) };
+		};
+		const bridge = await holdPush({ "Cf-Access-Jwt-Assertion": await access.mint(bridgeLogin) });
+		const owner = await holdPush({
+			"Cf-Access-Jwt-Assertion": await access.mint({ email: ownerEmail, type: "app", sub: "owner" }),
+			Origin: `http://127.0.0.1:${port}`,
+		});
+		try {
+			const endpoint = "https://push.example.net/owner-phone";
+			// The bridge's token still holds Push and reads its key, but can't choose where pushes go, or send one.
+			expect(bridge.push.publicKey.value).not.toBe("");
+			await expect(
+				bridge.push.subscribe({ endpoint, keys: subscriber.keys }, BACKGROUND_CONTEXT),
+			).rejects.toMatchObject({ code: "forbidden" });
+			await expect(bridge.push.test(BACKGROUND_CONTEXT)).rejects.toMatchObject({ code: "forbidden" });
+			expect(bridge.push.subscribed.value).toBe(false);
+			// The owner's login can.
+			await owner.push.subscribe({ endpoint, keys: subscriber.keys }, BACKGROUND_CONTEXT);
+			await eventually(() => owner.push.subscribed.value);
+		} finally {
+			for (const { client, push } of [bridge, owner]) {
+				push.release();
+				await client.close(BACKGROUND_CONTEXT);
+			}
+		}
 	});
 
 	it("`otto tui` links through Access with the bridge's token; Otto closes its link at the login's end, and it links again", async () => {

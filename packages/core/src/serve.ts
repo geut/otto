@@ -1,5 +1,5 @@
 // Otto's side of the Chord Conversation: the contract's object over the Harness's root Conversation view.
-import { createHost, defineFacet, type Host, type HostError } from "@earendil-works/chord";
+import { createHost, defineFacet, forbidden, type Host, type HostError } from "@earendil-works/chord";
 import type { Context } from "@earendil-works/chord/context";
 import type { WatchCall } from "@earendil-works/chord/watch";
 import {
@@ -18,6 +18,8 @@ import { FactoryReach } from "./factory-reach.ts";
 import { heldJudgmentOf, isInputEntry, judgmentHeadlineOf, posted } from "./judgment.ts";
 import { NeedsYou, type NeedsYouValue, needsYouOf, openNeedsYou } from "./needs-you.ts";
 import type { SayOutcome } from "./protocol.ts";
+import { membershipDigest, PushDoc, type PushValue } from "./push.ts";
+import { Push } from "./push-contract.ts";
 import { labelled, type ReadSource, readSources, Snapshot, type SnapshotValue } from "./snapshot.ts";
 
 /** How many of the newest entries the served Conversation holds at least (the view's window). */
@@ -32,6 +34,12 @@ export type ServeOptions = {
 	readonly onError: (error: HostError) => void;
 	/** Whether the factory can be reached, as the host last said: the `FactoryReach` contract's `reachable`. */
 	readonly reach: Reach;
+	/** Keep a push subscription (`Push.subscribe`); rejects with a `PluginError` for one Otto refuses. */
+	readonly subscribe: (subscription: { endpoint: string; keys: { p256dh: string; auth: string } }) => Promise<void>;
+	/** Whether a subscription at `endpoint` is kept (`Push.keeps`). */
+	readonly keepsPush: (endpoint: string) => Promise<boolean>;
+	/** Push the confirmation to every kept subscription (`Push.test`). */
+	readonly testPush: () => Promise<void>;
 };
 
 /**
@@ -270,6 +278,37 @@ export async function serveConversation(options: ServeOptions, context: Context)
 			};
 		});
 	});
+	// Push: the VAPID public key and whether a subscription is kept, followed as the push document commits.
+	const push = defineFacet<OttoPrincipal>((host) => {
+		host.serve(Push, (_params, principal, self) => {
+			// Only the owner's own login decides where their notifications go: the bridge's token reads, and is refused.
+			const ownerOnly = () => {
+				if (principal.kind !== "owner") throw forbidden("Only the owner's login may subscribe to or test pushes");
+			};
+			const doc = self.follow<Readonly<PushValue>>((observer, ctx) =>
+				harness.observeDoc(PushDoc, observer as Observer<Readonly<PushValue>>, ctx),
+			);
+			return {
+				publicKey: self.derive([doc], ([value]) => value.vapid?.publicKey ?? ""),
+				subscribed: self.derive([doc], ([value]) => value.subscriptions.length > 0),
+				membership: self.derive([doc], ([value]) => membershipDigest(value.subscriptions.map((kept) => kept.endpoint))),
+				subscribe: async (subscription) => {
+					ownerOnly();
+					await options.subscribe(subscription);
+					return null;
+				},
+				keeps: async ({ endpoint }) => {
+					ownerOnly();
+					return options.keepsPush(endpoint);
+				},
+				test: async () => {
+					ownerOnly();
+					await options.testPush();
+					return null;
+				},
+			};
+		});
+	});
 	const host = createHost<OttoPrincipal>({
 		address: OttoHost(),
 		principal: { kind: "otto" },
@@ -279,6 +318,7 @@ export async function serveConversation(options: ServeOptions, context: Context)
 		[
 			{ name: "otto.conversation", facet },
 			{ name: "otto.factory_reach", facet: reach },
+			{ name: "otto.push", facet: push },
 		],
 		context,
 	);

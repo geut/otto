@@ -3,7 +3,7 @@ import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { MemoryStorage } from "@earendil-works/pi-durable";
 import { Otto } from "@otto/core";
 import { toSayId } from "@otto/core/protocol";
-import { ECHO_MODEL, echoModels } from "@otto/core/testing";
+import { ECHO_MODEL, echoModels, testSubscriber } from "@otto/core/testing";
 import { afterEach, describe, expect, it } from "vitest";
 import { chordUrl, PhoneLink, type PhoneState, SayFailure } from "../src/client.ts";
 import type { Session } from "../src/session.ts";
@@ -115,6 +115,26 @@ describe("the phone's link to Otto", () => {
 		await otto.say({ sayId: toSayId("s1"), text: "from the desk" });
 		await until(() => phone.state.entries.length === 2);
 		expect(texts(phone.state)).toEqual(["owner: from the desk", 'otto: heard "from the desk" (line 1)']);
+	});
+
+	it("follows the open Needs you items' IDs, so a deep link knows whether its Needs you is still open", async () => {
+		const { otto, phone } = await linked({
+			toolCalls: [
+				{
+					line: /^unsure/,
+					tool: "ask_owner",
+					args: { decision: "Merge PR 7?", options: ["Merge", "Wait"], reasoning: "Green." },
+				},
+			],
+		});
+		await until(() => phone.state.needsYou !== undefined);
+		expect(phone.state.needsYou).toEqual([]);
+		await otto.say({ sayId: toSayId("s1"), text: "unsure PR 7" });
+		const [item] = await otto.needsYou();
+		await until(() => phone.state.needsYou?.length === 1);
+		expect(phone.state.needsYou).toEqual([item?.id]);
+		await otto.answer(item?.id ?? "", "1");
+		await until(() => phone.state.needsYou?.length === 0);
 	});
 
 	it("says a line to Otto, resolving once Otto answered it", async () => {
@@ -415,5 +435,37 @@ describe("Otto's Chord URL", () => {
 	it("is /chord on the page's own host, over wss: for an https page", () => {
 		expect(chordUrl({ protocol: "https:", host: "otto.example.com" })).toBe("wss://otto.example.com/chord");
 		expect(chordUrl({ protocol: "http:", host: "127.0.0.1:8787" })).toBe("ws://127.0.0.1:8787/chord");
+	});
+});
+
+describe("the phone's notifications through Otto's Push", () => {
+	it("reads Otto's VAPID key, gives Otto its subscription, and asks for the confirmation push", async () => {
+		const subscriber = await testSubscriber();
+		const { otto, phone } = await linked();
+		await until(() => phone.state.push !== undefined);
+		expect(phone.state.push).toEqual({ publicKey: await otto.vapidPublicKey(), subscribed: false, membership: "" });
+		// No push port here, so the confirmation goes nowhere; what matters is that Otto keeps the subscription.
+		expect(await phone.keepsPush("https://push.example.net/phone")).toBe(false);
+		await phone.turnOnPush({ endpoint: "https://push.example.net/phone", keys: subscriber.keys });
+		await until(() => phone.state.push?.subscribed === true);
+		expect(phone.state.push?.membership).toMatch(/^1:/);
+		// Otto keeps this browser's own subscription, not just some subscription.
+		expect(await phone.keepsPush("https://push.example.net/phone")).toBe(true);
+		expect(await phone.keepsPush("https://push.example.net/another-phone")).toBe(false);
+	});
+
+	it("passes on Otto's refusal of a subscription, and fails without a link", async () => {
+		const subscriber = await testSubscriber();
+		const { phone, drop } = await linked();
+		await expect(
+			phone.turnOnPush({ endpoint: "http://push.example.net/phone", keys: subscriber.keys }),
+		).rejects.toMatchObject({ code: "refused_endpoint" });
+		phone.unlink();
+		drop();
+		await until(() => phone.state.reach !== "up");
+		await expect(
+			phone.turnOnPush({ endpoint: "https://push.example.net/phone", keys: subscriber.keys }),
+		).rejects.toThrow("Otto can't be reached");
+		await expect(phone.keepsPush("https://push.example.net/phone")).rejects.toThrow("Otto can't be reached");
 	});
 });

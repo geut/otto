@@ -22,6 +22,9 @@
 	// (see the README's Notion section), put with
 	// `npx wrangler secret put OTTO_NOTION_TOKEN -c packages/host-cloudflare/wrangler.jsonc`, or in `.dev.vars` for
 	// `wrangler dev`. Never a var here. OTTO_NOTION_API_URL (default https://api.notion.com) is for tests.
+	// Push notifications need no setting: Otto makes its VAPID key once and keeps it in its storage. Their VAPID contact is
+	// OTTO_OWNER_EMAIL (as mailto:). OTTO_PUSH_ALLOW_LOOPBACK_HTTP=true (tests only, never here) lets a subscription's
+	// endpoint be http:// on loopback, for a fake push service.
 	// Access (ACCESS_ISSUER, ACCESS_AUD, OTTO_OWNER_EMAIL, OTTO_BRIDGE_CLIENT_ID) is set at deploy with `--var`.
 	// Without it the Worker refuses everything; OTTO_LOCAL_DEV=true (in `.dev.vars` only, never here) skips the check.
 	// OTTO_DAILY_BUDGET_TOKENS: the tokens all of Otto's model spend may use per UTC day (input, output, and cache reads

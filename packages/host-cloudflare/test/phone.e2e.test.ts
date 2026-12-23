@@ -21,6 +21,7 @@ const APP_FILES = [
 	["/", "text/html"],
 	["/app.js", "javascript"],
 	["/app.css", "text/css"],
+	["/sw.js", "javascript"],
 	["/manifest.webmanifest", "manifest+json"],
 	["/icon.svg", "image/svg+xml"],
 	["/icon-192.png", "image/png"],

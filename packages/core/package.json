@@ -10,7 +10,9 @@
 		"./conversation": "./src/conversation.ts",
 		"./factory-reach": "./src/factory-reach.ts",
 		"./protocol": "./src/protocol.ts",
-		"./testing": "./src/testing.ts"
+		"./testing": "./src/testing.ts",
+		"./push": "./src/push-contract.ts",
+		"./webpush": "./src/webpush.ts"
 	},
 	"scripts": {
 		"typecheck": "tsc -p ."

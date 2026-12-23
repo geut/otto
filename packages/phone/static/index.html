@@ -28,6 +28,13 @@
 		</header>
 		<!-- Shown while Otto says the factory can't be reached: how old Otto's Snapshot is. -->
 		<p id="factory" role="status" aria-live="polite" hidden></p>
+		<!-- Otto's notifications: a button to turn them on, or what stands in the way (blocked, or not installed on iOS). -->
+		<section id="notifications" aria-label="Notifications" hidden>
+			<p id="notifications-text" role="status" aria-live="polite"></p>
+			<button id="notifications-on" type="button" hidden>Turn on notifications</button>
+		</section>
+		<!-- Opened at a Needs you that can't be shown (answered already, or older than the lines shown): what became of it. -->
+		<p id="opened" role="status" aria-live="polite" hidden></p>
 		<main>
 			<ol id="log" aria-label="Conversation" aria-live="polite"></ol>
 			<section id="answer" class="answering" aria-label="Otto's answer, as Otto writes it" hidden></section>

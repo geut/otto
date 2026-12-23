@@ -20,6 +20,7 @@ import { encode, type OttoMessage } from "@otto/core/protocol";
 import { type AccessEnv, type Caller, callerFrom } from "./access.ts";
 import { alarmTime, EXPIRED, isExpired, resetDue, socketDue } from "./expiry.ts";
 import { HibernatingLink } from "./hibernating-link.ts";
+import { chordPrincipal, vapidSubject } from "./push.ts";
 
 /** While the Harness has work, the alarm comes back this often, so work a lost instance left is picked up. */
 const HEARTBEAT_MS = 60_000;
@@ -29,6 +30,8 @@ const BRIDGE = "bridge";
  * keeps the object awake.
  */
 export const CHORD = "chord";
+/** Where the object keeps the `https:` origin it was last reached at. */
+const ORIGIN = "otto:origin";
 
 /**
  * What a socket keeps across hibernation: its Access caller, and for a bridge socket whether Otto welcomed it at its
@@ -61,6 +64,11 @@ export type Env = AccessEnv & {
 	readonly OTTO_NOTION_TOKEN?: string;
 	/** Notion's REST API origin; default `https://api.notion.com`. Tests point it at a fake on loopback. */
 	readonly OTTO_NOTION_API_URL?: string;
+	/**
+	 * `"true"` lets push subscriptions with an `http:` endpoint on a loopback address be kept and pushed to. Tests only,
+	 * for a fake push service (as `OTTO_GITHUB_API_URL` is): a real push service is `https:`.
+	 */
+	readonly OTTO_PUSH_ALLOW_LOOPBACK_HTTP?: string;
 };
 
 /**
@@ -114,6 +122,13 @@ export class OttoObject extends DurableObject<Env> {
 					token: env.OTTO_NOTION_TOKEN,
 					apiUrl: env.OTTO_NOTION_API_URL,
 				}),
+				// Pushes go from the object to the browser's push service. The VAPID contact is the owner's email, or the
+				// origin the owner last reached Otto at.
+				push: {
+					fetch: (input, init) => fetch(input, init),
+					subject: () => vapidSubject(env.OTTO_OWNER_EMAIL, this.ctx.storage.kv.get<string>(ORIGIN)),
+					allowLoopbackHttp: env.OTTO_PUSH_ALLOW_LOOPBACK_HTTP === "true",
+				},
 				storage: await openDurableObjectSqliteStorage(ctx.storage),
 				models: await this.models(),
 				model: parseModelRef(env.OTTO_MODEL),
@@ -184,6 +199,11 @@ export class OttoObject extends DurableObject<Env> {
 		// The Worker says who is calling, after verifying their Access login. Nobody else reaches the object.
 		const caller = callerFrom(request);
 		if (!caller) return new Response("No verified caller", { status: 403 });
+		// The owner's origin, for the VAPID contact when no owner email is set.
+		const origin = new URL(request.url).origin;
+		if (origin.startsWith("https:") && this.ctx.storage.kv.get<string>(ORIGIN) !== origin) {
+			this.ctx.storage.kv.put(ORIGIN, origin);
+		}
 		const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
 		if (new URL(request.url).pathname === "/chord") {
 			// Tagged `chord`, not by role: it is no bridge link, so it never replaces the bridge's socket. Its caller is
@@ -194,7 +214,7 @@ export class OttoObject extends DurableObject<Env> {
 				// Each send checks the login first: nothing goes out on an expired socket.
 				const link = new HibernatingLink(server, () => this.#closeIfExpired(server));
 				this.#chordLinks.set(server, link);
-				this.#chord.accept(link, { principal: { kind: "owner" } }, BACKGROUND_CONTEXT);
+				this.#chord.accept(link, { principal: chordPrincipal(caller, this.env) }, BACKGROUND_CONTEXT);
 			}
 			await this.#setAlarm();
 			return new Response(null, { status: 101, webSocket: client });
