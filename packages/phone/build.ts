@@ -1,6 +1,7 @@
 // Builds the phone app into `dist/`, which the Worker serves as its assets behind Access: the page, styles and manifest
 // as they are, the script bundled for browsers, and the PNG icons drawn here (no image files in the repo).
-// Run by wrangler's `build.command` (`wrangler dev`, `wrangler deploy`, the e2e's test config), or `npm run build`.
+// Run by wrangler's `build.command` (`wrangler dev`, `wrangler deploy`), once per e2e run by its `globalSetup`
+// (`packages/host-cloudflare/test/build-phone.ts`), or by `npm run build`.
 import { copyFileSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";

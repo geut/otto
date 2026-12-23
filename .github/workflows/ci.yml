@@ -57,10 +57,29 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The whole history, to find where the pull request left its base branch and list what it changes.
+          fetch-depth: 0
+      # A pull request of documentation only skips the rest. The job still runs, so its check still reports success.
+      - name: Check for a documentation-only pull request
+        id: changes
+        # If this step fails it sets no output, and the suite runs.
+        continue-on-error: true
+        run: |
+          decision=$(bash .github/scripts/docs-only.sh)
+          echo "$decision" >>"$GITHUB_OUTPUT"
+      - name: Say why e2e is skipped
+        if: steps.changes.outputs.docs-only == 'true'
+        run: |
+          reason="This pull request only changes Markdown under docs/ or the root README.md, so the e2e suite did not run."
+          echo "::notice title=e2e skipped::$reason"
+          echo "$reason" >>"$GITHUB_STEP_SUMMARY"
       - uses: $/.github/actions/setup
+        if: steps.changes.outputs.docs-only != 'true'
       # The phone app's browser tests run Chromium (full, for its installed-app window) through Playwright.
       - run: npx playwright install --with-deps chromium
+        if: steps.changes.outputs.docs-only != 'true'
       # Otto on a real workerd with a scripted model: no key. A failed test prints workerd's and the bridge's output.
       - run: npm run test:e2e
+        if: steps.changes.outputs.docs-only != 'true'
         env:
           WRANGLER_SEND_METRICS: "false"
