@@ -48,7 +48,7 @@ describe("otto say through the running link", () => {
 	it("says a line and gets Otto's answer", async () => {
 		const { fake, socketPath } = await serve();
 		fake.last.open();
-		fake.last.receive({ type: "welcome", protocol: 4 });
+		fake.last.receive({ type: "welcome", protocol: 5 });
 
 		const events: SayEvent[] = [];
 		const outcome = sayThroughLink({ socketPath, text: "hello", onEvent: (event) => events.push(event) });
@@ -103,7 +103,7 @@ describe("otto status with a factory", () => {
 
 	it("shows the factory URL and the client the bridge reads as", async () => {
 		const { fake, socketPath } = await withFactory("fct_otto-test-token-0123456789abcdef");
-		expect((await linkStatus(socketPath)).factory).toEqual({ url: fake.url, client: { name: "otto", scope: "read" } });
+		expect((await linkStatus(socketPath)).factory).toEqual({ url: fake.url, client: { name: "otto", scope: "act" } });
 		expect(fake.requests.map(({ method, path }) => `${method} ${path}`)).toEqual(["GET /v1/me"]);
 	});
 

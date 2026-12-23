@@ -81,7 +81,28 @@ import {
 	uncheckedResumes,
 } from "./needs-you.ts";
 import { NO_NOTION, type NotionReads, notionExtension } from "./notion.ts";
-import { type JudgmentEvent, newSayId, type SayId, type SayOutcome, type StatusData } from "./protocol.ts";
+import {
+	type BridgeRuns,
+	deliverResult,
+	isPending,
+	NO_RUNS,
+	Parked,
+	type ParkedValue,
+	parkedExtension,
+	retractResends,
+	takeResends,
+} from "./parked.ts";
+import {
+	type AckOutcome,
+	type CancelMessage,
+	type JudgmentEvent,
+	newSayId,
+	type RunMessage,
+	type RunResult,
+	type SayId,
+	type SayOutcome,
+	type StatusData,
+} from "./protocol.ts";
 import {
 	checkSubscription,
 	keepVapidKeys,
@@ -154,6 +175,16 @@ export type OttoOptions = {
 	 * subscriptions are still kept, and no request is made.
 	 */
 	readonly push?: PushPort;
+	/**
+	 * Where Otto's parked calls (`factory_reply`, `factory_retry`, `factory_start`, `laptop_run`) go: the bridge's link,
+	 * in a host. Without one, nothing is ever sent, and each call says at its deadline that it did not run.
+	 */
+	readonly runs?: BridgeRuns;
+	/**
+	 * The Harness clock, epoch milliseconds; default `Date.now`. Parked calls' deadlines are on it, so every process
+	 * that opens the same storage must use the same clock. Tests move it to reach a deadline without waiting.
+	 */
+	readonly harnessNow?: () => number;
 	/** The daily budget in tokens until the owner sets one with `/budget <n>`; default 2,000,000. */
 	readonly dailyBudgetTokens?: number;
 	/** The clock the budget's UTC day is read from, epoch milliseconds; default `Date.now`. */
@@ -169,6 +200,7 @@ export class Otto {
 	readonly #root: Conversation;
 	readonly #dailyBudget: number;
 	readonly #now: () => number;
+	readonly #harnessNow: () => number;
 	readonly #memoryTopicSize: number;
 	readonly #push: PushPort | undefined;
 	/** The UTC day the budget's ledger is on, as this process last read or rebased it; null before the first check. */
@@ -188,6 +220,7 @@ export class Otto {
 		this.#wakeHost = options.wakeHost;
 		this.#dailyBudget = options.dailyBudgetTokens ?? DEFAULT_DAILY_BUDGET_TOKENS;
 		this.#now = options.now ?? Date.now;
+		this.#harnessNow = options.harnessNow ?? Date.now;
 		this.#memoryTopicSize = options.memoryTopicSize ?? DEFAULT_MEMORY_TOPIC_SIZE;
 		this.#push = options.push;
 	}
@@ -216,6 +249,7 @@ export class Otto {
 		registry.install(needsYouExtension);
 		registry.install(notionExtension(options.notion ?? NO_NOTION));
 		registry.install(pushExtension(options.push));
+		registry.install(parkedExtension(options.runs ?? NO_RUNS));
 		const harness = await Harness.open(
 			options.storage,
 			{
@@ -225,6 +259,7 @@ export class Otto {
 				// answer: nothing else would start it, as the bridge no longer sends it.
 				settings: { afterFailedRun: "continue" },
 				onWake: (next) => wake.to(next),
+				...(options.harnessNow === undefined ? {} : { now: options.harnessNow }),
 				...(options.onReport ? { onReport: options.onReport } : {}),
 			},
 			context,
@@ -838,9 +873,76 @@ export class Otto {
 		});
 	}
 
+	/**
+	 * What a bridge welcomed now must get: the cancels of requests withdrawn lately (again after each welcome), then the run messages of the requests
+	 * parked calls still wait on (their deadline not passed), oldest first, each marked sent first. It gets them again,
+	 * with the same request IDs, and runs each once.
+	 */
+	async pendingRuns(): Promise<Array<RunMessage | CancelMessage>> {
+		return this.#root.commit((tx) => takeResends(tx, this.#harnessNow()), context);
+	}
+
+	/**
+	 * Retract the claims of resends from `pendingRuns` that weren't handed over because their deadline had passed at the
+	 * handoff: a call that was never handed to a bridge then says it did not run.
+	 */
+	async skippedRuns(requestIds: readonly string[]): Promise<void> {
+		if (requestIds.length === 0) return;
+		await this.#root.commit((tx) => retractResends(tx, requestIds), context);
+	}
+
+	/** The requests parked calls wait on, oldest first: each one's ID, action, deadline and whether it may have been sent. */
+	async parkedRuns(): Promise<Array<{ requestId: string; action: string; deadline: number; sent: boolean }>> {
+		return this.#root.commit(
+			async (tx) =>
+				((await tx.doc(Parked)) as ParkedValue).requests.map(({ requestId, action, deadline, sent }) => ({
+					requestId,
+					action,
+					deadline,
+					sent,
+				})),
+			context,
+		);
+	}
+
+	/** The Harness clock, epoch milliseconds: parked calls' deadlines are on it. */
+	harnessNow(): number {
+		return this.#harnessNow();
+	}
+
+	/**
+	 * Deliver the bridge's result for `requestId` to the parked call waiting on it, which wakes and answers with it. The
+	 * signal's outcome, for the bridge's acknowledgment; `unknown_request` when no call waits on it (it was taken
+	 * already, its deadline passed, also before the call woke to say so, or it was stopped), and then the host's wake-up is left as it is. The request is
+	 * forgotten unless the result was `invalid`.
+	 */
+	async deliverRun(requestId: string, result: RunResult): Promise<AckOutcome> {
+		if (!(await this.#root.commit((tx) => isPending(tx, requestId, this.#harnessNow()), context)))
+			return "unknown_request";
+		return this.#admission(async () => {
+			// Armed before the signal: it wakes the parked call, which carries the run on.
+			await this.#wakeHost({ ...this.#harness.wake(), active: true });
+			const outcome = await this.#root.commit(
+				(tx) => deliverResult(tx, requestId, result, this.#harnessNow()),
+				context,
+			);
+			// Nothing woke here: the host's wake-up goes back to what is due once no other call is in flight.
+			if (outcome !== "delivered") this.#restore = true;
+			return outcome;
+		});
+	}
+
 	/** The open Needs you items, oldest first, with their decision, options and Otto's reasoning. */
 	async needsYou(): Promise<NeedsYouItem[]> {
 		return this.#root.commit(async (tx) => openNeedsYou((await tx.doc(NeedsYou)) as NeedsYouValue), context);
+	}
+
+	/**
+	 * Stop what Otto is doing for the owner: the running answer ends and the lines queued behind it are withdrawn. A
+	 * parked call it was waiting on tells the bridge it no longer waits (`cancel`). Needs you waiters keep waiting.
+	 */
+	async stop(): Promise<void> {
+		await this.#root.abort(context);
 	}
 
 	/** Reset model context without discarding the owner's Conversation or Memory. For tests and debugging. */

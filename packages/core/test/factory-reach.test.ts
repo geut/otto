@@ -173,7 +173,7 @@ describe("FactoryReach over Chord", () => {
 			},
 		};
 		const link = new BridgeLink(otto, () => {}, { linked: () => socket.open && socket.welcomed });
-		await link.receive(encode({ type: "hello", protocol: 4 }), peer);
+		await link.receive(encode({ type: "hello", protocol: 5 }), peer);
 		expect(reach.reachable.value).toBe(false);
 		await link.receive(encode({ type: "factory_reach", reachable: true }), peer);
 		await vi.waitFor(() => expect(reach.reachable.value).toBe(true));

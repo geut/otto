@@ -48,6 +48,49 @@ describe("protocol", () => {
 		expect(parseOttoMessage('{"type":"factory_reach","reachable":true}')).toBeUndefined();
 	});
 
+	it("carries parked calls: Otto's run, ack and cancel, and the bridge's result", () => {
+		const run = {
+			type: "run",
+			requestId: "q1",
+			action: "factory_reply",
+			params: { ticket: "a", answer: "b" },
+			deadline: 1,
+		};
+		expect(parseOttoMessage(JSON.stringify(run))).toEqual(run);
+		// An action the bridge lacks still parses: the bridge refuses it with a result for the request.
+		expect(parseOttoMessage(JSON.stringify({ ...run, action: "nope" }))).toMatchObject({ action: "nope" });
+		expect(parseOttoMessage(JSON.stringify({ ...run, deadline: "soon" }))).toBeUndefined();
+		expect(parseOttoMessage('{"type":"ack","requestId":"q1","outcome":"unknown_request"}')).toEqual({
+			type: "ack",
+			requestId: "q1",
+			outcome: "unknown_request",
+		});
+		expect(parseOttoMessage('{"type":"ack","requestId":"q1","outcome":"maybe"}')).toBeUndefined();
+		expect(parseOttoMessage('{"type":"cancel","requestId":"q1"}')).toEqual({ type: "cancel", requestId: "q1" });
+		// Never the other way.
+		expect(parseBridgeMessage(JSON.stringify(run))).toBeUndefined();
+
+		const accepted = { ok: true, data: { message: "Replied.", revision: 3, ticket: "k" } };
+		const output = { ok: true, data: { exitCode: 2, output: "boom" } };
+		const interrupted = { ok: false, failure: { kind: "interrupted" } };
+		const factory = { ok: false, failure: { kind: "factory_error", type: "not_waiting_for_reply", status: 409 } };
+		for (const result of [accepted, output, interrupted, factory]) {
+			expect(parseBridgeMessage(JSON.stringify({ type: "result", requestId: "q1", result }))).toEqual({
+				type: "result",
+				requestId: "q1",
+				result,
+			});
+		}
+		for (const result of [
+			{ ok: true, data: { anything: 1 } },
+			{ ok: false, failure: { kind: "bridge_unreachable" } },
+			{ ok: true, data: { exitCode: 0, output: "x", extra: 1 } },
+		]) {
+			expect(parseBridgeMessage(JSON.stringify({ type: "result", requestId: "q1", result }))).toBeUndefined();
+		}
+		expect(parseOttoMessage(JSON.stringify({ type: "result", requestId: "q1", result: accepted }))).toBeUndefined();
+	});
+
 	it("reads Otto's messages", () => {
 		expect(parseOttoMessage('{"type":"unanswered","sayId":"s1","reason":"model_error"}')).toEqual({
 			type: "unanswered",
@@ -58,7 +101,7 @@ describe("protocol", () => {
 	});
 
 	it("carries Otto's reads and the bridge's results", () => {
-		expect(PROTOCOL_VERSION).toBe(4);
+		expect(PROTOCOL_VERSION).toBe(5);
 		expect(READ_NAMES).toEqual(["status", "ticket", "stats"]);
 		expect(parseOttoMessage('{"type":"read","requestId":"r1","read":"status","params":{}}')).toEqual({
 			type: "read",

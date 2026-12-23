@@ -215,7 +215,7 @@ describe("the factory proxy", () => {
 		const fake = await fakeFactory();
 		const result = await proxy(fake, null).read("status", {});
 		expect(result).toMatchObject({ ok: false, failure: { kind: "refused" } });
-		expect(JSON.stringify(result)).toContain("factory token create otto --scope read");
+		expect(JSON.stringify(result)).toContain("factory token create otto --scope act");
 		expect(fake.requests).toEqual([]);
 	});
 
@@ -314,7 +314,7 @@ describe("the factory proxy", () => {
 
 	it("tells which client the token reads as", async () => {
 		const fake = await fakeFactory();
-		expect(await proxy(fake).me()).toEqual({ ok: true, data: { name: "otto", scope: "read" } });
+		expect(await proxy(fake).me()).toEqual({ ok: true, data: { name: "otto", scope: "act" } });
 	});
 });
 

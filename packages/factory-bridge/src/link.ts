@@ -7,13 +7,14 @@ import {
 	PROTOCOL_VERSION,
 	parseOttoMessage,
 	type ReadResult,
+	type RunResult,
 	type SayId,
 	type SayOutcome,
 	type StatusData,
 } from "@otto/core/protocol";
 import { Agent } from "undici";
 import { websocketScheme } from "./config.ts";
-import type { Journal } from "./journal.ts";
+import { type Journal, JournalError, type RunEntry } from "./journal.ts";
 import { displayUrl, redact, redactStrings } from "./redact.ts";
 
 /** `online` once Otto has welcomed this connection. */
@@ -68,6 +69,12 @@ const nodeSocket: SocketFactory = (url, headers) => {
 /** Makes one of Otto's reads. Never throws. */
 export type Reader = (name: string, params: unknown) => Promise<ReadResult>;
 
+/** One run as it goes: its result, and how to stop it (a command; an action already sent can't be stopped). */
+export type Running = { readonly result: Promise<RunResult>; cancel?(reason?: string): void };
+
+/** Starts one of Otto's runs. Its result never rejects (a rejection counts as `interrupted`). */
+export type Runner = (run: { requestId: string; action: string; params: unknown; deadline: number }) => Running;
+
 /** The judgment events waiting for Otto's acknowledgment: the event follower's state keeps them. */
 export interface JudgmentQueue {
 	/** The judgment events waiting, oldest first. */
@@ -85,6 +92,8 @@ export type LinkOptions = {
 	readonly log?: (line: string) => void;
 	/** Answers Otto's `read` messages. Without one, every read is refused. */
 	readonly read?: Reader;
+	/** Runs Otto's `run` messages, each request ID at most once (the journal keeps them). Without one, each is refused. */
+	readonly run?: Runner;
 	/**
 	 * Scrubs secrets (the factory token) from one string value. The link applies it, after scrubbing its own header
 	 * values, to every string in a message before serializing it, and to every log line.
@@ -132,6 +141,8 @@ export class Link {
 	#pong: ReturnType<typeof setTimeout> | undefined;
 	/** Whether the bridge reaches the factory, as it last learned: false until it knows. */
 	#factoryReachable = false;
+	/** The runs going in this process, by request ID. */
+	readonly #running = new Map<string, Running>();
 
 	constructor(options: LinkOptions) {
 		const headers = options.headers ?? {};
@@ -145,6 +156,9 @@ export class Link {
 		this.#options = {
 			socket: nodeSocket,
 			read: async () => ({ ok: false, failure: { kind: "refused", reason: "this bridge makes no factory reads" } }),
+			run: () => ({
+				result: Promise.resolve({ ok: false, failure: { kind: "refused", reason: "this bridge runs nothing" } }),
+			}),
 			pingEveryMs: 30_000,
 			pongWithinMs: 10_000,
 			closeWithinMs: 3_000,
@@ -183,6 +197,11 @@ export class Link {
 
 	start(): void {
 		if (this.#status !== "stopped") return;
+		// Factory actions an earlier process left running are sent again, with the same idempotency key: the factory gives
+		// its first result, never a second command. (A command left running was journaled as interrupted, never rerun.)
+		for (const entry of this.#options.journal.running()) {
+			if (!this.#running.has(entry.requestId)) this.#execute(entry);
+		}
 		this.#connect();
 	}
 
@@ -193,6 +212,8 @@ export class Link {
 		this.#stopPing();
 		for (const timer of this.#timers) clearTimeout(timer);
 		this.#timers.clear();
+		// The bridge is going: a command it runs goes with it (its result says so), and isn't left running unwatched.
+		for (const running of this.#running.values()) running.cancel?.("the bridge stopped while it ran");
 		if (socket !== undefined) {
 			Link.#detach(socket);
 			try {
@@ -361,10 +382,92 @@ export class Link {
 					});
 				return;
 			}
+			case "run": {
+				// Only a connection Otto welcomed at this protocol may make the bridge act.
+				if (socket !== this.#welcomed) {
+					this.#options.log("ignored a run before Otto's welcome");
+					return;
+				}
+				const { requestId, action, params, deadline } = message;
+				const kept = this.#options.journal.run(requestId);
+				// Done: its result again, never a second run. Running: its result goes once it is known.
+				if (kept?.status === "done") this.#send({ type: "result", requestId, result: kept.result });
+				if (kept !== undefined) return;
+				let entry: RunEntry;
+				try {
+					entry = this.#options.journal.begin({ requestId, action, params, deadline });
+				} catch (error) {
+					// Not kept, so it can't be kept from running twice: it doesn't run at all.
+					this.#options.log(error instanceof Error ? error.message : "the journal can't be written");
+					const reason = "the bridge can't keep it in its journal, so it didn't run it";
+					this.#send({ type: "result", requestId, result: { ok: false, failure: { kind: "refused", reason } } });
+					return;
+				}
+				if (deadline <= Date.now()) {
+					const reason = "its deadline had passed when it came, so it didn't run";
+					this.#finished(requestId, { ok: false, failure: { kind: "refused", reason } });
+					return;
+				}
+				this.#execute(entry);
+				return;
+			}
+			case "ack":
+				if (socket !== this.#welcomed) return;
+				try {
+					this.#options.journal.ack(message.requestId);
+				} catch (error) {
+					// Still acknowledged: kept a while longer, it is pruned with the next write.
+					this.#options.log(error instanceof Error ? error.message : "the journal can't be written");
+				}
+				return;
+			case "cancel": {
+				if (socket !== this.#welcomed) return;
+				const running = this.#running.get(message.requestId);
+				// A factory action already sent can't be called back: its result is kept, as for any run.
+				if (running?.cancel === undefined) return;
+				this.#options.log(`stopping request ${message.requestId}: Otto cancelled it`);
+				running.cancel();
+				return;
+			}
 			default: {
 				const _exhaustive: never = message;
 			}
 		}
+	}
+
+	/** Start a journaled run. Its result is journaled, then sent to Otto if it is linked; else Otto's resend pulls it. */
+	#execute(entry: RunEntry): void {
+		const { requestId, action, params, deadline } = entry;
+		let running: Running;
+		try {
+			running = this.#options.run({ requestId, action, params, deadline });
+		} catch {
+			running = {
+				result: Promise.resolve({ ok: false, failure: { kind: "refused", reason: "it couldn't be started" } }),
+			};
+		}
+		this.#running.set(requestId, running);
+		this.#options.log(`running request ${requestId} (${action.slice(0, 64)})`);
+		void running.result
+			.catch((): RunResult => ({ ok: false, failure: { kind: "interrupted", detail: "the run failed" } }))
+			.then((result) => {
+				this.#running.delete(requestId);
+				this.#finished(requestId, result);
+			});
+	}
+
+	#finished(requestId: string, raw: RunResult): void {
+		// Redacted before it is kept: a kept result is sent again after a restart, when the redactor may no longer know a
+		// token the factory echoed (it was replaced, or removed from this machine).
+		const result = redactStrings(raw, this.#options.redact);
+		try {
+			this.#options.journal.finish(requestId, result);
+		} catch (error) {
+			// Kept in memory: a resend in this process still gets it.
+			this.#options.log(error instanceof JournalError ? error.message : "the journal can't be written");
+		}
+		this.#options.log(`request ${requestId} ${result.ok ? "done" : `ended: ${result.failure.kind}`}`);
+		if (this.#status === "online") this.#send({ type: "result", requestId, result });
 	}
 
 	#settle(sayId: SayId, outcome: SayOutcome): void {

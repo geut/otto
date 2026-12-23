@@ -2,6 +2,7 @@
 // otto: the factory bridge's command line.
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { commandOf, runCommand } from "./command.ts";
 import { CREDENTIALS_FILE, resolveConfig } from "./config.ts";
 import { EventState } from "./event-state.ts";
 import { Factory, loadFactoryConfig, loadFactoryToken, MAKE_A_TOKEN, TOKEN_FILE } from "./factory.ts";
@@ -33,18 +34,34 @@ Environment:
                              TUI data (default ~/.otto)
   OTTO_FACTORY_URL           The factory API's origin, no path (default http://127.0.0.1:7731)
   OTTO_ROUTINE_EVERY_MS      At most one Snapshot update to Otto after routine events this often (default 60000)
-  OTTO_FACTORY_TOKEN         The bridge's read token for the factory. Or put it in $OTTO_HOME/${TOKEN_FILE}, a regular
+  OTTO_FACTORY_TOKEN         The bridge's act token for the factory. Or put it in $OTTO_HOME/${TOKEN_FILE}, a regular
                              file only you can read (mode 0600).
 
 \`otto link\` and \`otto tui\` read Otto's URL and the service token from $OTTO_HOME/${CREDENTIALS_FILE} (owner-only,
 mode 0600), as setup writes it; the environment variables above override it. With no token, they dial without one.
 
-\`otto link\` reads the factory for Otto with its own read-only token. Make it once, in the repo that owns .factory/:
-  factory token create otto --scope read
-The token stays on this machine: the bridge sends it only as the Authorization header of GET requests to fixed read
-routes on OTTO_FACTORY_URL, never to Otto. Without it, says to Otto still work and factory reads are refused. Otto gets
-an allowlist of the factory's fields and no structured local paths, but the factory's free text (titles, status
-reasons, task labels) crosses as it is and may mention local paths.
+\`otto link\` reads and acts on the factory for Otto with its own token, as client otto. Make it once, in the repo that
+owns .factory/:
+  factory token create otto --scope act
+The token stays on this machine: the bridge sends it only as the Authorization header of requests to fixed routes on
+OTTO_FACTORY_URL, never to Otto: GET read routes, and the three actions Otto may ask for, each a POST:
+  POST /v1/tickets/{key}/replies   answer a ticket's question (factory_reply)
+  POST /v1/tickets/{key}/retries   retry a ticket (factory_retry)
+  POST /v1/tickets                 start a ticket from an owner/repo#n ref (factory_start)
+Each action carries Idempotency-Key (Otto's request ID, so a repeat gets the factory's first result) and
+X-Factory-On-Behalf-Of: owner. A read-only token gets the factory's insufficient_scope refusal for actions. Without a
+token, says to Otto still work and factory reads and actions are refused. Otto gets an allowlist of the factory's
+fields and no structured local paths, but the factory's free text (titles, status reasons, task labels) crosses as it
+is and may mention local paths.
+
+Otto can also run a shell command on this machine (laptop_run): \`otto link\` runs it with bash -c in the directory it
+was started in, as you, without the bridge's secrets in its environment. It is stopped, with everything it started, when
+Otto cancels it or at its deadline, and only the last 16 KB of its output, redacted, go back to Otto. Start \`otto link\`
+in the project you want Otto to run commands in.
+
+\`otto link\` keeps each request Otto asks it to run in $OTTO_HOME/journal.json, so it runs it at most once: asked again,
+even after a restart, it sends the kept result. A command cut off by a restart reports that its outcome is unknown,
+and is not run again.
 
 With the token, \`otto link\` also follows the factory's events (GET /v1/events) and reads the ticket each one names, to
 find the judgment events: an agent's question, a failure, a limit reached, a handoff. It keeps the last revision it
@@ -98,10 +115,11 @@ async function link(): Promise<number> {
 	}
 	const log = logLine;
 	if (factoryConfig.token === undefined) {
-		log(`no factory token: Otto's factory reads will be refused until there is one. ${MAKE_A_TOKEN}`);
+		log(`no factory token: Otto's factory reads and actions will be refused until there is one. ${MAKE_A_TOKEN}`);
 		log("Says to Otto still work.");
 	}
 	let reachable = true;
+	const workingDirectory = process.cwd();
 	// Taken and read before anything serves or dials: a damaged state file, or another `otto link` that holds it, stops
 	// this one here, saying so, before it touches the socket.
 	const state = new EventState(join(home, "events.json"));
@@ -116,6 +134,15 @@ async function link(): Promise<number> {
 		holdsSecret: holdsToken,
 		// Otto reads only once linked, and `factory` is made just below.
 		read: (name, params) => factory.read(name, params),
+		// Factory actions go to the factory with the token; commands run here, in the directory `otto link` started in.
+		run: ({ requestId, action, params, deadline }) => {
+			if (action === "command") {
+				const command = commandOf(params);
+				if (command === undefined) return refusedRun("a command run takes one parameter, command: some text");
+				return runCommand(command, deadline, { cwd: workingDirectory, redact: link.redact });
+			}
+			return { result: factory.act(action, params, { requestId, deadline }) };
+		},
 		onStatus: (status) => {
 			if (status === "online") {
 				log(`linked to Otto at ${url}`);
@@ -171,6 +198,10 @@ async function link(): Promise<number> {
 	process.once("SIGTERM", stop);
 	return -1; // keeps running
 }
+
+const refusedRun = (reason: string) => ({
+	result: Promise.resolve({ ok: false as const, failure: { kind: "refused" as const, reason } }),
+});
 
 /** The routine update interval: `OTTO_ROUTINE_EVERY_MS` when it is a positive whole number, else a minute. */
 function routineEveryMs(value: string | undefined): number {
