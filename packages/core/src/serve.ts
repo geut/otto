@@ -14,8 +14,9 @@ import {
 } from "@earendil-works/pi-durable";
 import { budgetNoticeOf, ownerCommandOf } from "./budget.ts";
 import { Conversation, type NeedsYouOpen, needsYouText, OttoHost, type OttoPrincipal } from "./conversation.ts";
+import { Digest, type DigestValue, digestOf } from "./digest.ts";
 import { FactoryReach } from "./factory-reach.ts";
-import { heldJudgmentOf, isInputEntry, judgmentHeadlineOf, posted } from "./judgment.ts";
+import { DIGEST_RUN_ENTRY, heldJudgmentOf, isInputEntry, judgmentHeadlineOf, posted } from "./judgment.ts";
 import { NeedsYou, type NeedsYouValue, needsYouOf, openNeedsYou } from "./needs-you.ts";
 import type { SayOutcome } from "./protocol.ts";
 import { membershipDigest, PushDoc, type PushValue } from "./push.ts";
@@ -97,8 +98,14 @@ const timeOf = (message: unknown) => {
 /**
  * What a line of Otto's (or the answer being written) carries from its run: where the reads behind it came from, and,
  * for the first words of a run that answers a judgment event, the post's headline (the ticket and what happened).
+ * `silent` for a Digest's run, whose words aren't shown: the Digest's own line shows the proposal it records.
  */
-type Origin = { readonly sources: readonly ReadSource[]; readonly headline?: string; readonly judgment?: true };
+type Origin = {
+	readonly sources: readonly ReadSource[];
+	readonly headline?: string;
+	readonly judgment?: true;
+	readonly silent?: true;
+};
 
 /**
  * Where each of Otto's lines comes from (by its entry), and the answer being written (after the newest entry,
@@ -123,6 +130,7 @@ async function runOrigin(conversation: Transcript, upTo: EntryId, own: boolean, 
 		const page = await conversation.entries({ maxEntryId: upTo, order: "descending" }, 100, cursor, context);
 		for (const entry of page.items) {
 			if (isInputEntry(entry)) {
+				if (entry.kind === DIGEST_RUN_ENTRY) return { sources, silent: true };
 				const headline = judgmentHeadlineOf(entry);
 				if (headline === undefined) return { sources };
 				// The run answers a judgment event: grounded in its ticket, whatever its reads found.
@@ -145,10 +153,10 @@ const isOttoLine = (entry: EntryRecord) => entry.kind === "pi.assistant" && text
 /**
  * The lines for an entry: the owner's, or Otto's labelled from its reads (and headed, for a judgment event's post), or
  * both for a line Otto answered itself (`/budget`), or Otto's for a line it wrote without the model (a judgment event
- * held for the budget, the budget notice, a Needs you); none for an entry that is no line (a judgment event included), or
+ * held for the budget, the budget notice, a Digest with its proposal, a Needs you); none for an entry that is no line (a judgment event included), or
  * whose origin isn't known yet.
  */
-function linesOf(entry: EntryRecord, provenance: Provenance): Line[] {
+function linesOf(entry: EntryRecord, provenance: Provenance, digest: Readonly<DigestValue>): Line[] {
 	const command = ownerCommandOf(entry);
 	if (command !== undefined) {
 		return [
@@ -162,7 +170,10 @@ function linesOf(entry: EntryRecord, provenance: Provenance): Line[] {
 	}
 	const asked = needsYouOf(entry);
 	const written =
-		heldJudgmentOf(entry) ?? budgetNoticeOf(entry) ?? (asked === undefined ? undefined : needsYouText(asked));
+		heldJudgmentOf(entry) ??
+		budgetNoticeOf(entry) ??
+		digestOf(entry, digest) ??
+		(asked === undefined ? undefined : needsYouText(asked));
 	if (written !== undefined) return [{ id: String(entry.id), who: "otto", text: written }];
 	const line = lineOf(entry, provenance);
 	return line === undefined ? [] : [line];
@@ -178,7 +189,7 @@ function lineOf(entry: EntryRecord, provenance: Provenance): Line | undefined {
 	// A turn that only calls tools (`factory_status`, say) has no words for the owner: its answer is the next turn.
 	if (text === "") return undefined;
 	const origin = provenance.lines.get(entry.id);
-	if (origin === undefined) return undefined;
+	if (origin === undefined || origin.silent) return undefined;
 	const shown = posted(origin.headline, labelledFor(origin, text, timeOf(message) ?? Date.now()));
 	return { id: String(entry.id), who, text: shown };
 }
@@ -203,8 +214,11 @@ const ACCEPTS = { accepts: { 1: {} } } as const;
 /** A Chord host at Otto's address serving its Conversation. The host takes Chord links with `accept`. */
 export async function serveConversation(options: ServeOptions, context: Context): Promise<Host<OttoPrincipal>> {
 	const { harness, say } = options;
-	// The record exists from here on, so the served `needsYou` always has a document to follow.
-	await harness.commit(async (tx) => void (await tx.doc(NeedsYou)), context);
+	// Both exist from here on, so the served lines and `needsYou` always have a document to follow.
+	await harness.commit(async (tx) => {
+		await tx.doc(NeedsYou);
+		await tx.doc(Digest);
+	}, context);
 	const facet = defineFacet<OttoPrincipal>((host) => {
 		host.serve(
 			Conversation,
@@ -217,6 +231,10 @@ export async function serveConversation(options: ServeOptions, context: Context)
 				const record = self.follow<Readonly<NeedsYouValue>>((observer, ctx) =>
 					// Chord's observer records calls of any value; the document's are the record's.
 					harness.observeDoc(NeedsYou, observer as Observer<Readonly<NeedsYouValue>>, ctx),
+				);
+				// The Digest's document: a Digest's line ends with the proposal recorded there, once its run made one.
+				const digest = self.follow<Readonly<DigestValue>>((observer, ctx) =>
+					harness.observeDoc(Digest, observer as Observer<Readonly<DigestValue>>, ctx),
 				);
 				const live = (v: ConversationView) => (v.docs["pi.live"] ?? {}) as Live;
 				const provenance = self.writable<Provenance>({ lines: new Map() });
@@ -242,7 +260,9 @@ export async function serveConversation(options: ServeOptions, context: Context)
 					provenance.set({ lines, ...(running ? { live: { after: newest, ...origin } } : {}) });
 				});
 				return {
-					entries: self.derive([view, provenance], ([v, p]) => v.entries.flatMap((entry) => linesOf(entry, p))),
+					entries: self.derive([view, provenance, digest], ([v, p, d]) =>
+						v.entries.flatMap((entry) => linesOf(entry, p, d)),
+					),
 					answering: self.derive([view], ([v]) => live(v).run !== undefined),
 					needsYou: self.derive([record], ([r]) => openItems(r)),
 					// The answer being written carries the label too, from the reads its run made so far: until they are known
@@ -252,6 +272,7 @@ export async function serveConversation(options: ServeOptions, context: Context)
 						const text = textOf(message?.content);
 						if (text === "" || live(v).run === undefined) return text;
 						if (p.live === undefined || p.live.after !== v.entries.at(-1)?.id) return "";
+						if (p.live.silent) return "";
 						return posted(p.live.headline, labelledFor(p.live, text, timeOf(message) ?? Date.now()));
 					}),
 					say: async ({ text, waitForAnswer }, ctx) => {

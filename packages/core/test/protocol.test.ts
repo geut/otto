@@ -1,5 +1,7 @@
+import { compile } from "@earendil-works/pi-schema";
 import { describe, expect, it } from "vitest";
 import {
+	ActivityData,
 	encode,
 	PROTOCOL_VERSION,
 	parseBridgeMessage,
@@ -102,7 +104,7 @@ describe("protocol", () => {
 
 	it("carries Otto's reads and the bridge's results", () => {
 		expect(PROTOCOL_VERSION).toBe(5);
-		expect(READ_NAMES).toEqual(["status", "ticket", "stats"]);
+		expect(READ_NAMES).toEqual(["status", "ticket", "stats", "activity"]);
 		expect(parseOttoMessage('{"type":"read","requestId":"r1","read":"status","params":{}}')).toEqual({
 			type: "read",
 			requestId: "r1",
@@ -135,6 +137,47 @@ describe("protocol", () => {
 				'{"type":"read_result","requestId":"r1","result":{"ok":false,"failure":{"kind":"factory_error","type":"x"}}}',
 			),
 		).toBeUndefined();
+	});
+
+	it("takes the activity read's data, and nothing malformed or beyond it", () => {
+		const { check } = compile(ActivityData);
+		const ticket = {
+			key: "geut-otto-8-3e8e6d10",
+			displayRef: "geut/otto#8",
+			title: "Judgment events",
+			stage: "done",
+			status: "complete",
+			statusReason: null,
+			needsUser: false,
+			updatedAt: "2026-12-18T10:00:00.000Z",
+			finishedAt: "2026-12-18T10:00:00.000Z",
+			pullRequest: "merged",
+		};
+		const stats = {
+			started: 2,
+			handedOff: 1,
+			mergeRate: null,
+			costUsd: 1.5,
+			neededAPerson: 1,
+			outcomes: { merged: 1, abandoned: 0, cancelled: 0, open: 1, unknown: 0 },
+			interventions: { questions: 1, replies: 1, limitPauses: 0, stops: 0, manualRetries: 0, manualCompletes: 0 },
+			medianMs: { lead: 1.5, factory: 2, waiting: null, handoffToMerge: null },
+		};
+		const data = { tickets: [ticket], more: false, stats };
+		expect(check(data)).toBe(true);
+		const { displayRef: _ref, ...unnamed } = ticket;
+		expect(check({ ...data, tickets: [{ ...unnamed, finishedAt: null, pullRequest: null }] })).toBe(true);
+		const { outcomes: _outcomes, ...totals } = stats;
+		for (const bad of [
+			{ tickets: [ticket], stats },
+			{ ...data, stats: totals },
+			{ ...data, stats: { ...stats, medianMs: { ...stats.medianMs, lead: "1.5" } } },
+			{ ...data, tickets: [{ ...ticket, pullRequest: "draft" }] },
+			{ ...data, tickets: [{ ...ticket, updatedAt: undefined }] },
+			{ ...data, tickets: [{ ...ticket, sessionFile: "/home/owner/x.jsonl" }] },
+		]) {
+			expect(check(bad)).toBe(false);
+		}
 	});
 
 	it("carries judgment events and Otto's acknowledgment by revision", () => {

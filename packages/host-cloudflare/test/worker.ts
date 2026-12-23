@@ -10,7 +10,7 @@ import type { JsonObject } from "@earendil-works/pi-durable";
 import type { Otto } from "@otto/core";
 import { echoModels, memoryToolCalls } from "@otto/core/testing";
 import { authorize, withCaller } from "../src/access.ts";
-import { resetDue } from "../src/expiry.ts";
+import { alarmTime, digestDue, resetDue } from "../src/expiry.ts";
 import { CHORD, type Env, OttoObject } from "../src/object.ts";
 import worker from "../src/worker.ts";
 
@@ -112,6 +112,22 @@ export class TestOtto extends OttoObject {
 					},
 				},
 				...memoryToolCalls,
+				// "send me the digest <schedule>": the schedule in the tool's words.
+				{
+					line: /^send me the digest /,
+					tool: "digest_schedule",
+					args: (line) => ({ schedule: line.slice("send me the digest ".length) }),
+				},
+				// A Digest's run reads the Memory, then tries two proposals: one is recorded, the other refused.
+				{
+					line: /^Your Digest of /,
+					tool: "memory_topic",
+					args: { id: "t0" },
+					next: [
+						{ tool: "digest_propose", args: { proposal: "Raise the round limit to 5." } },
+						{ tool: "digest_propose", args: { proposal: "Name the region in each ticket." } },
+					],
+				},
 				// "unsure <topic>": Otto hands the owner a Needs you about it.
 				{
 					line: /^unsure /,
@@ -163,12 +179,15 @@ export class TestOtto extends OttoObject {
 	}
 
 	/**
-	 * Set the budget's clock to `at`, and bring the alarm forward to that clock's next 00:00 UTC, as the object would on
-	 * its next arming: on a clock just short of the ledger's midnight it fires in moments.
+	 * Set the budget's and the Digest's clock to `at`, and bring the alarm forward to that clock's next 00:00 UTC or
+	 * Digest, as the object would on its next arming: on a clock just short of either it fires in moments.
 	 */
 	async setClock(at: number): Promise<{ instance: string; alarm: number | null; budgetDay: string | null }> {
 		this.ctx.storage.kv.put(CLOCK_OFFSET, at - Date.now());
-		const end = resetDue(Date.now(), this.otto.nextReset(), this.clockOffset());
+		const now = Date.now();
+		const offset = this.clockOffset();
+		const reset = resetDue(now, this.otto.nextReset(), offset);
+		const end = alarmTime(reset, [digestDue(now, this.otto.nextDigest(), offset)]) ?? reset;
 		const current = await this.ctx.storage.getAlarm();
 		if (current === null || end < current) await this.ctx.storage.setAlarm(end);
 		return {
@@ -237,6 +256,8 @@ export class TestOtto extends OttoObject {
 			clock: Date.now() + this.clockOffset(),
 			/** The UTC day the budget's stored ledger is on, read without starting a new one. */
 			budgetDay: await this.otto.budgetDay(),
+			/** When the next Digest is due, on the budget's clock; null with no schedule. */
+			nextDigest: this.otto.nextDigest() ?? null,
 			bridges: this.ctx.getWebSockets("bridge").length,
 			/** How many times the model has started answering, since this instance started. */
 			modelCalls: this.#modelCalls.count,
