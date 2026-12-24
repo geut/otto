@@ -3,7 +3,7 @@
 	"name": "otto-test",
 	"main": "./worker.ts",
 	"compatibility_date": "2026-10-01",
-	"compatibility_flags": ["nodejs_compat"],
+	"compatibility_flags": ["nodejs_compat", "nodejs_compat_do_not_populate_process_env"],
 	// The phone app, built and served as in the deployed config: only through the Worker.
 	"build": {
 		"command": "npm run build -w @otto/phone",

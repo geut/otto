@@ -1,5 +1,10 @@
 # Copy to .dev.vars for `wrangler dev`. Never commit .dev.vars.
+# Otto's model: OTTO_MODEL ("provider/model-id") picks the provider, and Otto uses only that provider's key.
+# Unset here, it is the one in wrangler.jsonc: anthropic/claude-sonnet-5-5, with ANTHROPIC_API_KEY.
 ANTHROPIC_API_KEY=sk-ant-...
+# For OpenAI instead, uncomment both lines (the Anthropic key isn't needed then).
+# OTTO_MODEL=openai/gpt-6.2-sol
+# OPENAI_API_KEY=sk-...
 # Otto's GitHub reads: a fine-grained, read-only personal access token (see the README's GitHub section).
 # OTTO_GITHUB_TOKEN=github_pat_...
 # Otto's Notion reads: an internal integration's API token, Read content only (see the README's Notion section).

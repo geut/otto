@@ -226,6 +226,10 @@ export type OttoOptions = {
 	readonly memoryTopicSize?: number;
 };
 
+/** What an unanswered line's outcome says beyond its reason, as text. */
+const detailText = (detail: unknown): string | undefined =>
+	detail === undefined || typeof detail === "string" ? detail : JSON.stringify(detail);
+
 /** Otto over one Harness: the Conversation with its owner. */
 export class Otto {
 	readonly #harness: Harness;
@@ -407,12 +411,8 @@ export class Otto {
 		// The answer may have crossed the budget: the notice goes in before the answer is returned.
 		await this.#checkBudget();
 		if (settled.status === "unanswered") {
-			const { detail } = settled;
-			return {
-				kind: "unanswered",
-				reason: settled.reason,
-				...(detail === undefined ? {} : { detail: typeof detail === "string" ? detail : JSON.stringify(detail) }),
-			};
+			const detail = detailText(settled.detail);
+			return { kind: "unanswered", reason: settled.reason, ...(detail === undefined ? {} : { detail }) };
 		}
 		if (settled.type !== "input") return { kind: "unanswered", reason: "not_input" };
 		const { entry: first, answer: last } = settled;
@@ -650,7 +650,9 @@ export class Otto {
 		if (!waitForAnswer) return;
 		const settled = await submission.wait(ctx);
 		if (settled.status === "unanswered") {
-			throw new PluginError("unanswered", `Otto did not answer: ${settled.reason}`);
+			const detail = detailText(settled.detail);
+			const why = detail === undefined ? settled.reason : `${settled.reason}: ${detail}`;
+			throw new PluginError("unanswered", `Otto did not answer: ${why}`);
 		}
 	}
 

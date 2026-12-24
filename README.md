@@ -25,7 +25,7 @@ You need Node 24 or later.
 
 ```bash
 npm install
-cp packages/host-cloudflare/.dev.vars.example packages/host-cloudflare/.dev.vars   # then put your Anthropic key in it
+cp packages/host-cloudflare/.dev.vars.example packages/host-cloudflare/.dev.vars   # then put your Anthropic or OpenAI key in it: see The model, below
 npm run dev                  # Otto in a Durable Object, on `wrangler dev` (:8787)
 npm run otto -- link         # in a second terminal: the factory bridge dials out to Otto
 npm run otto -- say "hi"     # in a third: say a line to Otto and print its answer
@@ -107,7 +107,48 @@ Ask why a ticket is paused (`otto say "why is geut/otto#9 paused?"`, by ref or k
 
 What crosses to Otto is an allowlist of each answer's fields. Structured local paths never do: no session files, panes, agent activity or run outcome text, no ticket IDs, a run's ID (in a ticket's runs or a running agent) only when it is opaque, and a ticket's `displayRef` only when it is an `owner/repo#n` ref. The factory's free text does cross as it is (ticket titles, status reasons, attention questions, progress and task labels), so the factory text Otto receives may mention local paths. Otto treats it as data, not instructions.
 
-Otto talks with `anthropic/claude-sonnet-5-5` unless `OTTO_MODEL` in `packages/host-cloudflare/wrangler.jsonc` says otherwise. Deployed, its key is a secret: `npx wrangler secret put ANTHROPIC_API_KEY`.
+### The model
+
+`OTTO_MODEL` selects the model Otto talks with, as `provider/model-id`, and with it the provider whose key Otto uses:
+
+| Provider | `OTTO_MODEL` | Its key |
+|---|---|---|
+| Anthropic (the default) | `anthropic/claude-sonnet-5-5` | `ANTHROPIC_API_KEY` |
+| OpenAI | `openai/gpt-6.2-sol` | `OPENAI_API_KEY` |
+
+You need only the selected provider's key. Each provider gets only its own key, and there is no fallback: when the selected provider's key is missing or its request fails, Otto doesn't try the other one.
+
+**Locally**, both go in `packages/host-cloudflare/.dev.vars`, where `OTTO_MODEL` overrides the one in `wrangler.jsonc`. For Anthropic, `ANTHROPIC_API_KEY` is enough. For OpenAI:
+
+```bash
+OTTO_MODEL=openai/gpt-6.2-sol
+OPENAI_API_KEY=sk-...
+```
+
+Restart `npm run dev` after changing them.
+
+**Deployed**, the key is a secret of the Worker, never a `vars` entry in `wrangler.jsonc`. Set the one you use, once [setup](#deploy-your-own) has deployed Otto (each command prompts for the value, hidden):
+
+```bash
+npx wrangler secret put ANTHROPIC_API_KEY -c packages/host-cloudflare/wrangler.jsonc   # Anthropic, the default
+npx wrangler secret put OPENAI_API_KEY -c packages/host-cloudflare/wrangler.jsonc      # OpenAI
+```
+
+To select OpenAI, set `"OTTO_MODEL": "openai/gpt-6.2-sol"` in the `vars` of `packages/host-cloudflare/wrangler.jsonc`, before you run setup. On an Otto already deployed, put the OpenAI key first, then change `OTTO_MODEL` and run the same `npm run setup` command again. Don't run `wrangler deploy` yourself: it drops the Access settings that setup passes, and Otto then refuses every request. To go back to Anthropic, do the same with `anthropic/claude-sonnet-5-5` and its key.
+
+**Check it** with one line, which prints the model's answer:
+
+```bash
+npm run otto -- say "hi"
+```
+
+If there is no answer:
+
+- **The selected provider's key is missing.** The line goes unanswered, and `otto say`, the TUI and the phone show which secret to set and how: `Otto didn't answer: model_error: API key auth failed for provider openai: OPENAI_API_KEY isn't set. Set it with "npx wrangler secret put OPENAI_API_KEY -c packages/host-cloudflare/wrangler.jsonc", or locally in packages/host-cloudflare/.dev.vars`. Set it, then say the line again.
+- **The provider refuses the key.** The `model_error` gives the provider's own error, with the key shown as `[redacted]`. Put a working key the same way.
+- **`OTTO_MODEL` is wrong** (not `provider/model-id`, another provider, or a model Otto doesn't know). Otto then refuses every link, so `otto say` and the TUI say only that Otto can't be reached. Open Otto's address in a browser, `https://<your hostname>/` or `http://localhost:8787/`, to read why, such as `OTTO_MODEL: Otto has no provider "openrouter": use anthropic or openai, such as openai/gpt-6.2-sol; got "openrouter/x"`. Fix `OTTO_MODEL`, then restart `npm run dev`, or run setup again.
+
+`OTTO_ANTHROPIC_API_URL` and `OTTO_OPENAI_API_URL` point Otto at another API origin. They are only for the tests, which run Otto against fake providers. Don't set them on your Otto: its key would go to that origin.
 
 ### GitHub
 
@@ -222,12 +263,13 @@ Then:
 ```bash
 npm install
 npm run setup -- --hostname otto.example.com --email you@example.com --account-id <account id>
-npx wrangler secret put ANTHROPIC_API_KEY -c packages/host-cloudflare/wrangler.jsonc
+npx wrangler secret put ANTHROPIC_API_KEY -c packages/host-cloudflare/wrangler.jsonc   # or OPENAI_API_KEY: see The model, below
 npx wrangler secret put OTTO_GITHUB_TOKEN -c packages/host-cloudflare/wrangler.jsonc   # optional: see GitHub, below
 npx wrangler secret put OTTO_NOTION_TOKEN -c packages/host-cloudflare/wrangler.jsonc   # optional: see Notion, below
 npx wrangler secret put OTTO_LINEAR_CLIENT_ID -c packages/host-cloudflare/wrangler.jsonc   # optional: see Linear, below
 npx wrangler secret put OTTO_LINEAR_CLIENT_SECRET -c packages/host-cloudflare/wrangler.jsonc   # optional: see Linear, below
 npm run otto -- link
+npm run otto -- say "hi"   # in a second terminal: check that Otto's model answers
 ```
 
 Setup asks for anything you leave out, and for the API token (hidden; or set `CLOUDFLARE_API_TOKEN`). The token is used in memory only, never written to disk. In order, setup:
@@ -255,6 +297,10 @@ Teardown reads `cloudflare.json`, lists what it will remove, asks before going a
 4. the bridge's service token, and then the bridge's `credentials.json`.
 
 It says of each whether it was deleted, already gone (which counts as removed), or failed, with Cloudflare's error. If the Worker or its domain can't be removed, it leaves the Access app and token in place, so the hostname is never served without Access. On any failure it exits non-zero, and keeps in `cloudflare.json` only what is left: run it again to finish the job. Once everything is gone it removes `cloudflare.json` too. It only deletes what `cloudflare.json` says setup made: the Worker only while it carries the deploy ID setup gave it (an `OTTO_DEPLOY_ID` var, recorded just before deploying; setup stops rather than deploy over a Worker of that name without it), so never one that took Otto's name after a failed deploy, nor a second time on a run again for a leftover domain. The custom-domain records it removes are the ones that served setup's Worker, noted before it deleted the Worker, so a run again removes them even if another Worker has taken the name since; a record serving that other Worker stays, and Access with it, and nothing when more than one app or token has the name setup gave one it never recorded (it says so, and you delete the extras). It never deletes the API token or your Zero Trust org.
+
+### The model
+
+Setup deploys the `OTTO_MODEL` in `packages/host-cloudflare/wrangler.jsonc` and doesn't ask for the model's key. The default is `anthropic/claude-sonnet-5-5`, with the secret `ANTHROPIC_API_KEY`. To use OpenAI, set `OTTO_MODEL` to `openai/gpt-6.2-sol` there before running setup, and put `OPENAI_API_KEY` instead. [Run it locally → The model](#the-model) has the commands, how to switch later, and what to do when `otto say "hi"` gets no answer.
 
 ### GitHub
 

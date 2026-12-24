@@ -1,5 +1,6 @@
-// Otto's host for the end-to-end tests: the real object and Worker, with a scripted model, a debug route, and a test-only
-// route for the owner. The model calls `factory_status` for a line about what's running, `factory_ticket` for "why is
+// Otto's host for the end-to-end tests: the real object and Worker, with a scripted model (when OTTO_MODEL is
+// `faux/...`, the default here; any other gets the real models), a debug route, and a test-only route for the owner. The
+// scripted model calls `factory_status` for a line about what's running, `factory_ticket` for "why is
 // <ticket> paused?", `factory_stats` for "how is the factory doing?", `github_issue` for "what does <owner/repo#n> say?", `github_pull_request` for "can <owner/repo#n> merge?", `notion_page` for "what does notion page <url or id> say?", `notion_search` for "find <words> in notion",
 // `notion_database` for "what's in notion database <url or id>?", `linear_issue` for "what does linear <ticket> say?",
 // `linear_search` for "find <words> in linear", `linear_project_search` for "find project <words> in linear",
@@ -9,8 +10,8 @@
 // Memory recall and writes use the shared scripted memoryToolCalls.
 import type { Models, TranscriptContext } from "@earendil-works/pi-ai";
 import type { JsonObject } from "@earendil-works/pi-durable";
-import type { Otto } from "@otto/core";
-import { echoModels, memoryToolCalls } from "@otto/core/testing";
+import { type Otto, parseModelRef } from "@otto/core";
+import { ECHO_MODEL, echoModels, memoryToolCalls } from "@otto/core/testing";
 import { authorize, withCaller } from "../src/access.ts";
 import { alarmTime, digestDue, resetDue } from "../src/expiry.ts";
 import { CHORD, type Env, OttoObject } from "../src/object.ts";
@@ -50,6 +51,7 @@ export class TestOtto extends OttoObject {
 	readonly #firstRequest = new FirstRequest();
 
 	protected override async models(): Promise<Models> {
+		if (parseModelRef(this.env.OTTO_MODEL).provider !== ECHO_MODEL.provider) return super.models();
 		return echoModels({
 			slowMs: 4_000,
 			tokensPerSecond: 10,
@@ -344,6 +346,9 @@ export default {
 			if (who.caller.role !== "owner") return new Response("owner only\n", { status: 403 });
 			return env.OTTO.get(env.OTTO.idFromName("otto")).fetch(withCaller(request, who.caller));
 		}
-		return worker.fetch(request, env);
+		// The deployed Worker refuses the scripted model. Its check gets the default model instead; the object
+		// reads its own env, so it still answers with the scripted one.
+		const scripted = env.OTTO_MODEL === `${ECHO_MODEL.provider}/${ECHO_MODEL.modelId}`;
+		return worker.fetch(request, scripted ? { ...env, OTTO_MODEL: undefined } : env);
 	},
 } satisfies ExportedHandler<Env>;
