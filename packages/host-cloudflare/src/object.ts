@@ -1,8 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import type { Host } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { createModels, InMemoryCredentialStore, type Models } from "@earendil-works/pi-ai";
-import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
+import type { Models } from "@earendil-works/pi-ai";
 import type { Report, Wake } from "@earendil-works/pi-durable";
 import { openDurableObjectSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import {
@@ -23,6 +22,7 @@ import { encode, type OttoMessage } from "@otto/core/protocol";
 import { type AccessEnv, type Caller, callerFrom } from "./access.ts";
 import { alarmTime, digestDue, EXPIRED, isExpired, resetDue, socketDue } from "./expiry.ts";
 import { HibernatingLink } from "./hibernating-link.ts";
+import { type ModelEnv, selectedModels } from "./model.ts";
 import { chordPrincipal, vapidSubject } from "./push.ts";
 
 /** While the Harness has work, the alarm comes back this often, so work a lost instance left is picked up. */
@@ -46,14 +46,12 @@ const LINEAR_REPLACED_TOKENS = "otto:linear-replaced-tokens";
  */
 type Attachment = Caller & { readonly welcomed?: true; readonly factoryReachable?: boolean };
 
-export type Env = AccessEnv & {
+type SettingsEnv = AccessEnv & ModelEnv;
+
+export type Env = SettingsEnv & {
 	readonly OTTO: DurableObjectNamespace<OttoObject>;
-	/** `provider/model-id`; default Sonnet 5.5. */
-	readonly OTTO_MODEL?: string;
 	/** Otto's daily budget in tokens until the owner sets one with `/budget <n>`; default 2,000,000. */
 	readonly OTTO_DAILY_BUDGET_TOKENS?: string;
-	/** A secret: the owner's Anthropic key. */
-	readonly ANTHROPIC_API_KEY?: string;
 	/** The phone app's files (`packages/phone/dist`), served only through the Worker, after Access. */
 	readonly ASSETS?: Fetcher;
 	/**
@@ -191,14 +189,9 @@ export class OttoObject extends DurableObject<Env> {
 		return this.#otto;
 	}
 
-	/** The models Otto can use. Tests replace them. */
+	/** The models Otto can use: those of the provider `OTTO_MODEL` selects. Tests replace them. */
 	protected async models(): Promise<Models> {
-		const credentials = new InMemoryCredentialStore();
-		const key = this.env.ANTHROPIC_API_KEY;
-		if (key) await credentials.modify("anthropic", async () => ({ type: "api_key", key }));
-		const models = createModels({ credentials });
-		models.setProvider(anthropicProvider());
-		return models;
+		return selectedModels(this.env);
 	}
 
 	/**
