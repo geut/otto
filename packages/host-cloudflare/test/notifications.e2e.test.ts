@@ -1,5 +1,5 @@
-// Turning Otto's notifications on from the phone, in a real browser: `wrangler dev` builds the app and runs the real
-// Worker (no Access: `OTTO_LOCAL_DEV`, where every caller is the owner), and full Chromium opens the page. Chromium can't
+// Turning Otto's notifications on from the phone, in a real browser: `wrangler dev` runs the real Worker, which serves
+// the built app (no Access: `OTTO_LOCAL_DEV`, where every caller is the owner), and full Chromium opens the page. It can't
 // reach a real push service in the sandbox, so an init script stands in for `PushManager.subscribe`: it hands back a
 // subscription on the fake push service (`fake-push.ts`) with keys the test made. Otto's pushes land there, the test
 // decrypts them and delivers them to the page's real service worker (CDP `ServiceWorker.deliverPushMessage`), which
@@ -115,9 +115,9 @@ describe("the owner turns notifications on from the phone", () => {
 	};
 	/**
 	 * Delivers `data` to the page's service worker as a push, as the browser's push service would, and waits until the
-	 * worker's `showNotification` for it settles. Only then may a test read the notifications: Chromium's
-	 * `getNotifications` deletes a notification it has stored but not displayed yet, so a read during the show can lose it
-	 * for good, though the show still succeeds.
+	 * worker's `showNotification` for it settles. Only then may a test read the notifications: when `getNotifications`
+	 * was polled during the show, some notifications never appeared in any later read, though the show succeeded (59 of
+	 * 400 in a bare Chromium script; 0 of 1000 when read only after it settled). Why Chromium does this isn't established.
 	 */
 	const deliver = async (context: BrowserContext, page: Page, worker: Worker, data: string) => {
 		// The worker's next `showNotification` is the real one, with its outcome kept.

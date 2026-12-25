@@ -1,5 +1,6 @@
-// The phone's factory banner end to end, in a real browser at phone width: `wrangler dev` builds the app and runs the
-// real Worker (no Access: `OTTO_LOCAL_DEV`), the real `otto link` reads the fake factory, and Chromium shows the page.
+// The phone's factory banner end to end, in a real browser at phone width: `wrangler dev` runs the real Worker,
+// which serves the built app (no Access: `OTTO_LOCAL_DEV`), the real `otto link` reads the fake factory, and Chromium
+// shows the page.
 // The factory and the bridge stop and come back while the page stays open: the banner follows, without a reload.
 import { execFile } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";

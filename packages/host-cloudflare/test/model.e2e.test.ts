@@ -50,7 +50,6 @@ describe("Otto's model, as OTTO_MODEL selects it", () => {
 		// The tests' config without its scripted model, nor the phone app, which these tests don't open.
 		const config = JSON.parse(readFileSync(hostConfig, "utf8").replace(/^\s*\/\/.*$/gm, ""));
 		config.main = join(hostConfig, "..", config.main);
-		delete config.build;
 		delete config.assets;
 		delete config.vars.OTTO_MODEL;
 		if (model !== undefined) config.vars.OTTO_MODEL = model;

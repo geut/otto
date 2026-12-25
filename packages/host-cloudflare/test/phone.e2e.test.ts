@@ -1,5 +1,5 @@
-// The phone app end to end, through Access played by a local fake: `wrangler dev` builds the app and runs the real
-// Worker, which serves the app's files to the owner's login alone and links the owner's Chord socket at `/chord`. The
+// The phone app end to end, through Access played by a local fake: `wrangler dev` runs the real Worker, which
+// serves the built app's files to the owner's login alone and links the owner's Chord socket at `/chord`. The
 // phone's own Chord client (`packages/phone`) holds the Conversation over Node's WebSocket, as the page does in a browser.
 import { execFile } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
