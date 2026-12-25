@@ -185,7 +185,8 @@ describe("Otto answers what's running from the factory", () => {
 		// Short: the bridge's Unix socket lives here.
 		const home = mkdtempSync(join(tmpdir(), "otto-"));
 		dirs.push(state, home);
-		factory = await startFakeFactory();
+		// On a port that stays this file's while the factory is down: it comes back on it.
+		factory = await startFakeFactory({ port: await freePort() });
 		env = {
 			OTTO_HOME: home,
 			OTTO_URL: bridgeUrl(),

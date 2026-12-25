@@ -64,7 +64,8 @@ describe("the phone's banner when the factory can't be reached", () => {
 		// Short: the bridge's Unix socket lives here.
 		const home = mkdtempSync(join(tmpdir(), "otto-"));
 		dirs.push(state, home);
-		factory = await startFakeFactory();
+		// On a port that stays this file's while the factory is down: it comes back on it.
+		factory = await startFakeFactory({ port: await freePort() });
 		env = {
 			OTTO_HOME: home,
 			OTTO_URL: `ws://127.0.0.1:${port}/bridge`,
