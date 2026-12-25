@@ -58,7 +58,7 @@ describe("routine events refresh Otto's Snapshot, at most once an interval", () 
 			return undefined;
 		}
 	};
-	/** The Snapshot updates this instance received (since it last started). */
+	/** The Snapshot updates among what Otto received, which `/debug` keeps across hibernation. */
 	const updates = (received: string[]) => received.filter((frame) => typeOf(frame) === "status");
 	const lines = () => conversation?.entries.value ?? [];
 	const until = async (check: () => boolean | Promise<boolean>, what: string, timeoutMs = 20_000) => {
@@ -165,7 +165,7 @@ describe("routine events refresh Otto's Snapshot, at most once an interval", () 
 			"status",
 		]);
 		expect((await otto("status")).stdout).toMatch(/^snapshot last updated \d{4}-\d\d-\d\dT[\d:.]+Z$/m);
-		// No events, no updates.
+		// No events, no updates. Otto may hibernate meanwhile (idle for about 10 s, `otto status` above included).
 		await sleep(EVERY_MS + 1_000);
 		expect(updates((await debug()).received)).toHaveLength(2);
 	});
@@ -180,6 +180,9 @@ describe("routine events refresh Otto's Snapshot, at most once an interval", () 
 		expect(after.instance).not.toBe(before.instance);
 		expect(after).toMatchObject({ bridges: 1, alarm: idleAlarm() });
 		expect(factory.streams).toBe(1);
+		// Hibernating lost none of the updates received before it, and no update came without an event.
+		expect(updates(before.received)).toHaveLength(2);
+		expect(updates(after.received)).toEqual(updates(before.received));
 	});
 
 	it("answers from the Snapshot with the status and time of the last update, and has no line of the routine events", async () => {
@@ -205,10 +208,12 @@ describe("routine events refresh Otto's Snapshot, at most once an interval", () 
 
 	it("posts a judgment event within seconds while routine updates are held back", async () => {
 		await sleep(EVERY_MS);
+		const sent = updates((await debug()).received).length;
 		// One update goes at once; the next routine events wait the interval.
 		await handled(routineBurst(2));
-		await until(async () => updates((await debug()).received).length >= 1, "an update");
+		await until(async () => updates((await debug()).received).length > sent, "an update");
 		const held = updates((await debug()).received).length;
+		expect(held).toBe(sent + 1);
 		await handled(routineBurst(4));
 		setTicket(factory, FAILED, { status: "failed" });
 		const emitted = Date.now();

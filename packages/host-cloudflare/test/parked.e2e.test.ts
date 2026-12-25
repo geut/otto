@@ -386,8 +386,9 @@ describe("Otto's parked calls complete whatever happens to the link or the objec
 		// A new instance on the same bridge socket: the object hibernated while the call was parked, and the result woke it.
 		expect(after.instance).not.toBe(before.instance);
 		expect(after.bridges).toBe(1);
-		expect(after.received.some((frame) => frame.includes('"type":"hello"'))).toBe(false);
-		expect(after.received.some((frame) => frame.includes('"type":"result"'))).toBe(true);
+		const received = after.received.slice(before.received.length);
+		expect(received.some((frame) => frame.includes('"type":"hello"'))).toBe(false);
+		expect(received.some((frame) => frame.includes('"type":"result"'))).toBe(true);
 		expect(after.parked).toEqual([]);
 		expect(frames(proxy.fromOtto, "ack", request.requestId)[0]).toContain('"outcome":"delivered"');
 

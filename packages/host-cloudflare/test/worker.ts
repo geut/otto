@@ -17,6 +17,7 @@ import { CHORD, type Env, OttoObject } from "../src/object.ts";
 import worker from "../src/worker.ts";
 
 const FETCHES = "test:fetches";
+const MODEL_CALLS = "test:model-calls";
 
 /** Keeps only the first request the model gets: what its context held when this instance first called it. */
 class FirstRequest extends Array<TranscriptContext> {
@@ -42,10 +43,23 @@ const DELAYED = Symbol("delayed results");
 const RUN_LINE = /^run (?:within (\d+) min: )?(.+)$/s;
 
 export class TestOtto extends OttoObject {
+	/** Makes the table `/debug`'s `received` is logged in. */
+	constructor(...args: ConstructorParameters<typeof OttoObject>) {
+		super(...args);
+		this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS test_received (id INTEGER PRIMARY KEY, frame TEXT NOT NULL)");
+	}
+
 	/** Changes whenever the object starts again: after eviction, or after hibernating. */
 	readonly instance = crypto.randomUUID().slice(0, 8);
-	/** The scripted model's requests since this instance started. */
-	readonly #modelCalls = { count: 0 };
+	/** The scripted model's requests, counted in storage: a count in memory would start again when the object hibernates. */
+	readonly #modelCalls = ((kv) => ({
+		get count() {
+			return kv.get<number>(MODEL_CALLS) ?? 0;
+		},
+		set count(calls: number) {
+			kv.put(MODEL_CALLS, calls);
+		},
+	}))(this.ctx.storage.kv);
 	/** The model's first request since this instance started. */
 	readonly #firstRequest = new FirstRequest();
 
@@ -167,12 +181,22 @@ export class TestOtto extends OttoObject {
 		});
 	}
 
-	/** Every message a socket sent this instance, so a test can check what Otto received (none holds the factory token). */
-	readonly #received: string[] = [];
-
+	/**
+	 * Logs every message a socket sends, so a test can check what Otto received (none holds the factory token). Kept in
+	 * storage: an idle object hibernates after about 10 s, and a log in memory would then read as nothing received.
+	 */
 	override async webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer): Promise<void> {
-		this.#received.push(typeof raw === "string" ? raw : new TextDecoder().decode(raw));
+		const frame = typeof raw === "string" ? raw : new TextDecoder().decode(raw);
+		this.ctx.storage.sql.exec("INSERT INTO test_received (frame) VALUES (?)", frame);
 		return super.webSocketMessage(ws, raw);
+	}
+
+	/** Every message received so far, oldest first. */
+	#received(): string[] {
+		return this.ctx.storage.sql
+			.exec<{ frame: string }>("SELECT frame FROM test_received ORDER BY id")
+			.toArray()
+			.map(({ frame }) => frame);
 	}
 
 	/**
@@ -281,7 +305,7 @@ export class TestOtto extends OttoObject {
 			/** When the next Digest is due, on the budget's clock; null with no schedule. */
 			nextDigest: this.otto.nextDigest() ?? null,
 			bridges: this.ctx.getWebSockets("bridge").length,
-			/** How many times the model has started answering, since this instance started. */
+			/** How many times the model has started answering, across hibernation and restarts. */
 			modelCalls: this.#modelCalls.count,
 			/** The transcript of the model's first request since this instance started (empty before it): what it saw. */
 			firstModelTranscript: transcriptOf(this.#firstRequest[0]),
@@ -301,8 +325,8 @@ export class TestOtto extends OttoObject {
 				.map((ws) => ({ tags: this.ctx.getTags(ws), caller: this.callerOf(ws) ?? null })),
 			/** How many Chord links (`otto tui`) are open. */
 			chords: this.ctx.getWebSockets(CHORD).length,
-			/** Every message a socket sent this instance (since it last started). */
-			received: this.#received,
+			/** Every message a socket sent the object, across hibernation and restarts. */
+			received: this.#received(),
 			/** The requests parked calls wait on: ID, action, deadline (Harness clock), and whether each may have been sent. */
 			parked: await this.otto.parkedRuns(),
 			/** The Harness's clock (see `/debug/harness-clock`). */
