@@ -3,7 +3,8 @@
 	"name": "otto",
 	"main": "./src/worker.ts",
 	"compatibility_date": "2026-10-01",
-	"compatibility_flags": ["nodejs_compat"],
+	// No secret in `process.env`: the model providers' SDKs read keys and headers from it that Otto never gave them.
+	"compatibility_flags": ["nodejs_compat", "nodejs_compat_do_not_populate_process_env"],
 	// Only the owner's hostname, behind their Access app: no workers.dev or preview URL that skips Access.
 	"workers_dev": false,
 	"preview_urls": false,
@@ -13,8 +14,13 @@
 	"assets": { "directory": "../phone/dist", "binding": "ASSETS", "run_worker_first": true },
 	"durable_objects": { "bindings": [{ "name": "OTTO", "class_name": "OttoObject" }] },
 	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["OttoObject"] }],
-	// The model Otto talks with, as "provider/model-id". Its key is the secret ANTHROPIC_API_KEY
-	// (`wrangler secret put ANTHROPIC_API_KEY`, or `.dev.vars` for `wrangler dev`).
+	// OTTO_MODEL: the model Otto talks with, as "provider/model-id": Anthropic's (the default, anthropic/claude-sonnet-5-5)
+	// or OpenAI's (such as openai/gpt-6.2-sol). Otto uses only the selected provider's own secret, with no fallback to the
+	// other (see the README's "The model" section):
+	//   anthropic: `npx wrangler secret put ANTHROPIC_API_KEY -c packages/host-cloudflare/wrangler.jsonc`
+	//   openai:    `npx wrangler secret put OPENAI_API_KEY -c packages/host-cloudflare/wrangler.jsonc`
+	// or in `.dev.vars` for `wrangler dev`. Never vars here. After changing OTTO_MODEL, run `npm run setup` again to deploy
+	// it. OTTO_ANTHROPIC_API_URL and OTTO_OPENAI_API_URL (another API origin) are for tests only.
 	// GitHub: the secret OTTO_GITHUB_TOKEN, a fine-grained read-only token (github_pat_...; see the README's GitHub
 	// section), put with `npx wrangler secret put OTTO_GITHUB_TOKEN -c packages/host-cloudflare/wrangler.jsonc`, or in
 	// `.dev.vars` for `wrangler dev`. Never a var here. OTTO_GITHUB_API_URL (default https://api.github.com) is for tests.

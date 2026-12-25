@@ -176,7 +176,7 @@ describe("the phone's link to Otto", () => {
 		);
 		expect(await failed).toMatchObject({
 			outcome: "unanswered",
-			message: expect.stringContaining("Otto did not answer"),
+			message: "Otto did not answer: model_error: scripted failure",
 		});
 		// Otto took it: the line is in the Conversation, with no answer after it, and the link never dropped.
 		expect(texts(phone.state)).toEqual(["owner: fail this one"]);

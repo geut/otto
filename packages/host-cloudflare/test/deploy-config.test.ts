@@ -42,6 +42,25 @@ describe("the deploy config", () => {
 		}
 	});
 
+	it("talks with Anthropic's Sonnet 5.5 until the owner selects another model", () => {
+		expect(config.vars?.OTTO_MODEL).toBe("anthropic/claude-sonnet-5-5");
+	});
+
+	it("keeps the model providers' keys and API origins out of vars: the keys are secrets, named in a comment", () => {
+		for (const name of ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OTTO_ANTHROPIC_API_URL", "OTTO_OPENAI_API_URL"]) {
+			expect(config.vars?.[name]).toBeUndefined();
+		}
+		const text = readFileSync(new URL("../wrangler.jsonc", import.meta.url), "utf8");
+		for (const name of ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]) {
+			expect(text).toContain(`npx wrangler secret put ${name} -c packages/host-cloudflare/wrangler.jsonc`);
+		}
+		expect(text).not.toMatch(/sk-[A-Za-z0-9]/);
+	});
+
+	it("keeps secrets out of process.env, where the providers' SDKs look for credentials", () => {
+		expect(config.compatibility_flags).toContain("nodejs_compat_do_not_populate_process_env");
+	});
+
 	it("never lets requests through without Access", () => {
 		expect(config.vars?.OTTO_LOCAL_DEV).toBeUndefined();
 	});

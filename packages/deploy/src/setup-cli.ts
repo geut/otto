@@ -90,7 +90,11 @@ async function main(): Promise<number> {
 	log(`  The bridge's credentials: ${credentialsPath(home)} (mode 0600, holds the service token's secret).`);
 	log(`  What teardown needs: ${statePath(home)} (IDs only).`);
 	log("Next:");
-	log("  npx wrangler secret put ANTHROPIC_API_KEY -c packages/host-cloudflare/wrangler.jsonc   # Otto's model key");
+	log("  # Otto's model key. By default (anthropic/claude-sonnet-5-5), Anthropic's:");
+	log("  npx wrangler secret put ANTHROPIC_API_KEY -c packages/host-cloudflare/wrangler.jsonc");
+	log('  # Or, to use OpenAI, its key. Then select it: set "OTTO_MODEL": "openai/gpt-6.2-sol" in');
+	log("  # packages/host-cloudflare/wrangler.jsonc and run setup again.");
+	log("  npx wrangler secret put OPENAI_API_KEY -c packages/host-cloudflare/wrangler.jsonc");
 	log(`  ${env.OTTO_HOME ? `OTTO_HOME=${home} ` : ""}npm run otto -- link   # link this factory to Otto`);
 	return 0;
 }

@@ -121,8 +121,15 @@ describe("npm run setup", () => {
 		expect(deploy).toMatchObject({ apiToken, accountId });
 		expect(run.stdout).toContain("Strict service-token mode: on.");
 		expect(run.stdout).toContain("You log in with: GitHub or one-time PIN.");
-		expect(run.stdout).toContain("wrangler secret put ANTHROPIC_API_KEY");
-		expect(run.stdout).toContain("npm run otto -- link");
+		// What's left to the owner: the key of the model's provider, Anthropic's by default or OpenAI's, then the link.
+		const next = run.stdout.slice(run.stdout.indexOf("Next:\n"));
+		const secretPut = (name: string) => `npx wrangler secret put ${name} -c packages/host-cloudflare/wrangler.jsonc`;
+		expect(next).toContain(secretPut("ANTHROPIC_API_KEY"));
+		expect(next).toContain("anthropic/claude-sonnet-5-5");
+		expect(next).toContain(secretPut("OPENAI_API_KEY"));
+		expect(next).toContain('"OTTO_MODEL": "openai/gpt-6.2-sol"');
+		expect(next).toContain("run setup again");
+		expect(next).toContain("npm run otto -- link");
 		// Access in front of the hostname now lets the bridge's token in, and nothing else without a login.
 		expect(
 			fake.admits(hostname, { clientId: token?.client_id as string, clientSecret: token?.client_secret as string }),

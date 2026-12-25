@@ -80,3 +80,4 @@ export {
 	pushToOwner,
 } from "./push.ts";
 export { Push } from "./push-contract.ts";
+export { checkOrigin } from "./remote.ts";
