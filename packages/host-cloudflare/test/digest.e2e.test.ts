@@ -252,6 +252,7 @@ describe("The object's alarm posts the Digest at its scheduled time", () => {
 		});
 		// The push's and the reads' work is done: only the Digest and the budget's reset are due.
 		await until(async () => (await debug()).chords === 0, "the Chord link to close");
+		const { modelCalls } = await debug();
 		const { instance, due } = await shortOfDigest(3_000);
 		await until(async () => (await debug()).nextDigest === due + DAY, "the alarm to post it");
 		const before = await debug();
@@ -260,7 +261,7 @@ describe("The object's alarm posts the Digest at its scheduled time", () => {
 		await sleep(20_000);
 		const after = await debug();
 		expect(after.instance).not.toBe(instance);
-		expect(after).toMatchObject({ alarm: before.alarm, nextDigest: before.nextDigest, modelCalls: 0 });
+		expect(after).toMatchObject({ alarm: before.alarm, nextDigest: before.nextDigest, modelCalls });
 		const texts = await digests();
 		expect(texts).toHaveLength(2);
 		expect(texts[1]).toMatch(/^Digest, .* \(UTC\): nothing ran and nothing got stuck\.$/);
@@ -289,9 +290,10 @@ describe("The object's alarm posts the Digest at its scheduled time", () => {
 		// That day's budget is spent by an answer to the owner, before the Digest is due.
 		let spent = { instance: "", modelCalls: 0 };
 		await full(10_000, async () => {
+			const { modelCalls } = await debug();
 			await otto("say", "hi");
 			spent = await debug();
-			expect(spent.modelCalls).toBeGreaterThan(0);
+			expect(spent.modelCalls).toBeGreaterThan(modelCalls);
 		});
 		const last = (await digests())[3];
 		expect(last).toContain("geut/otto#4");

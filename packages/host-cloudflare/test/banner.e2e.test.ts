@@ -1,5 +1,6 @@
-// The phone's factory banner end to end, in a real browser at phone width: `wrangler dev` builds the app and runs the
-// real Worker (no Access: `OTTO_LOCAL_DEV`), the real `otto link` reads the fake factory, and Chromium shows the page.
+// The phone's factory banner end to end, in a real browser at phone width: `wrangler dev` runs the real Worker,
+// which serves the built app (no Access: `OTTO_LOCAL_DEV`), the real `otto link` reads the fake factory, and Chromium
+// shows the page.
 // The factory and the bridge stop and come back while the page stays open: the banner follows, without a reload.
 import { execFile } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -63,7 +64,8 @@ describe("the phone's banner when the factory can't be reached", () => {
 		// Short: the bridge's Unix socket lives here.
 		const home = mkdtempSync(join(tmpdir(), "otto-"));
 		dirs.push(state, home);
-		factory = await startFakeFactory();
+		// On a port that stays this file's while the factory is down: it comes back on it.
+		factory = await startFakeFactory({ port: await freePort() });
 		env = {
 			OTTO_HOME: home,
 			OTTO_URL: `ws://127.0.0.1:${port}/bridge`,

@@ -1,5 +1,5 @@
-// Turning Otto's notifications on from the phone, in a real browser: `wrangler dev` builds the app and runs the real
-// Worker (no Access: `OTTO_LOCAL_DEV`, where every caller is the owner), and full Chromium opens the page. Chromium can't
+// Turning Otto's notifications on from the phone, in a real browser: `wrangler dev` runs the real Worker, which serves
+// the built app (no Access: `OTTO_LOCAL_DEV`, where every caller is the owner), and full Chromium opens the page. It can't
 // reach a real push service in the sandbox, so an init script stands in for `PushManager.subscribe`: it hands back a
 // subscription on the fake push service (`fake-push.ts`) with keys the test made. Otto's pushes land there, the test
 // decrypts them and delivers them to the page's real service worker (CDP `ServiceWorker.deliverPushMessage`), which
@@ -113,8 +113,30 @@ describe("the owner turns notifications on from the phone", () => {
 		if (worker === undefined) throw new Error(`no service worker: ${context.serviceWorkers().map((w) => w.url())}`);
 		return worker;
 	};
-	/** Delivers `data` to the page's service worker as a push, as the browser's push service would. */
-	const deliver = async (context: BrowserContext, page: Page, data: string) => {
+	/**
+	 * Delivers `data` to the page's service worker as a push, as the browser's push service would, and waits until the
+	 * worker's `showNotification` for it settles. Only then may a test read the notifications: when `getNotifications`
+	 * was polled during the show, some notifications never appeared in any later read, though the show succeeded (59 of
+	 * 400 in a bare Chromium script; 0 of 1000 when read only after it settled). Why Chromium does this isn't established.
+	 */
+	const deliver = async (context: BrowserContext, page: Page, worker: Worker, data: string) => {
+		// The worker's next `showNotification` is the real one, with its outcome kept.
+		await worker.evaluate(() => {
+			const scope = self as unknown as { showing: string } & ServiceWorkerGlobalScope;
+			const { registration } = scope;
+			const show = registration.showNotification;
+			scope.showing = "not called";
+			registration.showNotification = (...args) => {
+				registration.showNotification = show;
+				scope.showing = "pending";
+				const shown = show.apply(registration, args);
+				shown.then(
+					() => (scope.showing = "shown"),
+					(error) => (scope.showing = `failed: ${error}`),
+				);
+				return shown;
+			};
+		});
 		const cdp = await context.newCDPSession(page);
 		const registrations: Array<{ registrationId: string; scopeURL: string; isDeleted: boolean }> = [];
 		cdp.on("ServiceWorker.workerRegistrationUpdated", (event) => registrations.push(...event.registrations));
@@ -127,6 +149,14 @@ describe("the owner turns notifications on from the phone", () => {
 			data,
 		});
 		await cdp.detach();
+		let showing = "";
+		await eventually(async () => {
+			showing = await worker.evaluate(() => (self as unknown as { showing: string }).showing);
+			if (showing.startsWith("failed")) throw new Error(showing);
+			return showing === "shown";
+		}).catch((cause) => {
+			throw new Error(`the push was sent to the worker, but its showNotification: ${showing}`, { cause });
+		});
 	};
 	const notifications = (worker: Worker) =>
 		worker.evaluate(async () =>
@@ -259,7 +289,7 @@ describe("the owner turns notifications on from the phone", () => {
 			const payload = new TextDecoder().decode(await decryptPush(sent.body, phoneKeys));
 			expect(JSON.parse(payload)).toMatchObject({ title: "Otto", tag: "otto-test", url: "/" });
 			// It arrives at the phone's service worker, which shows it with Otto's title, body and icon.
-			await deliver(context, page, payload);
+			await deliver(context, page, worker, payload);
 			await eventually(async () => (await notifications(worker)).length === 1);
 			expect(await notifications(worker)).toEqual([
 				{
@@ -286,10 +316,16 @@ describe("the owner turns notifications on from the phone", () => {
 			const page = await open(context);
 			const worker = await serviceWorker(context, page);
 			const markup = '<img src=x onerror="alert(1)"> <b>decide</b>';
-			await deliver(context, page, JSON.stringify({ title: "<i>Otto</i>", body: markup, url: "/?at=1", tag: "here" }));
 			await deliver(
 				context,
 				page,
+				worker,
+				JSON.stringify({ title: "<i>Otto</i>", body: markup, url: "/?at=1", tag: "here" }),
+			);
+			await deliver(
+				context,
+				page,
+				worker,
 				JSON.stringify({ title: "Otto", body: "elsewhere", url: "https://evil.test/x", tag: "away" }),
 			);
 			await eventually(async () => (await notifications(worker)).length === 2);
@@ -355,7 +391,7 @@ describe("the owner turns notifications on from the phone", () => {
 
 			// The owner scrolls away, then the notification arrives and they tap it.
 			await page.evaluate(() => document.querySelector("main")?.scrollTo({ top: 0 }));
-			await deliver(context, page, JSON.stringify(pushed));
+			await deliver(context, page, worker, JSON.stringify(pushed));
 			await eventually(async () => (await notifications(worker)).some((each) => each.tag === pushed.tag));
 			expect((await notifications(worker)).find((each) => each.tag === pushed.tag)).toMatchObject({
 				title: "Otto needs you",
@@ -477,7 +513,12 @@ describe("the owner turns notifications on from the phone", () => {
 			});
 			// Nothing reaches Otto's origin now: no `/icon-192.png`, as when Access would answer with its login page.
 			await context.setOffline(true);
-			await deliver(context, page, JSON.stringify({ title: "Otto", body: "offline", url: "/", tag: "offline" }));
+			await deliver(
+				context,
+				page,
+				worker,
+				JSON.stringify({ title: "Otto", body: "offline", url: "/", tag: "offline" }),
+			);
 			await eventually(async () => (await notifications(worker)).some((each) => each.tag === "offline"));
 			const [shown] = (await notifications(worker)).filter((each) => each.tag === "offline");
 			// The icon is a PNG the worker carries.

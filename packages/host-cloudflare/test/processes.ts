@@ -1,6 +1,6 @@
 // The end-to-end tests' processes: `wrangler dev` hosting Otto's test Worker, and the bridge's CLI.
 import { type ChildProcess, spawn } from "node:child_process";
-import { createServer } from "node:net";
+import { createServer, type Server } from "node:net";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { nextUtcMidnight } from "@otto/core";
@@ -10,13 +10,45 @@ export const wranglerBin = join(root, "node_modules/wrangler/bin/wrangler.js");
 export const cli = join(root, "packages/factory-bridge/src/cli.ts");
 export const config = join(root, "packages/host-cloudflare/test/wrangler.jsonc");
 
-export const freePort = () =>
-	new Promise<number>((resolve) => {
-		const server = createServer().listen(0, "127.0.0.1", () => {
-			const { port } = server.address() as { port: number };
-			server.close(() => resolve(port));
-		});
+// Below the ports the kernel hands out by itself (from 32768 on Linux, 49152 on macOS) to a `listen(0)` or an outgoing
+// connection, so neither can take one of these between `freePort` and the server that binds it, or during a restart.
+const FIRST_PORT = 20_000;
+const LAST_PORT = 32_000;
+const BLOCK = 100;
+
+/** Listens on `port`, or answers `undefined` when it is taken. */
+const listenOn = (port: number) =>
+	new Promise<Server | undefined>((resolve, reject) => {
+		const server = createServer();
+		server.once("error", (error: NodeJS.ErrnoException) =>
+			error.code === "EADDRINUSE" ? resolve(undefined) : reject(error),
+		);
+		server.listen(port, "127.0.0.1", () => resolve(server));
 	});
+
+/**
+ * This process's ports. It claims a block by listening on its first port for as long as it lives, so no other test file
+ * (another worker, or a run in another checkout) gives out the block's other ports, even while nothing listens on them.
+ */
+async function* claimPorts(): AsyncGenerator<number, never> {
+	for (let block = FIRST_PORT; block < LAST_PORT; block += BLOCK) {
+		const claim = await listenOn(block);
+		if (!claim) continue;
+		claim.unref();
+		for (let port = block + 1; port < block + BLOCK; port++) {
+			// Something that doesn't claim blocks may listen here.
+			const probe = await listenOn(port);
+			if (!probe) continue;
+			await new Promise((resolve) => probe.close(resolve));
+			yield port;
+		}
+	}
+	throw new Error(`no free port left from ${FIRST_PORT} to ${LAST_PORT}`);
+}
+const ports = claimPorts();
+
+/** A free port on 127.0.0.1 that stays this test file's: to bind later, or again after a restart. Never the same twice. */
+export const freePort = async () => (await ports.next()).value;
 
 export const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 

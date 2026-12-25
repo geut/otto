@@ -183,7 +183,7 @@ describe("The object's alarm starts the daily budget's new day at 00:00 UTC", ()
 		await sleep(20_000);
 		const after = await debug();
 		expect(after.instance).not.toBe(before.instance);
-		expect(after).toMatchObject({ bridges: 1, alarm: before.alarm, modelCalls: 0 });
+		expect(after).toMatchObject({ bridges: 1, alarm: before.alarm, modelCalls });
 	});
 
 	it("shows the new day from 0 with the owner's budget unchanged", async () => {
