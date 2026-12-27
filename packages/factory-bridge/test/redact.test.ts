@@ -102,6 +102,29 @@ describe("Redactor", () => {
 	});
 });
 
+describe("Redactor.mask", () => {
+	const mask = (secrets: string[], text: string) => {
+		const redactor = new Redactor();
+		for (const each of secrets) redactor.add(each);
+		return Buffer.from(redactor.mask(Buffer.from(text))).toString("utf8");
+	};
+
+	it("overwrites each copy with as many bytes, as is and URL-encoded", () => {
+		expect(mask(["é+secret"], "a é+secret b %C3%A9%2Bsecret c")).toBe(`a ${"*".repeat(9)} b ${"*".repeat(15)} c`);
+	});
+
+	it("masks overlapping secrets whole", () => {
+		expect(mask(["one-two", "two-three", "two"], "x one-two-three y")).toBe(`x ${"*".repeat(13)} y`);
+	});
+
+	it("gives the same array when there is nothing to mask", () => {
+		const redactor = new Redactor();
+		redactor.add(secret);
+		const bytes = Uint8Array.from([0, 255, 128]);
+		expect(redactor.mask(bytes)).toBe(bytes);
+	});
+});
+
 describe("redactStrings", () => {
 	const SECRET = "fct_strings-secret-0123456789";
 	const redactor = new Redactor();

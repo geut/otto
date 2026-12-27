@@ -18,6 +18,15 @@ export {
 	judgmentRequestId,
 } from "./judgment.ts";
 export {
+	BASH_DEFAULT_SECONDS,
+	BASH_MAX_SECONDS,
+	LAPTOP_IDLE_MS,
+	type LaptopPort,
+	laptopExtension,
+	NO_BRIDGE_CONNECTED,
+	NO_LAPTOP,
+} from "./laptop.ts";
+export {
 	DEFAULT_LINEAR_API_URL,
 	type LinearClientOptions,
 	type LinearReads,

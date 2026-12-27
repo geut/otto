@@ -139,6 +139,24 @@ export class Redactor {
 		for (const secret of secrets.sort((a, b) => b.length - a.length)) out = out.replaceAll(secret, "[redacted]");
 		return out.replace(WORD, (word) => (secrets.some((secret) => urlHoldsSecret(word, secret)) ? "[redacted]" : word));
 	};
+
+	/**
+	 * Bytes (a file's, a command's output) with each literal and URL-encoded copy of a secret overwritten with as many
+	 * `*`, so offsets and sizes hold. The same array when there is none in them.
+	 */
+	readonly mask = (bytes: Uint8Array): Uint8Array => {
+		const source = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+		let out: Buffer | undefined;
+		for (const secret of this.#secrets) {
+			const { length } = Buffer.from(secret);
+			// Searched in the source, not in `out`, so copies that overlap are all found and masked whole.
+			for (let at = source.indexOf(secret); at !== -1; at = source.indexOf(secret, at + 1)) {
+				out ??= Buffer.from(source);
+				out.fill("*", at, at + length);
+			}
+		}
+		return out ?? bytes;
+	};
 }
 
 /**

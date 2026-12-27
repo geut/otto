@@ -1,9 +1,11 @@
 #!/usr/bin/env node
-// otto: the factory bridge's command line.
 import { homedir } from "node:os";
 import { join } from "node:path";
+// otto: the factory bridge's command line.
+import { literal } from "@otto/core/conversation";
 import { commandOf, runCommand } from "./command.ts";
 import { CREDENTIALS_FILE, resolveConfig } from "./config.ts";
+import { laptop } from "./daemon.ts";
 import { EventState } from "./event-state.ts";
 import { Factory, loadFactoryConfig, loadFactoryToken, MAKE_A_TOKEN, TOKEN_FILE } from "./factory.ts";
 import { EventFollower } from "./follower.ts";
@@ -13,7 +15,6 @@ import { checkSocketPath, LinkNotRunning, linkStatus, sayThroughLink, serveLocal
 import { displayUrl, Redactor, redact, urlHoldsSecret } from "./redact.ts";
 import { ROUTINE_EVERY_MS, RoutineUpdates } from "./routine.ts";
 import { ensureTuiNode } from "./tui/node.ts";
-import { literal } from "./tui/screen.ts";
 
 const USAGE = `Usage:
   otto link          Link this factory to Otto and keep it linked. Serves \`otto say\` on this machine.
@@ -57,7 +58,13 @@ is and may mention local paths.
 Otto can also run a shell command on this machine (laptop_run): \`otto link\` runs it with bash -c in the directory it
 was started in, as you, without the bridge's secrets in its environment. It is stopped, with everything it started, when
 Otto cancels it or at its deadline, and only the last 16 KB of its output, redacted, go back to Otto. Start \`otto link\`
-in the project you want Otto to run commands in.
+in the project you want Otto to work in.
+
+Otto reads, lists, writes and edits files there too, and runs quick commands (at most 60 seconds), as you, through a
+pi-env daemon \`otto link\` starts when Otto needs it, without the bridge's secrets in its environment. Paths outside
+that directory work as well. The factory token and the Access secret are masked with asterisks in what goes back to Otto
+(names, contents, output), but not when encoded or split across two reads. On a system pi-env has no daemon for,
+\`otto link\` says so and links without these tools.
 
 \`otto link\` keeps each request Otto asks it to run in $OTTO_HOME/journal.json, so it runs it at most once: asked again,
 even after a restart, it sends the kept result. A command cut off by a restart reports that its outcome is unknown,
@@ -143,6 +150,8 @@ async function link(): Promise<number> {
 			}
 			return { result: factory.act(action, params, { requestId, deadline }) };
 		},
+		// Says here, once, when this machine has no pi-env daemon; the link comes up all the same.
+		laptop: laptop({ cwd: workingDirectory, log, mask: redactor.mask }),
 		onStatus: (status) => {
 			if (status === "online") {
 				log(`linked to Otto at ${url}`);

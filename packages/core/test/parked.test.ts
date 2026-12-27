@@ -55,6 +55,7 @@ function peer(): BridgePeer & { closed: Array<[number, string]> } {
 			state.welcomed = true;
 		},
 		reportFactory: () => {},
+		reportProject: () => {},
 		close: (code, reason) => void closed.push([code, reason]),
 		closed,
 	};
@@ -114,7 +115,7 @@ async function openOtto(
 	/** The bridge links: its socket opens and it says hello. */
 	const connect = async () => {
 		socket.open = true;
-		await link.receive(encode({ type: "hello", protocol: 5 }), bridge);
+		await link.receive(encode({ type: "hello", protocol: 6 }), bridge);
 	};
 	const disconnect = () => {
 		socket.open = false;
@@ -239,7 +240,7 @@ describe("parked calls", () => {
 		expect(sent).toEqual([]);
 
 		await connect();
-		expect(sent[0]).toEqual({ type: "welcome", protocol: 5 });
+		expect(sent[0]).toEqual({ type: "welcome", protocol: 6 });
 		const [run] = runs(sent);
 		expect(run).toMatchObject({
 			action: "factory_start",
@@ -414,7 +415,7 @@ describe("parked calls", () => {
 			clock.now = START + MINUTE;
 			return found;
 		};
-		await link.receive(encode({ type: "hello", protocol: 5 }), bridge);
+		await link.receive(encode({ type: "hello", protocol: 6 }), bridge);
 		await otto.resume();
 		expect(await answerOf(saying)).toBe(`laptop_run failed: ${deadlineText(true, MINUTE)}`);
 		expect(runs(sent)).toEqual([run]);
@@ -436,8 +437,8 @@ describe("parked calls", () => {
 			return found;
 		};
 		socket.open = true;
-		await link.receive(encode({ type: "hello", protocol: 5 }), bridge);
-		expect(sent).toEqual([{ type: "welcome", protocol: 5 }]);
+		await link.receive(encode({ type: "hello", protocol: 6 }), bridge);
+		expect(sent).toEqual([{ type: "welcome", protocol: 6 }]);
 		await otto.resume();
 		expect(await answerOf(saying)).toBe(`factory_reply failed: ${deadlineText(false, 2 * MINUTE)}`);
 	});
@@ -468,7 +469,7 @@ describe("parked calls", () => {
 			return skippedRuns(ids);
 		};
 		socket.open = true;
-		const welcoming = link.receive(encode({ type: "hello", protocol: 5 }), bridge);
+		const welcoming = link.receive(encode({ type: "hello", protocol: 6 }), bridge);
 		await until(
 			() => clock.now,
 			(now) => now === START + 2 * MINUTE,
@@ -605,7 +606,7 @@ describe("parked calls", () => {
 				disconnect();
 			},
 		};
-		await link.receive(encode({ type: "hello", protocol: 5 }), dropping);
+		await link.receive(encode({ type: "hello", protocol: 6 }), dropping);
 		expect(ofType(sent, "cancel")).toEqual([]);
 		await connect();
 		const [cancel] = ofType(sent, "cancel");

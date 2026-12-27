@@ -161,6 +161,7 @@ describe("routine events refresh Otto's Snapshot, at most once an interval", () 
 		// Besides what the bridge says of the factory (after its welcome, and when that changes), which no event causes.
 		expect(after.received.map(typeOf).filter((type) => type !== "factory_reach")).toEqual([
 			"hello",
+			"project",
 			"status",
 			"status",
 		]);

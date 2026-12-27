@@ -13,7 +13,14 @@ import {
 	type Conversation as Transcript,
 } from "@earendil-works/pi-durable";
 import { budgetNoticeOf, ownerCommandOf } from "./budget.ts";
-import { Conversation, type NeedsYouOpen, needsYouText, OttoHost, type OttoPrincipal } from "./conversation.ts";
+import {
+	Conversation,
+	type NeedsYouOpen,
+	needsYouText,
+	OttoHost,
+	type OttoPrincipal,
+	type RunningTool,
+} from "./conversation.ts";
 import { Digest, type DigestValue, digestOf } from "./digest.ts";
 import { FactoryReach } from "./factory-reach.ts";
 import { DIGEST_RUN_ENTRY, heldJudgmentOf, isInputEntry, judgmentHeadlineOf, posted } from "./judgment.ts";
@@ -206,10 +213,18 @@ const openItems = (doc: Readonly<NeedsYouValue>): NeedsYouOpen[] =>
 		reasoning,
 	}));
 
-type Live = { run?: unknown; generation?: { message?: { content?: unknown; timestamp?: unknown } } };
+type Live = {
+	run?: unknown;
+	generation?: { message?: { content?: unknown; timestamp?: unknown } };
+	tools?: ReadonlyArray<{ name: string; status: string; output?: string }>;
+};
 
-/** Clients built before `needsYou` (version 1) still bind: an added member needs no mapping. */
-const ACCEPTS = { accepts: { 1: {} } } as const;
+/** The tool calls of the current round that run now: not those still to start, parked (they hold no output) or done. */
+const runningTools = (live: Live): RunningTool[] =>
+	(live.tools ?? []).filter((slot) => slot.status === "running").map(({ name, output = "" }) => ({ name, output }));
+
+/** Clients built before `needsYou` (version 1) or `runningTools` (2) still bind: an added member needs no mapping. */
+const ACCEPTS = { accepts: { 1: {}, 2: {} } } as const;
 
 /** A Chord host at Otto's address serving its Conversation. The host takes Chord links with `accept`. */
 export async function serveConversation(options: ServeOptions, context: Context): Promise<Host<OttoPrincipal>> {
@@ -265,6 +280,8 @@ export async function serveConversation(options: ServeOptions, context: Context)
 					),
 					answering: self.derive([view], ([v]) => live(v).run !== undefined),
 					needsYou: self.derive([record], ([r]) => openItems(r)),
+					// As pi-durable commits it, throttled: Chord sends only what each commit added or trimmed.
+					runningTools: self.derive([view], ([v]) => runningTools(live(v))),
 					// The answer being written carries the label too, from the reads its run made so far: until they are known
 					// for the run as it stands, it shows nothing yet.
 					answer: self.derive([view, provenance], ([v, p]) => {

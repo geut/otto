@@ -9,8 +9,11 @@ import {
 	type BridgeRuns,
 	type FactoryReads,
 	githubClient,
+	LAPTOP_IDLE_MS,
+	type LaptopPort,
 	type LinearToken,
 	linearClient,
+	NO_LAPTOP,
 	notionClient,
 	Otto,
 	type OttoPrincipal,
@@ -18,7 +21,7 @@ import {
 	parseModelRef,
 	type ReplacedLinearToken,
 } from "@otto/core";
-import { encode, type OttoMessage } from "@otto/core/protocol";
+import { encode, isSessionMessage, type OttoMessage } from "@otto/core/protocol";
 import { type AccessEnv, type Caller, callerFrom } from "./access.ts";
 import { alarmTime, digestDue, EXPIRED, isExpired, resetDue, socketDue } from "./expiry.ts";
 import { HibernatingLink } from "./hibernating-link.ts";
@@ -27,7 +30,11 @@ import { chordPrincipal, vapidSubject } from "./push.ts";
 
 /** While the Harness has work, the alarm comes back this often, so work a lost instance left is picked up. */
 const HEARTBEAT_MS = 60_000;
+/** How long a laptop call waits for the bridge to link again after its socket closed at its login's end. */
+const RELINK_WAIT_MS = 10_000;
 const BRIDGE = "bridge";
+/** The messages that go only to a welcomed, open bridge socket on a login that hasn't ended (`#sendToBridge`). */
+const ANSWERABLE: ReadonlySet<OttoMessage["type"]> = new Set(["read", "run", "cancel", "ack", "env_open", "env_close"]);
 /**
  * The tag of Chord sockets (`/chord`): a Chord link is open only while `otto tui` runs or the phone app is open, as it
  * keeps the object awake.
@@ -42,9 +49,14 @@ const LINEAR_REPLACED_TOKENS = "otto:linear-replaced-tokens";
 
 /**
  * What a socket keeps across hibernation: its Access caller, and for a bridge socket whether Otto welcomed it at its
- * protocol and whether its bridge last said it reaches the factory. Both sit beside the caller, never in its place.
+ * protocol, whether its bridge last said it reaches the factory, and the directory its bridge runs in. All sit beside
+ * the caller, never in its place.
  */
-type Attachment = Caller & { readonly welcomed?: true; readonly factoryReachable?: boolean };
+type Attachment = Caller & {
+	readonly welcomed?: true;
+	readonly factoryReachable?: boolean;
+	readonly project?: string;
+};
 
 type SettingsEnv = AccessEnv & ModelEnv;
 
@@ -96,6 +108,14 @@ export type Env = SettingsEnv & {
 export class OttoObject extends DurableObject<Env> {
 	#otto!: Otto;
 	#link!: BridgeLink;
+	/** The bridge socket the last laptop session opened on. All open ones are on it: a newer bridge ends those before. */
+	#laptopSocket: WebSocket | undefined;
+	/** The laptop tool calls in flight. */
+	#laptopCalls = 0;
+	/** Until when a laptop call waits for the bridge, whose socket closed at its login's end, to link again. */
+	#relinkUntil = 0;
+	/** Laptop calls waiting to start look again: a call ended, or a bridge said where it runs. */
+	readonly #laptopWaiters = new Set<() => void>();
 	/** When the Harness last asked to be woken (its sleeps and heartbeat); `undefined` when it needs nothing. */
 	#harnessAt: number | undefined;
 	#chord!: Host<OttoPrincipal>;
@@ -120,9 +140,16 @@ export class OttoObject extends DurableObject<Env> {
 				send: (message) => this.#link?.send(message) ?? false,
 				settled: async () => this.#link?.settled(),
 			};
+			// The laptop tools too: with no link yet, a call fails as with no bridge.
+			const laptop: LaptopPort = {
+				project: () => this.#link?.project(),
+				openSession: (token, events) => (this.#link ?? NO_LAPTOP).openSession(token, events),
+				startCall: (signal) => this.#startLaptopCall(signal),
+			};
 			this.#otto = await Otto.open({
 				factory,
 				runs,
+				laptop,
 				// The object reads GitHub itself, so it reads while the laptop sleeps. A bad token or origin fails only the
 				// GitHub tools, each time one runs; the client checks them before any request.
 				github: githubClient({
@@ -163,6 +190,7 @@ export class OttoObject extends DurableObject<Env> {
 				dailyBudgetTokens: parseDailyBudget(env.OTTO_DAILY_BUDGET_TOKENS),
 				now: () => Date.now() + this.clockOffset(),
 				harnessNow: () => Date.now() + this.harnessClockOffset(),
+				laptopIdleMs: () => this.laptopIdleMs(),
 				wakeHost: (wake) =>
 					this.#arm(wake).catch((error: unknown) => {
 						// A missing alarm could strand work: reset, and arm again on the next start.
@@ -172,7 +200,9 @@ export class OttoObject extends DurableObject<Env> {
 				onReport: (report) => this.#report(report),
 			});
 			this.#link = new BridgeLink(this.#otto, (message) => this.#sendToBridge(message), {
-				linked: () => this.ctx.getWebSockets(BRIDGE).some((ws) => this.#readable(ws)),
+				linked: () => this.#readableBridge() !== undefined,
+				project: () => this.#projectOf(this.#link.inSession() ? this.#laptopSocket : this.#readableBridge()),
+				sendBytes: (data) => this.#sendBytesToBridge(data),
 			});
 			this.#chord = await this.#otto.serveConversation({
 				onError: (error) => console.error("otto: chord", JSON.stringify(error, errorFields)),
@@ -208,6 +238,11 @@ export class OttoObject extends DurableObject<Env> {
 	 */
 	protected harnessClockOffset(): number {
 		return 0;
+	}
+
+	/** How long the laptop connection stays open once Otto is idle; undefined: for good, as a test holds it. */
+	protected laptopIdleMs(): number | undefined {
+		return LAPTOP_IDLE_MS;
 	}
 
 	/** Arm the alarm for the Harness's wake-up as it stands, on the object's clock (after `harnessClockOffset` moved). */
@@ -259,6 +294,7 @@ export class OttoObject extends DurableObject<Env> {
 				} catch {
 					// Closing already.
 				}
+				this.#laptopDropped(old);
 			}
 			this.#reachChanged();
 		}
@@ -287,10 +323,19 @@ export class OttoObject extends DurableObject<Env> {
 
 	/** Keep what this welcomed bridge socket's bridge last said of the factory, beside its caller and welcome. */
 	#reportFactory(ws: WebSocket, reachable: boolean): void {
-		const caller = this.callerOf(ws);
-		if (caller === undefined || !this.#welcomed(ws)) return;
-		ws.serializeAttachment({ ...caller, welcomed: true, factoryReachable: reachable } satisfies Attachment);
+		this.#keep(ws, { factoryReachable: reachable });
 		this.#reachChanged();
+	}
+
+	/** Keep what this welcomed bridge socket's bridge said, beside what the socket keeps already. */
+	#keep(ws: WebSocket, said: Pick<Attachment, "factoryReachable" | "project">): void {
+		const attachment = ws.deserializeAttachment() as Attachment | null;
+		if (attachment?.welcomed === true) ws.serializeAttachment({ ...attachment, ...said } satisfies Attachment);
+	}
+
+	/** The bridge socket a read, a run or a laptop session may go to now, if there is one. */
+	#readableBridge(): WebSocket | undefined {
+		return this.ctx.getWebSockets(BRIDGE).find((ws) => this.#readable(ws));
 	}
 
 	/**
@@ -327,8 +372,11 @@ export class OttoObject extends DurableObject<Env> {
 	}
 
 	override async webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer): Promise<void> {
-		// A login that has ended may have been revoked: its message is not handled.
+		// A login that has ended may have been revoked: its message is not handled. On a bridge socket kept open for a laptop
+		// session, only that session's are. The bridge sends whatever else matters again once it has reconnected.
 		if (this.#closeIfExpired(ws)) return;
+		const kept = isExpired(this.callerOf(ws), Date.now());
+		if (kept && !isSessionMessage(raw)) return;
 		if (this.ctx.getTags(ws).includes(CHORD)) {
 			const link = this.#chordLinks.get(ws);
 			// Chord's link state lives in memory: a socket that outlived its instance has none. Close it so the peer redials.
@@ -346,6 +394,10 @@ export class OttoObject extends DurableObject<Env> {
 			},
 			welcome: () => this.#welcome(ws),
 			reportFactory: (reachable) => this.#reportFactory(ws, reachable),
+			reportProject: (cwd) => {
+				this.#keep(ws, { project: cwd });
+				this.#wakeLaptopCalls();
+			},
 			close: (code, reason) => {
 				try {
 					ws.close(code, reason);
@@ -354,10 +406,13 @@ export class OttoObject extends DurableObject<Env> {
 				}
 			},
 		});
+		// It may have been the session's end.
+		if (kept) this.#closeIfExpired(ws);
 	}
 
 	override async webSocketClose(ws: WebSocket, code: number): Promise<void> {
 		this.#endChord(ws);
+		this.#laptopDropped(ws);
 		this.#reachChanged(ws);
 		// Finish the close handshake ourselves: a hibernatable socket doesn't, and the bridge would hang in CLOSING
 		// (spikes/parked-tool). 1005 and 1006 can't be sent back, and a socket that's already gone throws.
@@ -368,7 +423,65 @@ export class OttoObject extends DurableObject<Env> {
 
 	override async webSocketError(ws: WebSocket): Promise<void> {
 		this.#endChord(ws);
+		this.#laptopDropped(ws);
 		this.#reachChanged(ws);
+	}
+
+	/** `ws` is gone: the laptop calls in flight on it fail now. A late close of an older socket ends nothing. */
+	#laptopDropped(ws: WebSocket): void {
+		if (ws !== this.#laptopSocket) return;
+		this.#laptopSocket = undefined;
+		this.#link.dropSessions();
+	}
+
+	#projectOf(ws: WebSocket | undefined): string | undefined {
+		return (ws?.deserializeAttachment() as Attachment | null | undefined)?.project;
+	}
+
+	/**
+	 * Let a laptop tool call start: at once on a login that hasn't ended, or with no bridge (it fails then). When the
+	 * bridge's login has ended, only the calls already in flight go on with it: this one waits for them, for the socket to
+	 * close, and for the bridge to link again.
+	 */
+	async #startLaptopCall(signal?: AbortSignal): Promise<() => void> {
+		for (;;) {
+			signal?.throwIfAborted();
+			let kept = false;
+			for (const ws of this.ctx.getWebSockets(BRIDGE)) {
+				if (isExpired(this.callerOf(ws), Date.now()) && !this.#closeIfExpired(ws)) kept = true;
+			}
+			if (!kept && this.#projectOf(this.#readableBridge()) !== undefined) break;
+			const left = this.#relinkUntil - Date.now();
+			if (!kept && left <= 0) break;
+			await this.#laptopChange(kept ? undefined : left, signal);
+		}
+		this.#laptopCalls += 1;
+		return () => {
+			this.#laptopCalls -= 1;
+			if (this.#laptopCalls > 0) return;
+			// The last one on a login that ended meanwhile: its socket, kept open for it, closes now.
+			for (const ws of this.ctx.getWebSockets(BRIDGE)) this.#closeIfExpired(ws);
+			this.#wakeLaptopCalls();
+		};
+	}
+
+	/** Resolves at the next change a waiting laptop call looks at, `ms` from now, or when `signal` aborts. */
+	async #laptopChange(ms: number | undefined, signal?: AbortSignal): Promise<void> {
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		let wake = () => {};
+		await new Promise<void>((resolve) => {
+			wake = resolve;
+			this.#laptopWaiters.add(wake);
+			signal?.addEventListener("abort", wake, { once: true });
+			if (ms !== undefined) timer = setTimeout(wake, ms);
+		});
+		clearTimeout(timer);
+		this.#laptopWaiters.delete(wake);
+		signal?.removeEventListener("abort", wake);
+	}
+
+	#wakeLaptopCalls(): void {
+		for (const wake of [...this.#laptopWaiters]) wake();
 	}
 
 	#endChord(ws: WebSocket): void {
@@ -391,12 +504,13 @@ export class OttoObject extends DurableObject<Env> {
 	}
 
 	/**
-	 * Whether the bridge's socket, whose login has expired, may close now. The one place this is decided. Always yes
-	 * until the remote environment (#6) exists: then a remote-environment session in progress runs to its end first
-	 * (ADR-0001), and the alarm checks a socket kept open this way again later.
+	 * Whether the bridge's socket, whose login has expired, may close now. The one place this is decided. Not while a
+	 * laptop tool call is in flight on it: that runs to its end first (ADR-0001), and the socket closes then. No other
+	 * call starts on it (`#startLaptopCall`), and it carries only the session's messages meanwhile. The alarm checks a
+	 * socket kept open this way again later. A call an earlier instance started is lost with it, so it keeps nothing open.
 	 */
-	protected bridgeMayClose(_ws: WebSocket): boolean {
-		return true;
+	protected bridgeMayClose(ws: WebSocket): boolean {
+		return ws !== this.#laptopSocket || !this.#link.inSession() || this.#laptopCalls === 0;
 	}
 
 	/**
@@ -409,12 +523,22 @@ export class OttoObject extends DurableObject<Env> {
 
 	/** Close the socket if its Access login has expired and it may close now. Says whether it did. */
 	#closeIfExpired(ws: WebSocket): boolean {
-		if (!isExpired(this.callerOf(ws), Date.now()) || !this.#mayClose(ws)) return false;
+		if (!isExpired(this.callerOf(ws), Date.now())) return false;
+		if (!this.#mayClose(ws)) {
+			// Kept open for its laptop call, but no read goes to it any more.
+			this.#reachChanged();
+			return false;
+		}
+		if (ws.readyState === WebSocket.OPEN && this.ctx.getTags(ws).includes(BRIDGE)) {
+			this.#relinkUntil = Date.now() + RELINK_WAIT_MS;
+		}
 		try {
 			ws.close(EXPIRED.code, EXPIRED.reason);
 		} catch {
 			// Closing already.
 		}
+		// Its laptop session, idle by now, ends with it: the next call opens one on the next link.
+		this.#laptopDropped(ws);
 		// A Chord link on it ends now, not when the peer answers the close: Chord sends nothing more on it.
 		this.#endChord(ws);
 		this.#reachChanged();
@@ -427,21 +551,39 @@ export class OttoObject extends DurableObject<Env> {
 		// A read, a parked call's `run` or `cancel`, and the `ack` of a result go only to a welcomed, open bridge socket on
 		// a login that hasn't ended: a socket that replaced the one a result came on, before its hello, gets no `ack` (its
 		// bridge ignores one then). An answer or a refusal goes to whichever bridge socket is there.
-		const answerable =
-			message.type === "read" || message.type === "run" || message.type === "cancel" || message.type === "ack";
+		// A laptop session opens and closes on such a socket too.
+		const answerable = ANSWERABLE.has(message.type);
 		let taken = false;
 		for (const ws of this.ctx.getWebSockets(BRIDGE)) {
-			if (answerable && !this.#readable(ws)) continue;
-			// Never on an expired login: the bridge sends the say again once it has reconnected, and gets this answer.
-			if (this.#closeIfExpired(ws)) continue;
+			const closing = message.type === "env_close" && ws === this.#laptopSocket;
+			if (answerable && !closing && !this.#readable(ws)) continue;
+			// Never on an expired login: the bridge sends the say again once it has reconnected, and gets this answer. The
+			// close of a laptop session closes the socket if it was kept open for that one, and the daemon ends with it.
+			if (this.#closeIfExpired(ws) || (isExpired(this.callerOf(ws), Date.now()) && !closing)) continue;
 			try {
 				ws.send(text);
 				taken = true;
+				if (message.type === "env_open") this.#laptopSocket = ws;
 			} catch {
 				// Closing already: the bridge sends its says again when it reconnects, and Otto its pending requests.
 			}
 		}
 		return taken;
+	}
+
+	/**
+	 * Send a laptop session's bytes on the socket it opened on, past its login's end too (`bridgeMayClose`). Says whether
+	 * the socket took them.
+	 */
+	#sendBytesToBridge(data: Uint8Array<ArrayBuffer>): boolean {
+		const ws = this.#laptopSocket;
+		if (ws?.readyState !== WebSocket.OPEN) return false;
+		try {
+			ws.send(data);
+			return true;
+		} catch {
+			return false;
+		}
 	}
 
 	#report(report: Report): void {

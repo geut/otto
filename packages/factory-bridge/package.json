@@ -19,6 +19,7 @@
 	},
 	"dependencies": {
 		"@earendil-works/chord": "1.8.0",
+		"@earendil-works/pi-env": "1.8.0",
 		"@earendil-works/pi-schema": "1.8.0",
 		"@otto/core": "0.0.0",
 		"esbuild": "0.28.2",

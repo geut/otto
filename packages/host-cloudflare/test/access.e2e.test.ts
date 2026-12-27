@@ -2,18 +2,19 @@
 // vars pointing at the fake, which serves the team's keys and forwards callers with a JWT it mints for them.
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { createHost, webSocketLink } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import type { OttoPrincipal } from "@otto/core/conversation";
+import { Conversation, type OttoPrincipal } from "@otto/core/conversation";
 import { Push } from "@otto/core/push";
 import { testSubscriber } from "@otto/core/testing";
 import { generateKeyPair } from "jose";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFailed } from "vitest";
+import { laptop } from "../../factory-bridge/src/daemon.ts";
 import { Journal } from "../../factory-bridge/src/journal.ts";
 import { Link } from "../../factory-bridge/src/link.ts";
 import { startFakeAccess } from "./fake-access.ts";
@@ -239,8 +240,11 @@ describe("Otto behind Cloudflare Access", () => {
 		await holdAlarm(false);
 	});
 
-	/** The bridge's real `Link`, in this process, presenting `headers` to Access on every connection. */
-	const startLink = async (headers: Record<string, string>) => {
+	/**
+	 * The bridge's real `Link`, in this process, presenting `headers` to Access on every connection. Otto's laptop tools
+	 * work in `project`, if given.
+	 */
+	const startLink = async (headers: Record<string, string>, project?: string) => {
 		const home = mkdtempSync(join(tmpdir(), "otto-"));
 		dirs.push(home);
 		const events: string[] = [];
@@ -249,6 +253,7 @@ describe("Otto behind Cloudflare Access", () => {
 			url: `ws://127.0.0.1:${access.port}/bridge`,
 			journal: new Journal(join(home, "journal.json")),
 			headers,
+			...(project === undefined ? {} : { laptop: laptop({ cwd: project, log: () => {}, mask: (bytes) => bytes }) }),
 			log: (line) => events.push(line),
 			onStatus: (status) => {
 				if (status === "online") online += 1;
@@ -308,6 +313,73 @@ describe("Otto behind Cloudflare Access", () => {
 		]);
 		const { outcome } = link.say("after expiry");
 		expect(await outcome).toMatchObject({ kind: "answer", text: expect.stringMatching(/^heard "after expiry"/) });
+	});
+
+	it("keeps an expired socket open until the laptop call on it ends, and carries nothing else on it", async () => {
+		access.login = null;
+		const token = serviceToken("laptop");
+		const exp = inSeconds(4);
+		access.loginExp = exp;
+		const project = mkdtempSync(join(tmpdir(), "otto-project-"));
+		dirs.push(project);
+		const { link, events, links } = await startLink(token.headers, project);
+		access.loginExp = inSeconds(3_600);
+		const { outcome } = link.say("bash sleep 8; echo ran > ran; echo whole");
+		await sleep(exp * 1000 + 1_500 - Date.now());
+		// Its login has ended and the command still runs: the socket is open, and a line said now isn't taken on it.
+		expect(events).not.toContain(EXPIRED_CLOSE);
+		const { modelCalls } = await debug();
+		const { outcome: later } = link.say("said past the expiry");
+		await sleep(1_000);
+		expect((await debug()).modelCalls).toBe(modelCalls);
+		expect(existsSync(join(project, "ran"))).toBe(false);
+		expect(events).not.toContain(EXPIRED_CLOSE);
+
+		// The command reaches its end, and the socket closes with it: not a minute later, at the alarm's next check.
+		await eventually(() => existsSync(join(project, "ran")));
+		await eventually(() => events.includes(EXPIRED_CLOSE), 3_000);
+		await eventually(() => links() === 2);
+		// Both answers come on the next connection: none went out on the expired one.
+		expect(await outcome).toMatchObject({ kind: "answer", text: expect.stringContaining("whole") });
+		expect(await later).toMatchObject({ kind: "answer", text: expect.stringContaining("said past the expiry") });
+		expect(await link.say("bash echo again").outcome).toMatchObject({ text: expect.stringContaining("again") });
+	});
+
+	it("runs a laptop call said over a live Chord link past the bridge's expiry only once the bridge logged in again", async () => {
+		access.login = null;
+		const token = serviceToken("laptop-chord");
+		const exp = inSeconds(5);
+		access.loginExp = exp;
+		const project = mkdtempSync(join(tmpdir(), "otto-project-"));
+		dirs.push(project);
+		const { link, events, links } = await startLink(token.headers, project);
+		access.loginExp = inSeconds(3_600);
+		const client = createHost<OttoPrincipal>({ onError: () => {} });
+		await client.load([], BACKGROUND_CONTEXT);
+		// Its own login lasts: Otto takes what it says all along.
+		const socket = new WebSocket(`ws://127.0.0.1:${port}/chord`, {
+			headers: { "Cf-Access-Jwt-Assertion": await access.mint(bridgeLogin) },
+		} as unknown as string[]);
+		client.connect(webSocketLink(socket as never), { principal: { kind: "otto" } }, BACKGROUND_CONTEXT);
+		const conversation = await client.get(Conversation, {}, BACKGROUND_CONTEXT);
+		try {
+			const { outcome } = link.say("bash sleep 8; echo first > first; echo whole");
+			await sleep(exp * 1000 + 1_000 - Date.now());
+			expect(events).not.toContain(EXPIRED_CLOSE);
+			await conversation.say({ text: "bash echo second > second; echo second ran" }, BACKGROUND_CONTEXT);
+			await eventually(() => existsSync(join(project, "second")));
+			// The call in flight ran to its end on the old login; the one after it waited for the new one.
+			expect(existsSync(join(project, "first"))).toBe(true);
+			expect(events).toContain(EXPIRED_CLOSE);
+			expect(links()).toBe(2);
+			expect(await outcome).toMatchObject({ kind: "answer", text: expect.stringContaining("whole") });
+			await eventually(() =>
+				conversation.entries.value.some(({ who, text }) => who === "otto" && /second ran/.test(text)),
+			);
+		} finally {
+			conversation.release();
+			await client.close(BACKGROUND_CONTEXT);
+		}
 	});
 
 	it("closes an expired idle socket when the Harness arms its own wake-up after the expiry passed", async () => {
@@ -386,7 +458,7 @@ describe("Otto behind Cloudflare Access", () => {
 		const exp = inSeconds(2);
 		access.loginExp = exp;
 		const expiring = await rawSocket(viaAccess("/bridge"), token.headers);
-		expiring.send({ type: "hello", protocol: 5 });
+		expiring.send({ type: "hello", protocol: 6 });
 		expiring.send({ type: "say", sayId: "receive-before", text: "before the login ends" });
 		await eventually(() => expiring.messages.length === 2);
 		const before = expiring.messages[1] as { text: string };
@@ -404,7 +476,7 @@ describe("Otto behind Cloudflare Access", () => {
 		// next line it hears is the one after "before the login ends".
 		access.loginExp = inSeconds(3_600);
 		const fresh = await rawSocket(viaAccess("/bridge"), token.headers);
-		fresh.send({ type: "hello", protocol: 5 });
+		fresh.send({ type: "hello", protocol: 6 });
 		fresh.send({ type: "say", sayId: "receive-next", text: "next" });
 		await eventually(() => fresh.messages.length === 2);
 		expect(fresh.messages[1]).toEqual({
@@ -415,16 +487,16 @@ describe("Otto behind Cloudflare Access", () => {
 		fresh.ws.close();
 	});
 
-	it("refuses and closes a protocol-4 bridge, and never takes the say it sends next", async () => {
+	it("refuses and closes a protocol-5 bridge, and never takes the say it sends next", async () => {
 		access.login = null;
 		const token = serviceToken("v1");
 		access.loginExp = inSeconds(3_600);
 		const before = (await debug()).modelCalls;
 		const old = await rawSocket(viaAccess("/bridge"), token.headers);
-		old.send({ type: "hello", protocol: 4 });
+		old.send({ type: "hello", protocol: 5 });
 		old.send({ type: "say", sayId: "v1-say", text: "from an old bridge" });
 		expect(await old.closed).toMatchObject({ code: 4003, reason: "protocol mismatch" });
-		expect(old.messages).toEqual([{ type: "refused", reason: "protocol 4; Otto speaks 5" }]);
+		expect(old.messages).toEqual([{ type: "refused", reason: "protocol 5; Otto speaks 6" }]);
 		await sleep(300);
 		expect((await debug()).modelCalls).toBe(before);
 	});
@@ -449,7 +521,7 @@ describe("Otto behind Cloudflare Access", () => {
 		const token = serviceToken("reads");
 		access.loginExp = inSeconds(3_600);
 		const bridge = await rawSocket(viaAccess("/bridge"), token.headers);
-		bridge.send({ type: "hello", protocol: 5 });
+		bridge.send({ type: "hello", protocol: 6 });
 		await eventually(() => bridge.messages.length === 1);
 		const owner = await anySocket(`ws://127.0.0.1:${port}/test/owner`, {
 			"Cf-Access-Jwt-Assertion": await access.mint({ email: ownerEmail, type: "app", sub: "owner" }),
@@ -484,7 +556,7 @@ describe("Otto behind Cloudflare Access", () => {
 		const exp = inSeconds(2);
 		access.loginExp = exp;
 		const expiring = await rawSocket(viaAccess("/bridge"), token.headers);
-		expiring.send({ type: "hello", protocol: 5 });
+		expiring.send({ type: "hello", protocol: 6 });
 		await eventually(() => expiring.messages.length === 1);
 		// Said while the login is current; the scripted model waits 4 s over a slow line, then reads, past the login's end.
 		const say = { type: "say", sayId: "read-expired", text: "slow, what's running?" };
@@ -493,13 +565,13 @@ describe("Otto behind Cloudflare Access", () => {
 		// on it either: the socket is closed instead.
 		expect(await expiring.closed).toMatchObject({ code: 4002, reason: EXPIRED_REASON });
 		expect(Date.now()).toBeGreaterThanOrEqual(exp * 1000);
-		expect(expiring.messages).toEqual([{ type: "welcome", protocol: 5 }]);
+		expect(expiring.messages).toEqual([{ type: "welcome", protocol: 6 }]);
 
 		// The bridge links again and sends the say again: the answer is that the bridge couldn't be reached, from the
 		// Snapshot an earlier read left, labelled as not live.
 		access.loginExp = inSeconds(3_600);
 		const fresh = await rawSocket(viaAccess("/bridge"), token.headers);
-		fresh.send({ type: "hello", protocol: 5 });
+		fresh.send({ type: "hello", protocol: 6 });
 		fresh.send(say);
 		await eventually(() => fresh.messages.some((message) => message.type === "answer"));
 		expect(fresh.messages.find((message) => message.type === "answer")).toEqual({
@@ -836,7 +908,7 @@ describe("Otto behind Cloudflare Access", () => {
 				`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
 			);
 			// Welcomed first: a refusal before the welcome would fail the handshake.
-			socket.write(frame(1, Buffer.from(JSON.stringify({ type: "welcome", protocol: 5 }))));
+			socket.write(frame(1, Buffer.from(JSON.stringify({ type: "welcome", protocol: 6 }))));
 			socket.write(frame(1, Buffer.from(`you sent ${echo}`)));
 			socket.write(frame(1, Buffer.from(JSON.stringify({ type: "refused", reason: `bad token ${echo}` }))));
 			setTimeout(() => {

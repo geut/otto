@@ -1,7 +1,7 @@
-// What the TUI draws, as lines: Otto's Conversation (its newest lines that fit), the answer streaming in, the open
-// Needs you items, and the prompt. Pure, so it is tested without a terminal.
+// What the TUI draws, as lines: Otto's Conversation (its newest lines that fit), the answer streaming in, the
+// output of the tools Otto is running, the open Needs you items, and the prompt. Pure, so it is tested without a terminal.
 
-import { JUDGMENT_HEADLINE, NEEDS_YOU_HEADLINE, needsYouText, SNAPSHOT_LABEL } from "@otto/core/conversation";
+import { JUDGMENT_HEADLINE, literal, NEEDS_YOU_HEADLINE, needsYouText, SNAPSHOT_LABEL } from "@otto/core/conversation";
 import stringWidth from "string-width";
 
 export type ScreenLine = { readonly id: string; readonly who: "owner" | "otto"; readonly text: string };
@@ -13,6 +13,9 @@ export type ScreenNeedsYou = {
 	readonly options: readonly string[];
 	readonly reasoning: string;
 };
+
+/** A tool Otto is running: its name, and what it has written so far. */
+export type ScreenTool = { readonly name: string; readonly output: string };
 
 /**
  * What `/show` opened in place of the Conversation: the open Needs you items in full (one, by its ID, or all), from
@@ -33,6 +36,8 @@ export type ScreenInput = ScreenState & {
 	readonly answer: string;
 	/** The open Needs you items, oldest first (none by default). */
 	readonly needsYou?: readonly ScreenNeedsYou[];
+	/** The tools Otto is running, with their output so far (none by default). */
+	readonly runningTools?: readonly ScreenTool[];
 };
 
 export type ScreenOptions = {
@@ -53,22 +58,6 @@ const NEEDS_YOU_ROWS = 3;
 
 const LABEL = { owner: "you  ", otto: "otto " } as const;
 const INDENT = "     ";
-
-/**
- * `text` as literal characters for the terminal: line breaks stay, a tab becomes spaces, and every other control
- * character (C0, DEL, C1: escape sequences included) is shown in caret notation (`^[`) or as `�`, so text said to
- * or by Otto can never move the cursor, erase or restyle what the renderer draws.
- */
-export function literal(text: string): string {
-	// biome-ignore lint/suspicious/noControlCharactersInRegex: matching control characters is the point.
-	return text.replace(/\r\n?/g, "\n").replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g, (char) => {
-		const code = char.charCodeAt(0);
-		if (char === "\t") return "    ";
-		if (code < 0x20) return `^${String.fromCharCode(code + 64)}`;
-		if (code === 0x7f) return "^?";
-		return "\ufffd";
-	});
-}
 
 /** Wrap at grapheme boundaries without exceeding the terminal's display width. */
 function wrap(text: string, width: number): string[] {
@@ -178,6 +167,32 @@ function newest(blocks: readonly Block[], room: number): string[] {
 	return [...head, ...newer];
 }
 
+/**
+ * The running tools in at most `room` rows: each one's name, then the newest rows of its output that fit its share. With
+ * fewer rows than tools, the first tools' names.
+ */
+function running(tools: readonly ScreenTool[], width: number, room: number, muted: (text: string) => string): string[] {
+	const out: string[] = [];
+	const inner = Math.max(1, width - INDENT.length);
+	for (const [i, { name, output }] of tools.entries()) {
+		const share = Math.max(1, Math.floor((room - out.length) / (tools.length - i)));
+		if (out.length >= room) break;
+		out.push(INDENT + muted(wrap(`running ${name}`.replaceAll("\n", " "), inner)[0] ?? ""));
+		if (share === 1 || output === "") continue;
+		// Only the last lines can show: the rest of a long output isn't laid out on each draw.
+		const lines = output
+			.replace(/\r?\n$/, "")
+			.split("\n")
+			.slice(1 - share);
+		out.push(
+			...wrap(lines.join("\n"), inner)
+				.slice(1 - share)
+				.map((row) => INDENT + row),
+		);
+	}
+	return out;
+}
+
 export function screen(input: ScreenInput, options: ScreenOptions): string[] {
 	const accent = options.accent ?? ((text) => text);
 	const muted = options.muted ?? ((text) => text);
@@ -253,8 +268,16 @@ export function screen(input: ScreenInput, options: ScreenOptions): string[] {
 	const footer = [...note, prompt];
 	// The newest lines that fit between the header (all its rows), the open Needs you items and the footer.
 	const room = Math.max(0, options.rows - header.length - 1 - footer.length - section.length);
+	const conversation = () => {
+		// The running tools go below the answer, in the rows the Conversation leaves free, or in half of them when it leaves
+		// fewer: a long output doesn't push what the owner asked, or Otto's words, out of view.
+		const tools = input.answering && reach === "up" ? (input.runningTools ?? []) : [];
+		const said = blocks.reduce((rows, { rows: more }) => rows + more.length, 0);
+		const toolRows = running(tools, width, Math.max(Math.floor(room / 2), room - said), muted);
+		return [...newest(blocks, room - toolRows.length), ...toolRows];
+	};
 	const shown =
-		(input.show === undefined ? undefined : showing(input.show, open, width, room, muted)) ?? newest(blocks, room);
+		(input.show === undefined ? undefined : showing(input.show, open, width, room, muted)) ?? conversation();
 	return [...header, "", ...section, ...shown, ...footer];
 }
 

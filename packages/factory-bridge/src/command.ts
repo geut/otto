@@ -16,6 +16,14 @@ const MARGIN = 1024;
 /** The bridge's secrets in its environment: a command never gets them. */
 const SECRET_ENV = ["OTTO_FACTORY_TOKEN", "OTTO_ACCESS_CLIENT_ID", "OTTO_ACCESS_CLIENT_SECRET"];
 
+/**
+ * `env` without the bridge's secrets, for a process Otto's commands run in. In any case: Windows reads a variable
+ * whatever its name's case, but a copy of `process.env` keeps the name as it was set.
+ */
+export function withoutSecrets(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	return Object.fromEntries(Object.entries(env).filter(([name]) => !SECRET_ENV.includes(name.toUpperCase())));
+}
+
 /** How the supervisor says the command ended. */
 type Ended = { kind: "done"; exitCode: number } | { kind: "stopped"; detail: string };
 
@@ -49,8 +57,7 @@ export function commandOf(params: unknown): string | undefined {
  */
 export function runCommand(command: string, deadline: number, options: CommandOptions): RunningCommand {
 	const redact = options.redact ?? ((text: string) => text);
-	const env = { ...(options.env ?? process.env) };
-	for (const name of SECRET_ENV) delete env[name];
+	const env = withoutSecrets(options.env ?? process.env);
 	let tail = Buffer.alloc(0);
 	let truncated = false;
 	const keep = (chunk: Buffer) => {

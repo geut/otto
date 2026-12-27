@@ -25,6 +25,8 @@ export type LinkProxy = {
 	 * sides see the TCP connection drop). It turns false again once it has cut a link.
 	 */
 	cutOnResult: boolean;
+	/** Drop every open link now: both sides see the TCP connection go. The next one goes through. */
+	cut(): void;
 	stop(): Promise<void>;
 };
 
@@ -143,6 +145,9 @@ export async function startLinkProxy(target: () => { host: string; port: number 
 		},
 		set holdJudged(value: boolean) {
 			proxy.holdJudged = value;
+		},
+		cut: () => {
+			for (const socket of sockets) socket.destroy();
 		},
 		stop: () =>
 			new Promise<void>((resolve) => {

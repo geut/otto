@@ -39,6 +39,13 @@ export const conversationMethods = {
 /** The open Needs you items, oldest first: added in version 2 of the Conversation and of the bridge's view. */
 export const needsYouState = arr(NeedsYouItem);
 
+/**
+ * The tool calls Otto is running now, in call order, each with the output it has written so far (the retained part,
+ * when it is long); empty when none runs. Added in version 3 of the Conversation and of the bridge's view.
+ */
+export const runningToolsState = arr(obj({ name: str(), output: str() }));
+export type RunningTool = { name: string; output: string };
+
 const ConversationV1 = remote("otto.conversation", {
 	version: 1,
 	params: {},
@@ -61,11 +68,30 @@ const ConversationV1 = remote("otto.conversation", {
 	},
 });
 
+const ConversationV2 = evolve(ConversationV1, (e) => e.addState("needsYou", needsYouState));
+
 /**
- * Otto's Conversation with its owner, served by Otto's object. Version 2 adds `needsYou`, the open Needs you items. An
- * added member needs no mapping: the object still binds version 1 clients (`accepts`), which never see it.
+ * Otto's Conversation with its owner, served by Otto's object. Version 2 adds `needsYou`, the open Needs you items, and
+ * version 3 `runningTools`, the tools Otto is running with their live output. An added member needs no mapping: the
+ * object still binds clients of the earlier versions (`accepts`), which never see it.
  */
-export const Conversation = evolve(ConversationV1, (e) => e.addState("needsYou", needsYouState));
+export const Conversation = evolve(ConversationV2, (e) => e.addState("runningTools", runningToolsState));
+
+/**
+ * `text` as literal characters: line breaks stay, a tab becomes spaces, and every other control character (C0, DEL, C1:
+ * escape sequences included) is shown in caret notation (`^[`) or as `�`, so text said to or by Otto, or written by a
+ * tool, can never move a terminal's cursor, erase or restyle what is drawn.
+ */
+export function literal(text: string): string {
+	// biome-ignore lint/suspicious/noControlCharactersInRegex: matching control characters is the point.
+	return text.replace(/\r\n?/g, "\n").replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g, (char) => {
+		const code = char.charCodeAt(0);
+		if (char === "\t") return "    ";
+		if (code < 0x20) return `^${String.fromCharCode(code + 64)}`;
+		if (code === 0x7f) return "^?";
+		return "\ufffd";
+	});
+}
 
 /**
  * The Snapshot label that starts an Otto line answered (in part) from Otto's Snapshot, as its whole first line: what

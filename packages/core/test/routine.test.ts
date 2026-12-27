@@ -36,7 +36,13 @@ const statusWith = (title: string): StatusData => ({
 	agents: [],
 });
 
-const welcomed = (): BridgePeer => ({ welcomed: true, welcome: () => {}, close: () => {}, reportFactory: () => {} });
+const welcomed = (): BridgePeer => ({
+	welcomed: true,
+	welcome: () => {},
+	close: () => {},
+	reportFactory: () => {},
+	reportProject: () => {},
+});
 /** The factory can't be reached: every read answers from the Snapshot. */
 const down: FactoryReads = {
 	read: async () => ({ ok: false, failure: { kind: "factory_unreachable", detail: "down" } }),
@@ -113,6 +119,7 @@ describe("a routine Snapshot update", () => {
 			welcome: () => {},
 			close: () => {},
 			reportFactory: () => {},
+			reportProject: () => {},
 		});
 		expect(sent).toEqual([{ type: "refused", reason: "not welcomed: say hello first" }]);
 		const outcome = await otto.say({ sayId: toSayId("s1"), text: "what's running?" });
