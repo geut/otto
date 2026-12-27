@@ -1,9 +1,21 @@
 import { describe, expect, it } from "vitest";
-import { lineView, Outbox } from "../src/view.ts";
+import { lineView, Outbox, toolViews } from "../src/view.ts";
 
 const LABEL =
 	"[Not live: the factory can't be reached, so this answer is from Otto's Snapshot (status as of 14:02 UTC).]";
 const HEADLINE = '[Ticket geut/otto#8 an agent asks a question: "USD or tokens?".]';
+
+describe("the running tools", () => {
+	const runningTools = [{ name: "bash", output: "\x1b[31m<b>one</b>\ntwo\n" }];
+
+	it("show each one's name and its output as literal text, only while Otto answers", () => {
+		expect(toolViews({ answering: true, runningTools })).toEqual([
+			{ title: "Running bash", output: "^[[31m<b>one</b>\ntwo\n" },
+		]);
+		expect(toolViews({ answering: false, runningTools })).toEqual([]);
+		expect(toolViews({ answering: true, runningTools: [] })).toEqual([]);
+	});
+});
 
 describe("a line's parts", () => {
 	it("keeps a Snapshot label with its line, apart from the text", () => {

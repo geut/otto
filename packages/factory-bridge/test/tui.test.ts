@@ -2,10 +2,19 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createHost, type Link, memoryLinkPair, type WebSocketLike, webSocketLink } from "@earendil-works/chord";
+import {
+	createHost,
+	evolve,
+	type Link,
+	memoryLinkPair,
+	remote,
+	type WebSocketLike,
+	webSocketLink,
+} from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { MemoryStorage } from "@earendil-works/pi-durable";
 import { Otto, toSayId } from "@otto/core";
+import { conversationMethods, conversationState, needsYouState } from "@otto/core/conversation";
 import { ECHO_MODEL, echoModels, type ScriptedToolCall } from "@otto/core/testing";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocketServer, type WebSocket as WsSocket } from "ws";
@@ -14,7 +23,7 @@ import { createPrompt } from "../src/tui/prompt.ts";
 import { SaidLines } from "../src/tui/said.ts";
 import { screen } from "../src/tui/screen.ts";
 import { chordUrl, dialOtto, serveTui } from "../src/tui/serve.ts";
-import { type BridgePrincipal, OttoView } from "../src/tui/v1.ts";
+import { type BridgePrincipal, BridgeServer, OttoView, reachState } from "../src/tui/v1.ts";
 
 const cleanup: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
@@ -105,7 +114,7 @@ async function ottoInMemory(models: Parameters<typeof echoModels>[0] = { tokensP
 }
 
 /** A Chord client on the bridge's `/chord` with the owner token, as Chord's TUI launcher relays for its sandbox. */
-async function tuiClient(url: string, tokenFile: string) {
+async function tuiClient(url: string, tokenFile: string, contract: typeof OttoView = OttoView) {
 	const token = readFileSync(tokenFile, "utf8").trim();
 	const client = createHost<BridgePrincipal>({ onError: () => {} });
 	await client.load([], context);
@@ -114,7 +123,7 @@ async function tuiClient(url: string, tokenFile: string) {
 		headers: { authorization: `Bearer ${token}` },
 	} as unknown as string[]);
 	client.connect(webSocketLink(socket), { principal: { kind: "server" } }, context);
-	const view = await client.get(OttoView, {}, context);
+	const view = await client.get(contract, {}, context);
 	cleanup.push(() => view.release());
 	return view;
 }
@@ -227,6 +236,35 @@ describe("otto tui's served side", () => {
 		await server.close();
 		closed = true;
 		expect(links).toEqual({ opened: 1, open: 0 });
+	});
+
+	it("still serves a client built for the view's earlier versions, and hides the running tools from it", async () => {
+		const { dial } = await ottoInMemory();
+		const dataDir = mkdtempSync(join(tmpdir(), "otto-tui-"));
+		cleanup.push(() => rmSync(dataDir, { recursive: true, force: true }));
+		const server = await serveTui({ dataDir, dial, onError: () => {} });
+		cleanup.push(() => server.close());
+		const ViewV1 = remote("otto.bridge.view", {
+			version: 1,
+			params: {},
+			hostAddress: () => BridgeServer(),
+			state: { ...conversationState, reach: reachState },
+			methods: conversationMethods,
+		});
+		const ViewV2 = evolve(ViewV1, (e) => e.addState("needsYou", needsYouState));
+		for (const [i, contract] of [ViewV1, ViewV2].entries()) {
+			const view = await tuiClient(server.url, server.ownerTokenFile, contract as unknown as typeof OttoView);
+			await until(
+				() => view.reach.value.state,
+				(state) => state === "up",
+			);
+			await view.say({ text: `from view ${i + 1}`, waitForAnswer: true }, context);
+			await until(
+				() => view.entries.value.map((line) => line.text),
+				(texts) => texts.includes(`heard "from view ${i + 1}" (line ${i + 1})`),
+			);
+			expect("runningTools" in view).toBe(false);
+		}
 	});
 
 	it("leaves nothing listening when linking to Otto throws", async () => {
@@ -698,6 +736,51 @@ describe("the TUI's screen", () => {
 			"otto heard",
 			"> typing",
 		]);
+	});
+
+	it("shows the tool Otto is running below the answer, with its output as literal text, only while Otto answers", () => {
+		const state = {
+			...base,
+			entries: [{ id: "1", who: "owner" as const, text: "build it" }],
+			answering: true,
+			answer: "On it.",
+			runningTools: [{ name: "bash", output: "\x1b[2J<b>one</b>\r\ntwo\n" }],
+		};
+		const size = { columns: 80, rows: 20 };
+		const before = ["Otto · answering…", "", "you  build it", "otto On it."];
+		const lines = screen(state, size);
+		expect(lines).toEqual([...before, "     running bash", "     ^[[2J<b>one</b>", "     two", "> "]);
+		expect(screen({ ...state, runningTools: [{ name: "bash", output: "" }] }, size)).toEqual([
+			...before,
+			"     running bash",
+			"> ",
+		]);
+		expect(screen({ ...state, runningTools: [] }, size)).toEqual([...before, "> "]);
+		// The last known output isn't shown as running when Otto can't be reached, or is done.
+		expect(screen({ ...state, reach: { state: "down", since: 0 } }, size).join("\n")).not.toContain("two");
+		expect(screen({ ...state, answering: false }, size).join("\n")).not.toContain("two");
+	});
+
+	it("shows the newest of a long tool output that fits, keeping the Conversation's newest lines in view", () => {
+		const output = Array.from({ length: 500 }, (_, i) => `out ${i}\n`).join("");
+		const entries = Array.from({ length: 30 }, (_, i) => ({ id: String(i), who: "owner" as const, text: `line ${i}` }));
+		const state = { ...base, entries, answering: true, runningTools: [{ name: "bash", output }] };
+		const lines = screen(state, { columns: 40, rows: 13 });
+		expect(lines.length).toBe(13);
+		expect(lines).toEqual([
+			"Otto · answering…",
+			"",
+			...[26, 27, 28, 29].map((i) => `you  line ${i}`),
+			"otto …",
+			"     running bash",
+			...[496, 497, 498, 499].map((i) => `     out ${i}`),
+			"> ",
+		]);
+		// Two tools share the rows; a pane too short for both still never overflows.
+		const two = { ...state, runningTools: [...state.runningTools, { name: "read", output: "" }] };
+		for (let rows = 4; rows < 16; rows++) {
+			expect(screen(two, { columns: 12, rows }).length).toBeLessThanOrEqual(rows);
+		}
 	});
 
 	it("shows a /memory line and Otto's reply, one entry per line", () => {

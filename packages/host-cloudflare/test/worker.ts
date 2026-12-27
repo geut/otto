@@ -7,6 +7,8 @@
 // `linear_project` for "how is linear project <url or id>?", and `ask_owner` for "unsure <topic>". The parked
 // tools: `factory_reply` for "reply to <ticket>: <answer>", `factory_retry` for "retry <ticket>", `factory_start` for
 // "start <owner/repo#n>", and `laptop_run` for "run <command>" ("run within <n> min: <command>" sets its deadline).
+// The laptop tools: `read` for "read <path>", `list_files` for "list <path>", `write` for "write <path>: <content>",
+// `edit` for "edit <path>: <old> => <new>", and `bash` for "bash <command>" ("bash for <n> s: <command>" sets its timeout).
 // Memory recall and writes use the shared scripted memoryToolCalls.
 import type { Models, TranscriptContext } from "@earendil-works/pi-ai";
 import type { JsonObject } from "@earendil-works/pi-durable";
@@ -39,8 +41,12 @@ const transcriptOf = (request: TranscriptContext | undefined) =>
 const HOLD_ALARM = "test:hold-alarm";
 const CLOCK_OFFSET = "test:clock-offset";
 const HARNESS_CLOCK_OFFSET = "test:harness-clock-offset";
+const HOLD_LAPTOP = "test:hold-laptop";
 const DELAY_RESULTS = "test:delay-results";
 const DELAYED = Symbol("delayed results");
+const EDIT_LINE = /^edit (\S+): (.+) => (.+)$/s;
+const WRITE_LINE = /^write (\S+): (.+)$/s;
+const BASH_LINE = /^bash (?:for (\d+) s: )?(.+)$/s;
 const RUN_LINE = /^run (?:within (\d+) min: )?(.+)$/s;
 
 export class TestOtto extends OttoObject {
@@ -147,6 +153,32 @@ export class TestOtto extends OttoObject {
 					args: (line): JsonObject => {
 						const [, minutes, command = ""] = RUN_LINE.exec(line) ?? [];
 						return minutes === undefined ? { command } : { command, deadline_minutes: Number(minutes) };
+					},
+				},
+				{ line: /^read \S+$/, tool: "read", args: (line) => ({ path: line.slice("read ".length) }) },
+				{ line: /^list \S+$/, tool: "list_files", args: (line) => ({ path: line.slice("list ".length) }) },
+				{
+					line: WRITE_LINE,
+					tool: "write",
+					args: (line) => {
+						const [, path = "", content = ""] = WRITE_LINE.exec(line) ?? [];
+						return { path, content };
+					},
+				},
+				{
+					line: EDIT_LINE,
+					tool: "edit",
+					args: (line) => {
+						const [, path = "", oldText = "", newText = ""] = EDIT_LINE.exec(line) ?? [];
+						return { path, edits: [{ oldText, newText }] };
+					},
+				},
+				{
+					line: BASH_LINE,
+					tool: "bash",
+					args: (line): JsonObject => {
+						const [, seconds, command = ""] = BASH_LINE.exec(line) ?? [];
+						return seconds === undefined ? { command } : { command, timeout: Number(seconds) };
 					},
 				},
 				...memoryToolCalls,
@@ -262,6 +294,15 @@ export class TestOtto extends OttoObject {
 		return this.ctx.storage.kv.get<number>(HARNESS_CLOCK_OFFSET) ?? 0;
 	}
 
+	/** While held (`/debug/hold-laptop`), the laptop connection stays open after Otto goes idle, with no timer to close it. */
+	protected override laptopIdleMs(): number | undefined {
+		return this.ctx.storage.kv.get<boolean>(HOLD_LAPTOP) === true ? undefined : super.laptopIdleMs();
+	}
+
+	async holdLaptop(hold: boolean): Promise<void> {
+		this.ctx.storage.kv.put(HOLD_LAPTOP, hold);
+	}
+
 	/**
 	 * Move the Harness's clock `ms` further ahead, and arm the alarm for its wake-up on the moved clock, as it would have
 	 * been armed had the clock always read so. Nothing runs here: a parked call's deadline brought near wakes it through
@@ -347,6 +388,10 @@ export default {
 		if (pathname === "/debug") return Response.json(await otto().debug());
 		if (pathname === "/debug/hold-alarm") {
 			await otto().holdAlarm(url.searchParams.get("hold") === "true");
+			return new Response(null, { status: 204 });
+		}
+		if (pathname === "/debug/hold-laptop") {
+			await otto().holdLaptop(url.searchParams.get("hold") === "true");
 			return new Response(null, { status: 204 });
 		}
 		// `?at=<epoch ms>`: the budget's clock reads that time now, and runs on from there.

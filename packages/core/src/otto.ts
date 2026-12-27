@@ -74,6 +74,7 @@ import {
 	judgmentPrompt,
 	judgmentRequestId,
 } from "./judgment.ts";
+import { type LaptopEnv, type LaptopPort, laptopEnv, laptopExtension, NO_LAPTOP } from "./laptop.ts";
 import { type LinearReads, linearExtension, NO_LINEAR } from "./linear.ts";
 import {
 	DEFAULT_MEMORY_TOPIC_SIZE,
@@ -214,6 +215,13 @@ export type OttoOptions = {
 	 */
 	readonly runs?: BridgeRuns;
 	/**
+	 * Where Otto's laptop tools (`read`, `write`, `edit`, `bash`, `list_files`) reach the owner's project: the bridge's
+	 * link, in a host. Without one, each call fails at once.
+	 */
+	readonly laptop?: LaptopPort;
+	/** How long the laptop connection stays open once Otto is idle, read each time it is; default 5 s, undefined: for good. */
+	readonly laptopIdleMs?: () => number | undefined;
+	/**
 	 * The Harness clock, epoch milliseconds; default `Date.now`. Parked calls' deadlines are on it, so every process
 	 * that opens the same storage must use the same clock. Tests move it to reach a deadline without waiting.
 	 */
@@ -233,6 +241,7 @@ const detailText = (detail: unknown): string | undefined =>
 /** Otto over one Harness: the Conversation with its owner. */
 export class Otto {
 	readonly #harness: Harness;
+	readonly #laptop: LaptopEnv;
 	readonly #wakeHost: (wake: Wake) => Promise<void>;
 	readonly #root: Conversation;
 	readonly #dailyBudget: number;
@@ -256,10 +265,15 @@ export class Otto {
 	/** Whether a wake-up was held back while calls were in flight: the Harness's is sent once the last one ends. */
 	#restore = false;
 
-	private constructor(harness: Harness, root: Conversation, options: OttoOptions) {
+	private constructor(harness: Harness, root: Conversation, options: OttoOptions, laptop: LaptopEnv) {
 		this.#harness = harness;
+		this.#laptop = laptop;
 		this.#root = root;
-		this.#wakeHost = options.wakeHost;
+		// Every wake-up the host gets also says whether Otto has work, which the laptop connection's idle close follows.
+		this.#wakeHost = (wake) => {
+			laptop.working(wake.active);
+			return options.wakeHost(wake);
+		};
 		this.#dailyBudget = options.dailyBudgetTokens ?? DEFAULT_DAILY_BUDGET_TOKENS;
 		this.#now = options.now ?? Date.now;
 		this.#harnessNow = options.harnessNow ?? Date.now;
@@ -300,11 +314,14 @@ export class Otto {
 		registry.install(linearExtension(options.linear ?? NO_LINEAR));
 		registry.install(pushExtension(options.push));
 		registry.install(parkedExtension(options.runs ?? NO_RUNS));
+		const laptop = laptopEnv(options.laptop ?? NO_LAPTOP, options.laptopIdleMs);
+		registry.install(laptopExtension(laptop));
 		const harness = await Harness.open(
 			options.storage,
 			{
 				models: options.models,
 				registry,
+				env: laptop.env,
 				// What waits behind a run that fails (a judgment event Otto already acknowledged, say) runs next, as after an
 				// answer: nothing else would start it, as the bridge no longer sends it.
 				settings: { afterFailedRun: "continue" },
@@ -321,7 +338,7 @@ export class Otto {
 		if (model?.provider !== options.model.provider || model.modelId !== options.model.modelId) {
 			await root.configure({ model: options.model }, context);
 		}
-		const otto = new Otto(harness, root, options);
+		const otto = new Otto(harness, root, options, laptop);
 		wake.to = (next) => otto.#onWake(next);
 		await otto.#followDigest();
 		// In flight until the stored answers are delivered: then the host gets the Harness's own wake-up.
@@ -1230,6 +1247,7 @@ export class Otto {
 	}
 
 	async close(): Promise<void> {
+		this.#laptop.close();
 		await this.#harness.close(context);
 	}
 }

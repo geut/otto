@@ -3,7 +3,7 @@
 // that server's link to Otto; nothing imports this file at run time.
 import type { FollowAttach } from "@earendil-works/chord";
 import type { Context } from "@earendil-works/chord/context";
-import type { NeedsYouOpen } from "@otto/core/conversation";
+import type { NeedsYouOpen, RunningTool } from "@otto/core/conversation";
 import type { Reach } from "./v1.ts";
 
 export type ViewLine = { id: string; who: "owner" | "otto"; text: string };
@@ -15,6 +15,8 @@ export type ViewState = {
 	answer: string;
 	/** The open Needs you items, oldest first. */
 	needsYou: NeedsYouOpen[];
+	/** The tools Otto is running, with their output so far. */
+	runningTools: RunningTool[];
 	reach: Reach;
 };
 

@@ -11,6 +11,10 @@
 // keeps the request until its `result` comes, sends it again after each `welcome`, and acknowledges the result (`ack`).
 // The bridge runs a request ID at most once, and sends a kept result again when the request comes again. `cancel`
 // tells it Otto no longer waits (a deadline passed, or the owner stopped the call).
+//
+// Otto's laptop tools reach a pi-env daemon the bridge starts, one per session: `env_open` starts it, `env_close` ends
+// it, `env_log` carries its stderr and `env_end` says it ended (or never started). Its stdin and stdout cross as binary
+// messages, the only ones on this link: the session's token (32 hex characters), then the bytes.
 import {
 	arr,
 	bool,
@@ -29,7 +33,7 @@ import {
 	unsafe,
 } from "@earendil-works/pi-schema";
 
-export const PROTOCOL_VERSION = 5;
+export const PROTOCOL_VERSION = 6;
 
 /** The ID the bridge gives a say. Made only by {@link toSayId}, {@link newSayId} or a checked message. */
 export type SayId = string & { readonly __brand: "SayId" };
@@ -285,6 +289,11 @@ export const ACK_OUTCOMES = ["delivered", "duplicate", "invalid", "closed", "not
 export const AckOutcome = oneOf(ACK_OUTCOMES);
 export type AckOutcome = Static<typeof AckOutcome>;
 
+/** A laptop session's token, as pi-env makes it. The bridge passes it to its daemon, so nothing else gets through. */
+const EnvToken = str({ pattern: "^[0-9a-f]{32}$" });
+const envToken = compile(EnvToken);
+const ENV_TOKEN_BYTES = 32;
+
 const Hello = obj({ type: lit("hello"), protocol: int() });
 /** A judgment event, sent once it is recorded and again after each welcome until Otto acknowledges it. */
 const Judgment = obj({ type: lit("judgment"), ...judgmentFields });
@@ -302,6 +311,13 @@ const StatusUpdate = obj({ type: lit("status"), data: StatusData });
 const FactoryReach = obj({ type: lit("factory_reach"), reachable: bool() });
 /** The result of a run Otto asked for: sent once it is known, and again when the run is sent again, until acknowledged. */
 const ResultMessage = obj({ type: lit("result"), requestId: RequestId, result: RunResult });
+
+/** The directory `otto link` runs in, where Otto's laptop tools work: sent after each welcome. */
+const Project = obj({ type: lit("project"), cwd: str({ minLength: 1, maxLength: 4096 }) });
+/** What a session's daemon wrote to its stderr. */
+const EnvLog = obj({ type: lit("env_log"), token: EnvToken, text: str() });
+/** A session is over: its daemon exited, or never started. */
+const EnvEnd = obj({ type: lit("env_end"), token: EnvToken, reason: str() });
 
 const Welcome = obj({ type: lit("welcome"), protocol: int() });
 const Answer = obj({ type: lit("answer"), sayId: SayId, text: str() });
@@ -338,6 +354,11 @@ const Ack = obj({ type: lit("ack"), requestId: RequestId, outcome: AckOutcome })
 const Cancel = obj({ type: lit("cancel"), requestId: RequestId });
 export type CancelMessage = Static<typeof Cancel>;
 
+/** Start a daemon serving `token`, in the bridge's directory. */
+const EnvOpen = obj({ type: lit("env_open"), token: EnvToken });
+/** End that session's daemon, and with it every command it runs. */
+const EnvClose = obj({ type: lit("env_close"), token: EnvToken });
+
 export const BridgeMessage = union([
 	Hello,
 	Say,
@@ -346,9 +367,24 @@ export const BridgeMessage = union([
 	StatusUpdate,
 	FactoryReach,
 	ResultMessage,
+	Project,
+	EnvLog,
+	EnvEnd,
 ]);
 export type BridgeMessage = Static<typeof BridgeMessage>;
-export const OttoMessage = union([Welcome, Answer, Unanswered, Refused, Read, Judged, Run, Ack, Cancel]);
+export const OttoMessage = union([
+	Welcome,
+	Answer,
+	Unanswered,
+	Refused,
+	Read,
+	Judged,
+	Run,
+	Ack,
+	Cancel,
+	EnvOpen,
+	EnvClose,
+]);
 export type OttoMessage = Static<typeof OttoMessage>;
 
 const bridgeMessage = compile(BridgeMessage);
@@ -370,6 +406,27 @@ export const parseBridgeMessage = (raw: string | ArrayBuffer) => parseJson(raw, 
 export const parseOttoMessage = (raw: string | ArrayBuffer) => parseJson(raw, ottoMessage.check);
 
 export const encode = (message: BridgeMessage | OttoMessage): string => JSON.stringify(message);
+
+/** A session's bytes as one binary message: its token, then the bytes. */
+export function envFrame(token: string, bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+	const frame = new Uint8Array(ENV_TOKEN_BYTES + bytes.byteLength);
+	frame.set(new TextEncoder().encode(token), 0);
+	frame.set(bytes, ENV_TOKEN_BYTES);
+	return frame;
+}
+
+/** A binary message as its session's token and bytes, or undefined when it doesn't start with a token. */
+export function parseEnvFrame(raw: ArrayBuffer): { token: string; bytes: Uint8Array } | undefined {
+	const token = new TextDecoder().decode(raw.slice(0, ENV_TOKEN_BYTES));
+	return envToken.check(token) ? { token, bytes: new Uint8Array(raw, ENV_TOKEN_BYTES) } : undefined;
+}
+
+/** Whether a bridge's message belongs to a laptop session: its daemon's bytes, log or end. */
+export function isSessionMessage(raw: string | ArrayBuffer): boolean {
+	if (typeof raw !== "string") return true;
+	const type = parseBridgeMessage(raw)?.type;
+	return type === "env_log" || type === "env_end";
+}
 
 /** The outcome as Otto's message for it. */
 export function outcomeMessage({ sayId, outcome }: { sayId: SayId; outcome: SayOutcome }): OttoMessage {

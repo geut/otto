@@ -1,13 +1,17 @@
+import { RemoteError, type Transport, type TransportEvents } from "@earendil-works/pi-env";
 import type { FactoryReads } from "./factory.ts";
+import { type LaptopPort, NO_BRIDGE_CONNECTED } from "./laptop.ts";
 import type { Otto } from "./otto.ts";
 import type { BridgeRuns } from "./parked.ts";
 import {
 	type BridgeMessage,
 	type CancelMessage,
+	envFrame,
 	type OttoMessage,
 	outcomeMessage,
 	PROTOCOL_VERSION,
 	parseBridgeMessage,
+	parseEnvFrame,
 	type ReadName,
 	type ReadResult,
 	type RunMessage,
@@ -23,6 +27,11 @@ export const PROTOCOL_MISMATCH_CODE = 4003;
  */
 export const READ_TIMEOUT_MS = 8_000;
 
+/** Why a laptop call failed when the bridge's link went away under it. The model reads it. */
+const LINK_DROPPED =
+	"The factory bridge's link to the laptop dropped before this call ended. A command it was running there is stopped, " +
+	"and may have partly run.";
+
 /**
  * The bridge connection a message came on, as the host keeps it. Its welcome must outlive hibernation, so the host
  * keeps it with the socket (beside a Durable Object's attachment, say).
@@ -37,6 +46,8 @@ export interface BridgePeer {
 	 * socket, beside its welcome, so it outlives hibernation, and tells Otto (`Otto.setFactoryReachable`).
 	 */
 	reportFactory(reachable: boolean): void;
+	/** Keep the directory this connection's bridge runs in with the socket, so it outlives hibernation. */
+	reportProject(cwd: string): void;
 	/** Close this connection. */
 	close(code: number, reason: string): void;
 }
@@ -47,6 +58,13 @@ export type BridgeLinkOptions = {
 	 * their welcomes and their logins. With none, a read fails at once.
 	 */
 	readonly linked: () => boolean;
+	/**
+	 * The directory the bridge that takes laptop calls runs in, as it last reported (`BridgePeer.reportProject`): the one
+	 * the open sessions are on, else the linked one. None: no laptop tools.
+	 */
+	readonly project?: () => string | undefined;
+	/** Hands a binary message to the bridge socket the open sessions are on. Says whether it took it. */
+	readonly sendBytes?: (data: Uint8Array<ArrayBuffer>) => boolean;
 	/** How long a read waits for its result before it fails as `bridge_unreachable`. */
 	readonly readTimeoutMs?: number;
 };
@@ -61,12 +79,19 @@ export type BridgeLinkOptions = {
  *
  * It is the port of Otto's parked calls too ({@link BridgeRuns}): a call's `run` goes out when a bridge is linked, every
  * pending one goes out again after each welcome, and a `result` wakes its call and is acknowledged (`ack`).
+ *
+ * And it is the port of Otto's laptop tools ({@link LaptopPort}): each session is a daemon on the bridge's machine, its
+ * bytes in binary messages headed by the session's token.
  */
-export class BridgeLink implements FactoryReads, BridgeRuns {
+export class BridgeLink implements FactoryReads, BridgeRuns, LaptopPort {
 	readonly #otto: Otto;
 	readonly #send: (message: OttoMessage) => unknown;
 	readonly #linked: () => boolean;
 	readonly #readTimeoutMs: number;
+	readonly #project: () => string | undefined;
+	readonly #sendBytes: (data: Uint8Array<ArrayBuffer>) => boolean;
+	/** Open laptop sessions, by token: where each one's bytes go. */
+	readonly #sessions = new Map<string, TransportEvents>();
 	/** Says this process already waits on: a say sent again meanwhile needs no second wait. */
 	readonly #waiting = new Set<SayId>();
 	/** Welcome handoffs in flight: from claiming the resends to retracting the claims of those skipped. */
@@ -83,6 +108,8 @@ export class BridgeLink implements FactoryReads, BridgeRuns {
 		this.#send = send;
 		this.#linked = options.linked;
 		this.#readTimeoutMs = options.readTimeoutMs ?? READ_TIMEOUT_MS;
+		this.#project = options.project ?? (() => undefined);
+		this.#sendBytes = options.sendBytes ?? (() => false);
 	}
 
 	/** Ask the bridge for a factory read. Never throws: no bridge, or no result in time, is `bridge_unreachable`. */
@@ -110,8 +137,69 @@ export class BridgeLink implements FactoryReads, BridgeRuns {
 		return this.#linked();
 	}
 
+	/** The directory the laptop tools work in; undefined when no bridge can take a call. */
+	project(): string | undefined {
+		return this.#project();
+	}
+
+	/** Whether a laptop session is open: closing its bridge socket would fail its call. */
+	inSession(): boolean {
+		return this.#sessions.size > 0;
+	}
+
+	/**
+	 * The bridge socket the laptop sessions are on is gone (closed, failed, or replaced by a newer one): their calls fail
+	 * now, saying so. The bridge stops their daemons by itself.
+	 */
+	dropSessions(): void {
+		for (const token of [...this.#sessions.keys()]) this.#endSession(token, LINK_DROPPED);
+	}
+
+	/** Start a daemon serving `token` on the bridge's machine. Rejects at once when no bridge is linked. */
+	async openSession(token: string, events: TransportEvents): Promise<Transport> {
+		this.#sessions.set(token, events);
+		if (!this.#linked() || !this.#trySend({ type: "env_open", token })) {
+			this.#sessions.delete(token);
+			throw new RemoteError({ code: "unknown", message: NO_BRIDGE_CONNECTED });
+		}
+		return {
+			write: (data) => {
+				// No socket took it: the daemon will never answer, so the call fails now.
+				if (!this.#sendBytes(envFrame(token, data))) this.#endSession(token, LINK_DROPPED);
+			},
+			close: () => {
+				// Ended by the bridge already: nothing to close.
+				if (this.#sessions.delete(token)) this.#trySend({ type: "env_close", token });
+			},
+		};
+	}
+
+	#endSession(token: string, reason: string): void {
+		const events = this.#sessions.get(token);
+		this.#sessions.delete(token);
+		events?.end(reason);
+	}
+
+	/** Bytes from a session's daemon. */
+	#receiveBytes(raw: ArrayBuffer, peer: BridgePeer): void {
+		if (!peer.welcomed) return void this.#send({ type: "refused", reason: "not welcomed: say hello first" });
+		const frame = parseEnvFrame(raw);
+		if (frame === undefined) return void this.#send({ type: "refused", reason: "not a laptop session's bytes" });
+		const events = this.#sessions.get(frame.token);
+		if (events !== undefined) {
+			events.data(frame.bytes);
+			return;
+		}
+		// A session this process never opened (Otto restarted since) or closed already: the bridge ends its daemon.
+		this.#trySend({ type: "env_close", token: frame.token });
+	}
+
 	/** Send a parked call's `run` or `cancel` to the bridge. Says whether a socket took it; else it is dropped. */
 	send(message: RunMessage | CancelMessage): boolean {
+		return this.#trySend(message);
+	}
+
+	#trySend(message: OttoMessage): boolean {
 		try {
 			return this.#send(message) !== false;
 		} catch {
@@ -146,6 +234,7 @@ export class BridgeLink implements FactoryReads, BridgeRuns {
 	 * closed, so nothing it sends after its hello is taken, and a message before the welcome is refused.
 	 */
 	async receive(raw: string | ArrayBuffer, peer: BridgePeer): Promise<void> {
+		if (typeof raw !== "string") return this.#receiveBytes(raw, peer);
 		const message = parseBridgeMessage(raw);
 		if (message === undefined) return void this.#send({ type: "refused", reason: "not a bridge message" });
 		if (message.type === "hello") {
@@ -155,6 +244,8 @@ export class BridgeLink implements FactoryReads, BridgeRuns {
 				return;
 			}
 			peer.welcome();
+			// The bridge ended the sessions of its earlier connection: the next laptop call starts a new daemon.
+			this.dropSessions();
 			this.#send({ type: "welcome", protocol: PROTOCOL_VERSION });
 			// The cancels of requests withdrawn lately go first (again after each welcome, so one a dropped socket lost isn't lost). Every request a parked call still waits on goes out again, under the same request ID: the bridge runs each
 			// once, and sends a result it kept again. Marked sent before it is handed over.
@@ -221,6 +312,15 @@ export class BridgeLink implements FactoryReads, BridgeRuns {
 			case "read_result":
 				// A result nothing waits on (it came too late, or twice) is dropped.
 				this.#reads.get(message.requestId)?.(message.result);
+				return;
+			case "project":
+				peer.reportProject(message.cwd);
+				return;
+			case "env_log":
+				this.#sessions.get(message.token)?.log(message.text);
+				return;
+			case "env_end":
+				this.#endSession(message.token, message.reason);
 				return;
 			default: {
 				const _exhaustive: never = message;

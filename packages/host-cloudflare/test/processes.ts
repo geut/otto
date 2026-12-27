@@ -52,9 +52,22 @@ export const freePort = async () => (await ports.next()).value;
 
 export const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** A child in its own process group, so killing it takes workerd down too. `name` labels its output. */
-export function start({ name, args, env }: { name: string; args: string[]; env: Record<string, string> }) {
-	const child = spawn(process.execPath, args, { cwd: root, env: { ...process.env, ...env }, detached: true });
+/**
+ * A child in its own process group, so killing it takes workerd down too. `name` labels its output; it runs in `cwd`,
+ * the repository's root by default.
+ */
+export function start({
+	name,
+	args,
+	env,
+	cwd = root,
+}: {
+	name: string;
+	args: string[];
+	env: Record<string, string>;
+	cwd?: string;
+}) {
+	const child = spawn(process.execPath, args, { cwd, env: { ...process.env, ...env }, detached: true });
 	let output = "";
 	child.stdout?.on("data", (chunk) => (output += chunk));
 	child.stderr?.on("data", (chunk) => (output += chunk));

@@ -1,5 +1,5 @@
 // The bridge's terminal entry (the base bundle Chord's TUI sandbox runs): Otto's Conversation as the bridge re-exposes
-// it (`OttoView`), whether Otto can be reached, the answer as it streams in, the open Needs you items, and a prompt. Enter says the line;
+// it (`OttoView`), whether Otto can be reached, the answer as it streams in, the output of the tool Otto is running, the open Needs you items, and a prompt. Enter says the line;
 // `/show [id]` shows the open Needs you items in full; Ctrl-C, Ctrl-D or `/q` quits. A line that fails, or whose answer a drop cuts off, shows as failed.
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { startTerminalRuntime, TuiScope } from "@earendil-works/chord/tui";
@@ -19,6 +19,7 @@ void startTerminalRuntime<v1.BridgePrincipal>({
 		const answer = scope.watch(view.answer);
 		const reach = scope.watch(view.reach);
 		const needsYou = scope.watch(view.needsYou);
+		const runningTools = scope.watch(view.runningTools);
 		const prompt = createPrompt(
 			(text) => view.say({ text, waitForAnswer: true }, BACKGROUND_CONTEXT),
 			() => draw(),
@@ -32,6 +33,7 @@ void startTerminalRuntime<v1.BridgePrincipal>({
 					answering: answering() ?? false,
 					answer: answer() ?? "",
 					needsYou: needsYou() ?? [],
+					runningTools: runningTools() ?? [],
 					reach: reach(),
 					...prompt.state,
 				},

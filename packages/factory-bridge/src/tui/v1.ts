@@ -1,7 +1,13 @@
 // The bridge app's API, version 1 (`@otto/factory-bridge/v1`): what its plugins and its terminal entry import. The
 // server and the terminal bundle share these contracts, so both ends have the same fingerprints.
 import { evolve, hostKind, num, obj, oneOf, remote } from "@earendil-works/chord";
-import { conversationMethods, conversationState, needsYouState, type OttoPrincipal } from "@otto/core/conversation";
+import {
+	conversationMethods,
+	conversationState,
+	needsYouState,
+	type OttoPrincipal,
+	runningToolsState,
+} from "@otto/core/conversation";
 
 export { defineFacet } from "@earendil-works/chord";
 export { Conversation } from "@otto/core/conversation";
@@ -25,9 +31,10 @@ export type Reach = { readonly state: "connecting" | "up" | "down"; readonly sin
  * `Conversation`: a hold relayed through the bridge to the object is refused on the object's child link. The bridge
  * serves it from its own copy, so it is live while Otto can't be reached: `reach` says so, the Conversation's members
  * keep their last values, and `say` rejects at once. Version 2 adds `needsYou`, the open Needs you items, kept like the
- * entries (the last known while Otto can't be reached).
+ * entries (the last known while Otto can't be reached). Version 3 adds `runningTools`, the tools Otto is running with
+ * their live output, kept the same way.
  */
-export const OttoView = evolve(
+const OttoViewV2 = evolve(
 	remote("otto.bridge.view", {
 		version: 1,
 		params: {},
@@ -37,3 +44,4 @@ export const OttoView = evolve(
 	}),
 	(e) => e.addState("needsYou", needsYouState),
 );
+export const OttoView = evolve(OttoViewV2, (e) => e.addState("runningTools", runningToolsState));

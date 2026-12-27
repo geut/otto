@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
-import { commandOf, OUTPUT_LIMIT, runCommand } from "../src/command.ts";
+import { commandOf, OUTPUT_LIMIT, runCommand, withoutSecrets } from "../src/command.ts";
 
 const dir = () => realpathSync(mkdtempSync(join(tmpdir(), "otto-cmd-")));
 const later = (ms = 60_000) => Date.now() + ms;
@@ -36,6 +36,18 @@ describe("runCommand", () => {
 			env: { ...process.env, OTTO_FACTORY_TOKEN: "t", OTTO_ACCESS_CLIENT_SECRET: "s" },
 		});
 		expect(await result).toMatchObject({ ok: true, data: { output: "[][]\n" } });
+	});
+
+	it("drops the bridge's secrets from an environment whatever their names' case, as Windows reads them", () => {
+		const env = {
+			OTTO_FACTORY_TOKEN: "t",
+			otto_factory_token: "t",
+			Otto_Access_Client_Id: "i",
+			otto_access_CLIENT_SECRET: "s",
+			Path: "/bin",
+			OTTO_HOME: "/home/otto",
+		};
+		expect(withoutSecrets(env)).toEqual({ Path: "/bin", OTTO_HOME: "/home/otto" });
 	});
 
 	it("stops the command and its children on cancel", async () => {

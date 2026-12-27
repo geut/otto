@@ -8,6 +8,8 @@ export class FakeSocket implements LinkSocket {
 	onclose: ((event: { code: number; reason: string }) => void) | null = null;
 	onerror: (() => void) | null = null;
 	readonly sent: string[] = [];
+	/** The binary messages sent so far: the laptop sessions' bytes. */
+	readonly bytes: Uint8Array<ArrayBuffer>[] = [];
 	closedWith: number | undefined;
 	/** Otto answers the close handshake. */
 	answersClose = true;
@@ -18,8 +20,9 @@ export class FakeSocket implements LinkSocket {
 		this.headers = headers;
 	}
 
-	send(data: string): void {
-		this.sent.push(data);
+	send(data: string | Uint8Array<ArrayBuffer>): void {
+		if (typeof data === "string") this.sent.push(data);
+		else this.bytes.push(data);
 	}
 
 	close(code = 1000): void {
@@ -46,6 +49,10 @@ export class FakeSocket implements LinkSocket {
 	}
 
 	receive(message: object | string): void {
+		if (message instanceof ArrayBuffer) {
+			this.onmessage?.({ data: message });
+			return;
+		}
 		this.onmessage?.({ data: typeof message === "string" ? message : JSON.stringify(message) });
 	}
 

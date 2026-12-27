@@ -25,6 +25,7 @@ function peer(welcomed = false) {
 			state.welcomed = true;
 		},
 		reportFactory: (reachable) => void reports.push(reachable),
+		reportProject: () => {},
 		close: (code, reason) => void closed.push([code, reason]),
 		closed,
 		reports,
@@ -56,13 +57,13 @@ const s1 = toSayId("s1");
 const STATUS = { tickets: [], more: false, agents: [] };
 
 describe("BridgeLink", () => {
-	it("refuses and closes a protocol-4 bridge", async () => {
+	it("refuses and closes a protocol-5 bridge", async () => {
 		const { link, sent } = await newLink();
 		const old = peer();
-		await link.receive(encode({ type: "hello", protocol: 4 }), old);
+		await link.receive(encode({ type: "hello", protocol: 5 }), old);
 		expect(old.welcomed).toBe(false);
 		expect(old.closed).toEqual([[4003, "protocol mismatch"]]);
-		expect(sent).toEqual([{ type: "refused", reason: "protocol 4; Otto speaks 5" }]);
+		expect(sent).toEqual([{ type: "refused", reason: "protocol 5; Otto speaks 6" }]);
 	});
 
 	it("acks a result no parked call waits on as unknown_request", async () => {
@@ -78,14 +79,14 @@ describe("BridgeLink", () => {
 	it("welcomes a bridge that speaks its protocol, and refuses a protocol-3 bridge", async () => {
 		const { link, sent } = await newLink();
 		const current = peer();
-		await link.receive(encode({ type: "hello", protocol: 5 }), current);
+		await link.receive(encode({ type: "hello", protocol: 6 }), current);
 		expect(current.welcomed).toBe(true);
 		const old = peer();
 		await link.receive(encode({ type: "hello", protocol: 3 }), old);
 		expect(old.welcomed).toBe(false);
 		expect(sent).toEqual([
-			{ type: "welcome", protocol: 5 },
-			{ type: "refused", reason: "protocol 3; Otto speaks 5" },
+			{ type: "welcome", protocol: 6 },
+			{ type: "refused", reason: "protocol 3; Otto speaks 6" },
 		]);
 	});
 
@@ -101,7 +102,7 @@ describe("BridgeLink", () => {
 		await deliver(encode({ type: "say", sayId: s1, text: "from v2" }));
 		await new Promise((resolve) => setTimeout(resolve, 50));
 		expect(old.closed).toEqual([[4003, "protocol mismatch"]]);
-		expect(sent).toEqual([{ type: "refused", reason: "protocol 3; Otto speaks 5" }]);
+		expect(sent).toEqual([{ type: "refused", reason: "protocol 3; Otto speaks 6" }]);
 		expect(calls.count).toBe(0);
 	});
 
@@ -172,7 +173,7 @@ describe("BridgeLink", () => {
 			const { requestId } = sent.at(-1) as { requestId: string };
 			// The first socket dropped; the bridge linked again and its result comes on the new one.
 			const newer = peer();
-			await link.receive(encode({ type: "hello", protocol: 5 }), newer);
+			await link.receive(encode({ type: "hello", protocol: 6 }), newer);
 			const failure = { kind: "factory_unreachable" as const };
 			await link.receive(encode({ type: "read_result", requestId, result: { ok: false, failure } }), newer);
 			expect(await reading).toEqual({ ok: false, failure });

@@ -6,7 +6,7 @@
 import { createHost, type Host, isChordError, type Link } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import type { NativeWatchable, Watchable } from "@earendil-works/chord/watch";
-import { Conversation, type OttoPrincipal } from "@otto/core/conversation";
+import { Conversation, type OttoPrincipal, type RunningTool } from "@otto/core/conversation";
 import { FactoryReach } from "@otto/core/factory-reach";
 import { Push } from "@otto/core/push";
 import type { Session } from "./session.ts";
@@ -26,6 +26,8 @@ export type PhoneState = {
 	readonly entries: readonly Line[];
 	readonly answering: boolean;
 	readonly answer: string;
+	/** The tools Otto is running, with their output so far; empty when none runs. */
+	readonly runningTools: readonly RunningTool[];
 	/** The IDs of the open Needs you items, oldest first, as Otto last said; undefined until Otto said them. */
 	readonly needsYou?: readonly string[];
 	/**
@@ -114,7 +116,14 @@ export class PhoneLink {
 	constructor(options: PhoneLinkOptions) {
 		this.#options = options;
 		this.#now = options.now ?? Date.now;
-		this.#state = { reach: "connecting", since: this.#now(), entries: [], answering: false, answer: "" };
+		this.#state = {
+			reach: "connecting",
+			since: this.#now(),
+			entries: [],
+			answering: false,
+			answer: "",
+			runningTools: [],
+		};
 	}
 
 	get state(): PhoneState {
@@ -147,6 +156,7 @@ export class PhoneLink {
 		this.#follow(conversation.answering, (answering) => this.#set({ answering }));
 		this.#follow(conversation.answer, (answer) => this.#set({ answer }));
 		this.#follow(conversation.needsYou, (items) => this.#set({ needsYou: items.map((item) => item.id) }));
+		this.#follow(conversation.runningTools, (runningTools) => this.#set({ runningTools }));
 		// Held beside the Conversation, on the same link: live whenever the Conversation is.
 		const factory = holdFactoryReach(host);
 		this.#factoryReach = factory;

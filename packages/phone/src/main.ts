@@ -1,5 +1,5 @@
-// The phone app's page: Otto's Conversation, the answer Otto is writing, and a composer. Every text said by or to Otto
-// goes into the page as text (`textContent`), never as HTML.
+// The phone app's page: Otto's Conversation, the answer Otto is writing, the output of the tools it runs, and a
+// composer. Every text said by or to Otto, or written by a tool, goes into the page as text (`textContent`), never as HTML.
 import { type WebSocketLike, webSocketLink } from "@earendil-works/chord";
 import { needsYouUrl } from "@otto/core/conversation";
 import { BANNER_TICK_MS, factoryText } from "./banner.ts";
@@ -8,12 +8,13 @@ import { deepLinkAction, deepLinkOf, deepLinkText, withoutDeepLink } from "./dee
 import { linkInForeground, reachText } from "./foreground.ts";
 import { isIos, type NotificationState, notificationState, notificationText } from "./notify.ts";
 import { checkSession, START_URL } from "./session.ts";
-import { type LineView, lineView, Outbox, type Said } from "./view.ts";
+import { type LineView, lineView, Outbox, type Said, toolViews } from "./view.ts";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const conversation = document.querySelector("main") as HTMLElement;
 const log = $<HTMLOListElement>("log");
 const answer = $<HTMLElement>("answer");
+const tools = $<HTMLOListElement>("tools");
 const status = $<HTMLParagraphElement>("status");
 const factory = $<HTMLParagraphElement>("factory");
 const outbox = $<HTMLOListElement>("outbox");
@@ -100,6 +101,30 @@ const time = (at: number) => new Date(at).toLocaleTimeString([], { hour: "2-digi
 const atEnd = () => conversation.clientHeight + conversation.scrollTop >= conversation.scrollHeight - 48;
 const toEnd = () => conversation.scrollTo({ top: conversation.scrollHeight });
 
+/**
+ * Draws the running tools: a tool already drawn is updated in place, its output kept at its end unless the owner
+ * scrolled up in it.
+ */
+function renderTools(state: PhoneState): void {
+	const views = toolViews(state);
+	while (tools.children.length > views.length) tools.lastElementChild?.remove();
+	for (const [i, { title, output }] of views.entries()) {
+		let item = tools.children[i];
+		if (item?.firstElementChild?.textContent !== title) {
+			const fresh = element("li", "line otto tool");
+			fresh.append(element("span", "who", title), element("pre", "output"));
+			if (item === undefined) tools.append(fresh);
+			else item.replaceWith(fresh);
+			item = fresh;
+		}
+		const pre = item.lastElementChild as HTMLPreElement;
+		if (pre.textContent === output) continue;
+		const follow = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 16;
+		pre.textContent = output;
+		if (follow) pre.scrollTop = pre.scrollHeight;
+	}
+}
+
 let rendered = new Map<string, string>();
 
 // The app opened at a Needs you (`/?needs-you=<id>`, a notification's tap, also through Access's login and back): once
@@ -176,6 +201,8 @@ function render(state: PhoneState = phone.state): void {
 	answer.hidden = !state.answering;
 	answer.setAttribute("aria-busy", String(state.answering));
 	if (state.answering && !writing) answer.replaceChildren(element("p", "note", "Otto is answering…"));
+
+	renderTools(state);
 
 	outbox.replaceChildren(...said.said.map(saidNode));
 	status.textContent = reachText(state, time);

@@ -1,10 +1,12 @@
 import {
 	encode,
+	envFrame,
 	type JudgmentEvent,
 	messageOutcome,
 	newSayId,
 	type OttoMessage,
 	PROTOCOL_VERSION,
+	parseEnvFrame,
 	parseOttoMessage,
 	type ReadResult,
 	type RunResult,
@@ -14,6 +16,7 @@ import {
 } from "@otto/core/protocol";
 import { Agent } from "undici";
 import { websocketScheme } from "./config.ts";
+import type { Daemon, Laptop } from "./daemon.ts";
 import { type Journal, JournalError, type RunEntry } from "./journal.ts";
 import { displayUrl, redact, redactStrings } from "./redact.ts";
 
@@ -26,11 +29,16 @@ export interface LinkSocket {
 	onmessage: ((event: { data: unknown }) => void) | null;
 	onclose: ((event: { code: number; reason: string }) => void) | null;
 	onerror: (() => void) | null;
-	send(data: string): void;
+	send(data: string | Uint8Array<ArrayBuffer>): void;
 	close(code?: number, reason?: string): void;
 }
 
 export type SocketFactory = (url: string, headers: Record<string, string>) => LinkSocket;
+
+/** Why no laptop session opens when the project's path can't be told to Otto (`Link#sendProject`). */
+const PROJECT_HIDDEN =
+	"Otto's laptop tools are unavailable: the path of the directory `otto link` runs in holds one of the bridge's " +
+	"secrets. Start `otto link` in a directory whose path doesn't.";
 
 /**
  * Straight to the address, never through a proxy. Node's own dispatcher may send a connection through `HTTP_PROXY`
@@ -94,6 +102,8 @@ export type LinkOptions = {
 	readonly read?: Reader;
 	/** Runs Otto's `run` messages, each request ID at most once (the journal keeps them). Without one, each is refused. */
 	readonly run?: Runner;
+	/** Where Otto's laptop tools work. Without one, each session Otto opens ends at once. */
+	readonly laptop?: Laptop;
 	/**
 	 * Scrubs secrets (the factory token) from one string value. The link applies it, after scrubbing its own header
 	 * values, to every string in a message before serializing it, and to every log line.
@@ -122,8 +132,8 @@ export type LinkOptions = {
  * has is the same answer.
  */
 export class Link {
-	readonly #options: Required<Omit<LinkOptions, "headers" | "onStatus" | "holdsSecret" | "judgments">> &
-		Pick<LinkOptions, "onStatus" | "judgments">;
+	readonly #options: Required<Omit<LinkOptions, "headers" | "onStatus" | "holdsSecret" | "judgments" | "laptop">> &
+		Pick<LinkOptions, "onStatus" | "judgments" | "laptop">;
 	readonly #headers: Record<string, string>;
 	readonly #shownUrl: string;
 	/** Whether a URL holds the factory token, as is or once a client reads it. Such a URL is never dialled. */
@@ -143,6 +153,10 @@ export class Link {
 	#factoryReachable = false;
 	/** The runs going in this process, by request ID. */
 	readonly #running = new Map<string, Running>();
+	/** The daemons of Otto's laptop sessions, by token. Each lives at most as long as the connection it was opened on. */
+	readonly #daemons = new Map<string, Daemon>();
+	/** Whether the last welcome's `project` left the directory out, because its path holds a secret. */
+	#projectHidden = false;
 
 	constructor(options: LinkOptions) {
 		const headers = options.headers ?? {};
@@ -208,7 +222,7 @@ export class Link {
 	stop(): void {
 		const socket = this.#socket;
 		this.#socket = undefined;
-		this.#welcomed = undefined;
+		this.#unwelcome();
 		this.#stopPing();
 		for (const timer of this.#timers) clearTimeout(timer);
 		this.#timers.clear();
@@ -306,12 +320,15 @@ export class Link {
 
 	#receive(socket: LinkSocket, data: unknown): void {
 		if (socket !== this.#socket || socket === this.#dropping) return;
-		const raw =
-			typeof data === "string" ? data : data instanceof ArrayBuffer ? new TextDecoder().decode(data) : undefined;
-		if (raw === undefined) {
+		if (data instanceof ArrayBuffer) {
+			this.#receiveBytes(socket, data);
+			return;
+		}
+		if (typeof data !== "string") {
 			this.#options.log("ignored a message that is neither text nor bytes");
 			return;
 		}
+		const raw = data;
 		if (raw === "pong") {
 			clearTimeout(this.#pong);
 			this.#pong = undefined;
@@ -323,6 +340,77 @@ export class Link {
 			// A fixed line, without the payload: escapes in it (JSON's \u, say) could hide a secret from redaction.
 			this.#options.log(`ignored a message that isn't Otto's (${raw.length} characters)`);
 		else this.#handle(socket, message);
+	}
+
+	/** Bytes for the daemon of one of Otto's laptop sessions. */
+	#receiveBytes(socket: LinkSocket, data: ArrayBuffer): void {
+		const frame = parseEnvFrame(data);
+		if (frame === undefined || socket !== this.#welcomed) {
+			this.#options.log(`ignored ${data.byteLength} bytes that aren't for a laptop session`);
+			return;
+		}
+		const daemon = this.#daemons.get(frame.token);
+		if (daemon !== undefined) daemon.write(frame.bytes);
+		else this.#send({ type: "env_end", token: frame.token, reason: "the laptop has no such session" });
+	}
+
+	/**
+	 * Tell Otto the directory its laptop tools work in. Otto resolves paths under it, so it goes exactly as it is or not
+	 * at all: redacted, it would name another directory, and a write would land there. When it holds a secret, Otto gets
+	 * `/` and no session opens (`#openDaemon`), so nothing runs anywhere.
+	 */
+	#sendProject(): void {
+		const { laptop, redact, log } = this.#options;
+		if (laptop === undefined) return;
+		const hidden = redact(laptop.cwd) !== laptop.cwd;
+		if (hidden && !this.#projectHidden) log(PROJECT_HIDDEN);
+		this.#projectHidden = hidden;
+		this.#send({ type: "project", cwd: hidden ? "/" : laptop.cwd });
+	}
+
+	/** Start the daemon of a laptop session. What it says goes only to the connection that opened it. */
+	#openDaemon(token: string): void {
+		if (this.#daemons.has(token)) return;
+		// Closing removes a session here first, so nothing of it is sent after that.
+		const ifOpen = (then: () => void) => {
+			if (this.#daemons.get(token) === daemon) then();
+		};
+		let daemon: Daemon;
+		try {
+			const { laptop } = this.#options;
+			if (laptop === undefined) throw new Error("this bridge offers no laptop tools");
+			if (this.#projectHidden) throw new Error(PROJECT_HIDDEN);
+			daemon = laptop.open(token, {
+				data: (bytes) => ifOpen(() => this.#sendBytes(envFrame(token, bytes))),
+				log: (text) => ifOpen(() => this.#send({ type: "env_log", token, text })),
+				end: (reason) =>
+					ifOpen(() => {
+						this.#daemons.delete(token);
+						this.#options.log(`laptop session ended: ${reason}`);
+						this.#send({ type: "env_end", token, reason });
+					}),
+			});
+		} catch (error) {
+			const reason = error instanceof Error ? error.message : "the laptop's daemon couldn't be started";
+			this.#send({ type: "env_end", token, reason });
+			return;
+		}
+		this.#daemons.set(token, daemon);
+	}
+
+	/** No connection is welcomed now: the laptop sessions opened on it end, and the commands they run stop. */
+	#unwelcome(): void {
+		this.#welcomed = undefined;
+		for (const daemon of this.#daemons.values()) daemon.close();
+		this.#daemons.clear();
+	}
+
+	#sendBytes(bytes: Uint8Array<ArrayBuffer>): void {
+		try {
+			this.#welcomed?.send(bytes);
+		} catch {
+			// Closing: its sessions end with it.
+		}
 	}
 
 	#handle(socket: LinkSocket, message: OttoMessage): void {
@@ -339,6 +427,7 @@ export class Link {
 				this.#setStatus("online");
 				// First, so Otto knows whether the factory can be reached before anything else this connection brings.
 				this.#send({ type: "factory_reach", reachable: this.#factoryReachable });
+				this.#sendProject();
 				const pending = this.#options.journal.pending();
 				if (pending.length > 0) this.#options.log(`sending ${pending.length} unanswered say(s) again`);
 				for (const { sayId, text } of pending) this.#send({ type: "say", sayId, text });
@@ -420,6 +509,18 @@ export class Link {
 					this.#options.log(error instanceof Error ? error.message : "the journal can't be written");
 				}
 				return;
+			case "env_open":
+				// Only a connection Otto welcomed at this protocol may start anything here.
+				if (socket === this.#welcomed) this.#openDaemon(message.token);
+				else this.#options.log("ignored a laptop session before Otto's welcome");
+				return;
+			case "env_close": {
+				if (socket !== this.#welcomed) return;
+				const daemon = this.#daemons.get(message.token);
+				this.#daemons.delete(message.token);
+				daemon?.close();
+				return;
+			}
 			case "cancel": {
 				if (socket !== this.#welcomed) return;
 				const running = this.#running.get(message.requestId);
@@ -498,7 +599,7 @@ export class Link {
 		if (socket !== this.#socket) return;
 		this.#options.log(`dropping the link: ${why}`);
 		this.#dropping = socket;
-		this.#welcomed = undefined;
+		this.#unwelcome();
 		this.#stopPing();
 		try {
 			socket.close(4001, why);
@@ -511,7 +612,7 @@ export class Link {
 		if (socket !== this.#socket) return;
 		Link.#detach(socket);
 		this.#socket = undefined;
-		this.#welcomed = undefined;
+		this.#unwelcome();
 		this.#stopPing();
 		// A failed attempt closes too: say so only when a link that was up went down.
 		if (this.#status === "online") this.#options.log(`link ${why}`);

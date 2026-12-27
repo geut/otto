@@ -3,8 +3,10 @@ import { describe, expect, it } from "vitest";
 import {
 	ActivityData,
 	encode,
+	envFrame,
 	PROTOCOL_VERSION,
 	parseBridgeMessage,
+	parseEnvFrame,
 	parseOttoMessage,
 	READ_NAMES,
 	toSayId,
@@ -102,8 +104,20 @@ describe("protocol", () => {
 		expect(parseOttoMessage('{"type":"say","sayId":"s1","text":"hi"}')).toBeUndefined();
 	});
 
+	it("carries a laptop session's bytes headed by its token, and nothing without one", () => {
+		const token = "0123456789abcdef".repeat(2);
+		const bytes = new Uint8Array([0, 255, 10]);
+		expect(parseEnvFrame(envFrame(token, bytes).buffer)).toEqual({ token, bytes });
+		expect(parseEnvFrame(envFrame(token, new Uint8Array()).buffer)).toEqual({ token, bytes: new Uint8Array() });
+		expect(parseEnvFrame(new TextEncoder().encode(token.slice(1)).buffer)).toBeUndefined();
+		expect(parseEnvFrame(new TextEncoder().encode(`--${token}`).buffer)).toBeUndefined();
+		// The bridge passes the token to its daemon as an argument: no other shape opens a session.
+		expect(parseOttoMessage(encode({ type: "env_open", token }))).toEqual({ type: "env_open", token });
+		expect(parseOttoMessage('{"type":"env_open","token":"--help"}')).toBeUndefined();
+	});
+
 	it("carries Otto's reads and the bridge's results", () => {
-		expect(PROTOCOL_VERSION).toBe(5);
+		expect(PROTOCOL_VERSION).toBe(6);
 		expect(READ_NAMES).toEqual(["status", "ticket", "stats", "activity"]);
 		expect(parseOttoMessage('{"type":"read","requestId":"r1","read":"status","params":{}}')).toEqual({
 			type: "read",

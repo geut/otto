@@ -463,7 +463,7 @@ export function parkedExtension(runs: BridgeRuns) {
 		description:
 			"Run a long shell command (a test suite, a build) on the owner's laptop, in the project's directory, and get its " +
 			"exit code and the tail of its output once it ends. It is for long work: nothing streams while it runs, and " +
-			"the owner's next message waits behind it. This acts on the laptop. " +
+			"the owner's next message waits behind it. For a quick command, use bash. This acts on the laptop. " +
 			`${PARKED_NOTE} Deadline: ${LAPTOP_RUN_DEFAULT_MINUTES} min by default, up to ${LAPTOP_RUN_MAX_MINUTES} with ` +
 			"deadline_minutes; the command is stopped then.",
 		parameters: RunParameters,

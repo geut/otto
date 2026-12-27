@@ -1,7 +1,7 @@
 // What the phone shows, decided without a page: each line's parts (a judgment event's headline and a Snapshot label kept
 // with their line), and the lines the owner said from the phone until they are in the Conversation, or failed. Pure,
 // so Node's unit tests run it.
-import { JUDGMENT_HEADLINE, SNAPSHOT_LABEL } from "@otto/core/conversation";
+import { JUDGMENT_HEADLINE, literal, type RunningTool, SNAPSHOT_LABEL } from "@otto/core/conversation";
 
 export type Line = { readonly id: string; readonly who: "owner" | "otto"; readonly text: string };
 
@@ -39,6 +39,18 @@ export function lineView(line: Line): LineView {
 		return { ...plain, heads: [{ kind: "label", text: first }], body: rows.slice(1).join("\n") };
 	}
 	return plain;
+}
+
+/**
+ * The running tools as the phone draws them, below the answer, only while Otto answers: each one's title, and its
+ * output as text with its control characters (a terminal's escapes) visible.
+ */
+export function toolViews(state: {
+	readonly answering: boolean;
+	readonly runningTools: readonly RunningTool[];
+}): { readonly title: string; readonly output: string }[] {
+	if (!state.answering) return [];
+	return state.runningTools.map(({ name, output }) => ({ title: `Running ${name}`, output: literal(output) }));
 }
 
 /**

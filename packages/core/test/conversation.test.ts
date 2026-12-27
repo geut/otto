@@ -1,5 +1,10 @@
+import { spawn } from "node:child_process";
+import { mkdtempSync, realpathSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
 	createHost,
+	evolve,
 	type Host,
 	lit,
 	memoryLinkPair,
@@ -13,16 +18,20 @@ import {
 } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { MemoryStorage } from "@earendil-works/pi-durable";
+import { localDaemon } from "@earendil-works/pi-env";
 import { afterEach, describe, expect, it } from "vitest";
 import {
 	Conversation,
 	conversationMethods,
 	conversationState,
 	NEEDS_YOU_HEADLINE,
+	needsYouState,
 	OttoHost,
 	type OttoPrincipal,
+	type RunningTool,
 } from "../src/conversation.ts";
 import type { FactoryReads } from "../src/factory.ts";
+import type { LaptopPort } from "../src/laptop.ts";
 import { Otto } from "../src/otto.ts";
 import { type ReadFailure, type StatusData, toSayId } from "../src/protocol.ts";
 import { ECHO_MODEL, echoModels, type ScriptedToolCall } from "../src/testing.ts";
@@ -57,8 +66,28 @@ afterEach(async () => {
 	for (const close of cleanup.splice(0).reverse()) await close();
 });
 
+/** The Conversation's earlier versions as released, for clients built then. */
+const ConversationV1 = remote("otto.conversation", {
+	version: 1,
+	params: {},
+	hostAddress: () => OttoHost(),
+	state: conversationState,
+	// Version 1 as released, `ask` included (#20).
+	methods: {
+		...conversationMethods,
+		ask: method(
+			obj({ text: str({ min: 1 }) }),
+			union([
+				obj({ kind: lit("answer"), text: str() }),
+				obj({ kind: lit("unanswered"), reason: str(), detail: opt(str()) }),
+			]),
+		),
+	},
+});
+const ConversationV2 = evolve(ConversationV1, (e) => e.addState("needsYou", needsYouState));
+
 /** Otto serving its Conversation, and a Chord client linked to it that holds the Conversation. */
-async function linked(options: Parameters<typeof echoModels>[0] = {}, factory?: FactoryReads) {
+async function linked(options: Parameters<typeof echoModels>[0] = {}, factory?: FactoryReads, laptop?: LaptopPort) {
 	const errors: unknown[] = [];
 	const otto = await Otto.open({
 		storage: new MemoryStorage(),
@@ -66,6 +95,7 @@ async function linked(options: Parameters<typeof echoModels>[0] = {}, factory?: 
 		model: ECHO_MODEL,
 		wakeHost: async () => {},
 		...(factory === undefined ? {} : { factory }),
+		...(laptop === undefined ? {} : { laptop }),
 	});
 	cleanup.push(() => otto.close());
 	const server = await otto.serveConversation({ onError: (error) => errors.push(error) });
@@ -79,6 +109,20 @@ async function linked(options: Parameters<typeof echoModels>[0] = {}, factory?: 
 	const conversation = await client.get(Conversation, {}, context);
 	cleanup.push(async () => conversation.release());
 	return { otto, conversation, errors, client };
+}
+
+/** A laptop whose sessions are this machine's own pi-env daemon, in a temp directory. */
+function localLaptop(): LaptopPort {
+	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "otto-conversation-")));
+	return {
+		project: () => cwd,
+		openSession: async (token, events) => {
+			const child = spawn(localDaemon(), ["serve", "--token", token], { cwd, stdio: "pipe" });
+			child.stdout.on("data", (chunk: Buffer) => events.data(chunk));
+			child.once("close", (code) => events.end(`exited (${code})`));
+			return { write: (data) => void child.stdin.write(data), close: () => child.stdin.end() };
+		},
+	};
 }
 
 async function until<T>(read: () => T, check: (value: T) => boolean, ms = 5_000): Promise<T> {
@@ -361,23 +405,6 @@ describe("Otto's Conversation over Chord", () => {
 
 	it("still serves a client built before `needsYou` (version 1)", async () => {
 		const { otto, client } = await linked({ toolCalls: [ASK] });
-		const ConversationV1 = remote("otto.conversation", {
-			version: 1,
-			params: {},
-			hostAddress: () => OttoHost(),
-			state: conversationState,
-			// Version 1 as released, `ask` included (#20).
-			methods: {
-				...conversationMethods,
-				ask: method(
-					obj({ text: str({ min: 1 }) }),
-					union([
-						obj({ kind: lit("answer"), text: str() }),
-						obj({ kind: lit("unanswered"), reason: str(), detail: opt(str()) }),
-					]),
-				),
-			},
-		});
 		const old = await client.get(ConversationV1, {}, context);
 		cleanup.push(async () => old.release());
 		await otto.say({ sayId: toSayId("s1"), text: "unsure PR 7" });
@@ -389,6 +416,59 @@ describe("Otto's Conversation over Chord", () => {
 			/^\[Needs you [0-9a-f]{8}: "What to do about PR 7\?"\]\n1\. /,
 		);
 		expect("needsYou" in old).toBe(false);
+	});
+});
+
+describe("the tools Otto is running", () => {
+	const SLOW: ScriptedToolCall = {
+		line: /^slow$/,
+		tool: "bash",
+		args: { command: "printf '\\033[2J<b>one</b>\\n'; sleep 0.6; echo two; sleep 0.6; echo three; sleep 0.6" },
+	};
+
+	it("are served with their output growing while the call runs, and leave when it ends", async () => {
+		const { conversation } = await linked({ toolCalls: [SLOW] }, undefined, localLaptop());
+		expect(conversation.runningTools.value).toEqual([]);
+		const seen: RunningTool[][] = [];
+		const watch = await conversation.runningTools.watch(context);
+		watch.start(async (call) => {
+			if (call.kind === "value") seen.push(structuredClone(call.value) as RunningTool[]);
+		});
+		await conversation.say({ text: "slow", waitForAnswer: true }, context);
+		await until(
+			() => conversation.runningTools.value,
+			(tools) => tools.length === 0,
+		);
+		await watch.stop();
+		const outputs = seen.flat().map(({ name, output }) => {
+			expect(name).toBe("bash");
+			return output;
+		});
+		// The escape comes visible, never as a control character.
+		const full = "^[[2J<b>one</b>\ntwo\nthree\n";
+		for (const output of outputs) expect(full.startsWith(output)).toBe(true);
+		expect(outputs).toEqual(expect.arrayContaining(["^[[2J<b>one</b>\n", "^[[2J<b>one</b>\ntwo\n", full]));
+		await until(
+			() => texts(conversation).at(-1) ?? "",
+			(line) => /^otto: .*three/s.test(line),
+		);
+	});
+
+	it("aren't seen by a client built before them (version 2), which works as before", async () => {
+		const { client } = await linked({ toolCalls: [SLOW, ASK] }, undefined, localLaptop());
+		const old = await client.get(ConversationV2, {}, context);
+		cleanup.push(async () => old.release());
+		await old.say({ text: "slow", waitForAnswer: true }, context);
+		await old.say({ text: "unsure PR 7", waitForAnswer: true }, context);
+		await until(
+			() => old.needsYou.value,
+			(items) => items.length === 1,
+		);
+		await until(
+			() => old.entries.value,
+			(lines) => lines.some((line) => line.who === "otto" && line.text.includes("three")),
+		);
+		expect("runningTools" in old).toBe(false);
 	});
 });
 

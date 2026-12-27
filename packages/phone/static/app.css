@@ -178,7 +178,8 @@ body[data-reach="logged_out"] #status {
 
 /* Not linked: the Conversation shown is the last the phone had, not live. */
 body:not([data-reach="up"]) #log,
-body:not([data-reach="up"]) #answer {
+body:not([data-reach="up"]) #answer,
+body:not([data-reach="up"]) #tools {
 	opacity: 0.6;
 }
 
@@ -229,6 +230,21 @@ ol {
 	white-space: pre-wrap;
 	overflow-wrap: anywhere;
 	word-break: break-word;
+}
+
+/* A running tool's output: as much as fits a few lines, scrolled to its end by the page. */
+.tool .output {
+	margin: 0.125rem 0 0;
+	max-height: 12rem;
+	overflow-y: auto;
+	font-family: ui-monospace, Menlo, Consolas, monospace;
+	font-size: 0.8125rem;
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+}
+
+.tool .output:empty {
+	display: none;
 }
 
 /* The Needs you the app opened at (its notification's tap). */

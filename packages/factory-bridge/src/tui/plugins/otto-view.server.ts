@@ -14,11 +14,12 @@ export default defineFacet((host) => {
 				answering: self.derive([view], ([v]) => v.answering),
 				answer: self.derive([view], ([v]) => v.answer),
 				needsYou: self.derive([view], ([v]) => v.needsYou),
+				runningTools: self.derive([view], ([v]) => v.runningTools),
 				reach: self.derive([view], ([v]) => v.reach),
 				say: ({ text, waitForAnswer }, ctx) => otto.say(text, waitForAnswer ?? false, ctx),
 			};
-			// A TUI bundle built before `needsYou` still binds: an added member needs no mapping.
+			// A TUI bundle built before `needsYou` or `runningTools` still binds: an added member needs no mapping.
 		},
-		{ accepts: { 1: {} } },
+		{ accepts: { 1: {}, 2: {} } },
 	);
 });
