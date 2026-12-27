@@ -46,6 +46,15 @@ describe("the deploy config", () => {
 		expect(config.vars?.OTTO_MODEL).toBe("anthropic/claude-sonnet-5-5");
 	});
 
+	it("leaves the Second opinion's model to its default, which follows OTTO_MODEL's provider, and documents it", () => {
+		expect(config.vars?.OTTO_SECOND_OPINION_MODEL).toBeUndefined();
+		for (const path of ["../wrangler.jsonc", "../.dev.vars.example"]) {
+			const text = readFileSync(new URL(path, import.meta.url), "utf8");
+			expect(text).toContain("OTTO_SECOND_OPINION_MODEL");
+			expect(text).toContain("anthropic/claude-opus-5-5 or openai/gpt-6.2-astra");
+		}
+	});
+
 	it("keeps the model providers' keys and API origins out of vars: the keys are secrets, named in a comment", () => {
 		for (const name of ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OTTO_ANTHROPIC_API_URL", "OTTO_OPENAI_API_URL"]) {
 			expect(config.vars?.[name]).toBeUndefined();

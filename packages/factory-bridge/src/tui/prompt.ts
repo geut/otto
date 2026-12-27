@@ -1,14 +1,31 @@
-import type { ScreenShow } from "./screen.ts";
+import type { ScreenLine, ScreenShow } from "./screen.ts";
 
 /**
  * The TUI's prompt. Enter says the line to Otto, except its own commands: `/q` quits, and `/show [id]` shows the open
  * Needs you items in full (one, or all) in place of the Conversation; while it shows, an empty Enter turns the page,
- * and any line said goes back to the Conversation.
+ * and any line said goes back to the Conversation. Otto's reply to an `/audit` line, which can be taller than the pane,
+ * shows in pages the same way once `onEntries` sees it.
  */
 export function createPrompt(say: (text: string) => Promise<unknown>, draw: () => void, exit: () => void) {
 	const failures: string[] = [];
 	const state: { input: string; failures: string[]; show?: ScreenShow } = { input: "", failures };
 	let pending = 0;
+	/** The `/audit` line whose reply opens when it comes, unless the owner says or shows something else first. */
+	let audit: { readonly text: string; readonly known: ReadonlySet<string> } | undefined;
+	let entries: readonly ScreenLine[] = [];
+
+	/** The Conversation's lines, as of now. */
+	function onEntries(now: readonly ScreenLine[]): void {
+		entries = now;
+		if (audit === undefined) return;
+		const { text, known } = audit;
+		// Otto writes the line and its reply together, so the reply is the next entry.
+		const at = now.findIndex((line) => line.who === "owner" && line.text === text && !known.has(line.id));
+		const reply = at < 0 ? undefined : now[at + 1];
+		if (reply?.who !== "otto") return;
+		audit = undefined;
+		state.show = { reply: reply.text, page: 0 };
+	}
 
 	function onInput(data: string): void {
 		if (data.startsWith("\x1b")) return;
@@ -26,6 +43,7 @@ export function createPrompt(say: (text: string) => Promise<unknown>, draw: () =
 				}
 				const show = /^\/show(?:\s+(\S+))?\s*$/.exec(text);
 				if (show !== null) {
+					audit = undefined;
 					state.show = show[1] === undefined ? { page: 0 } : { id: show[1], page: 0 };
 					continue;
 				}
@@ -34,6 +52,7 @@ export function createPrompt(say: (text: string) => Promise<unknown>, draw: () =
 					continue;
 				}
 				delete state.show;
+				audit = /^\/audit(\s|$)/.test(text) ? { text, known: new Set(entries.map(({ id }) => id)) } : undefined;
 				if (pending === 0) failures.length = 0;
 				pending++;
 				void say(text).then(
@@ -52,5 +71,5 @@ export function createPrompt(say: (text: string) => Promise<unknown>, draw: () =
 		draw();
 	}
 
-	return { state, onInput };
+	return { state, onInput, onEntries };
 }

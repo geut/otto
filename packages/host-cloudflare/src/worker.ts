@@ -1,6 +1,6 @@
 import { parseDailyBudget } from "@otto/core";
 import { accessConfig, authorize, withCaller } from "./access.ts";
-import { selectModel } from "./model.ts";
+import { selectModel, selectSecondOpinion } from "./model.ts";
 import type { Env } from "./object.ts";
 import { appResponse, route } from "./routes.ts";
 
@@ -8,12 +8,17 @@ export { OttoObject } from "./object.ts";
 
 /** Why the model settings can't be used, and what to set instead; undefined when they can. */
 function modelRefusal(env: Env): Response | undefined {
-	try {
-		selectModel(env);
-		return undefined;
-	} catch (error) {
-		return new Response(`OTTO_MODEL: ${error instanceof Error ? error.message : String(error)}\n`, { status: 500 });
+	for (const [setting, select] of [
+		["OTTO_MODEL", selectModel],
+		["OTTO_SECOND_OPINION_MODEL", selectSecondOpinion],
+	] as const) {
+		try {
+			select(env);
+		} catch (error) {
+			return new Response(`${setting}: ${error instanceof Error ? error.message : String(error)}\n`, { status: 500 });
+		}
 	}
+	return undefined;
 }
 
 export default {

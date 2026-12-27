@@ -497,6 +497,11 @@ export class Link {
 					this.#finished(requestId, { ok: false, failure: { kind: "refused", reason } });
 					return;
 				}
+				// Otto was told no directory for it, so it couldn't check what the command would touch there.
+				if (action === "command" && this.#projectHidden) {
+					this.#finished(requestId, { ok: false, failure: { kind: "refused", reason: PROJECT_HIDDEN } });
+					return;
+				}
 				this.#execute(entry);
 				return;
 			}

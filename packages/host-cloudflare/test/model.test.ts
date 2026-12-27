@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { selectedModels, selectModel } from "../src/model.ts";
+import { selectedModels, selectModel, selectSecondOpinion } from "../src/model.ts";
 
 const ANTHROPIC = "sk-ant-api-test-key";
 const OPENAI = "sk-proj-test-key";
@@ -24,8 +24,13 @@ function refusal(OTTO_MODEL: string): string {
 
 /** How asking the selected model ends, as the Harness asks it. */
 async function fail(env: Parameters<typeof selectModel>[0]) {
+	return failWith(selectModel, env);
+}
+
+/** The same, for the model `select` picks: Otto's or the Second opinion's. */
+async function failWith(select: typeof selectModel, env: Parameters<typeof selectModel>[0]) {
 	const models = await selectedModels(env);
-	const { provider, modelId } = selectModel(env).model;
+	const { provider, modelId } = select(env).model;
 	const model = models.getModel(provider, modelId);
 	if (model === undefined) throw new Error(`no model ${provider}/${modelId}`);
 	return models.completeSimple(model, { messages: [{ role: "user", content: "hello", timestamp: 0 }] });
@@ -223,5 +228,111 @@ describe("the model OTTO_MODEL selects", () => {
 		expect(() => selectModel({ OTTO_ANTHROPIC_API_URL: "http://example.com" })).toThrow(
 			/^OTTO_ANTHROPIC_API_URL must be https:\/\//,
 		);
+	});
+});
+
+describe("the Second opinion's model", () => {
+	/** Why `OTTO_SECOND_OPINION_MODEL` is refused, with both keys set: the message never shows one. */
+	const refusedFor = (OTTO_MODEL: string | undefined, OTTO_SECOND_OPINION_MODEL: string): string => {
+		try {
+			selectSecondOpinion({ ...both, OTTO_MODEL, OTTO_SECOND_OPINION_MODEL });
+		} catch (error) {
+			const { message } = error as Error;
+			for (const key of Object.values(both)) expect(message).not.toContain(key);
+			return message;
+		}
+		throw new Error(`${OTTO_SECOND_OPINION_MODEL} was not refused`);
+	};
+
+	it.each([
+		[undefined, "anthropic/claude-opus-5-5"],
+		["anthropic/claude-sonnet-5-5", "anthropic/claude-opus-5-5"],
+		["anthropic/claude-opus-5-5", "anthropic/claude-sonnet-5-5"],
+		["openai/gpt-6.2-sol", "openai/gpt-6.2-astra"],
+		["openai/gpt-6.2-astra", "openai/gpt-6.2-sol"],
+	])("by default, for an Otto on %s, is %s, with no second key", async (OTTO_MODEL, expected) => {
+		for (const unset of [undefined, "", " "]) {
+			const env = { ...both, OTTO_MODEL, OTTO_SECOND_OPINION_MODEL: unset };
+			const { model } = selectSecondOpinion(env);
+			expect(`${model.provider}/${model.modelId}`).toBe(expected);
+			expect(model).not.toEqual(selectModel(env).model);
+			const models = await selectedModels(env);
+			expect(models.getProviders().map(({ id }) => id)).toEqual([model.provider]);
+			expect(models.getModel(model.provider, model.modelId)?.id).toBe(model.modelId);
+		}
+	});
+
+	it.each([
+		["anthropic/claude-sonnet-5-5", "openai/gpt-6.2-sol"],
+		["openai/gpt-6.2-sol", "anthropic/claude-sonnet-5-5"],
+	])("with Otto on %s and the Second opinion on %s, sends each provider only its own key", async (own, other) => {
+		const env = { ...both, OTTO_MODEL: own, OTTO_SECOND_OPINION_MODEL: other };
+		for (const [select, name] of [
+			[selectModel, own],
+			[selectSecondOpinion, other],
+		] as const) {
+			const request = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementation(async () => Response.json({ error: { message: "no" } }, { status: 401 }));
+			await failWith(select, env);
+			expect(request).toHaveBeenCalledOnce();
+			const sent = new Request(...(request.mock.calls[0] as Parameters<typeof fetch>));
+			const openai = name.startsWith("openai/");
+			expect(new URL(sent.url).host).toBe(openai ? "api.openai.com" : "api.anthropic.com");
+			expect(sent.headers.get(openai ? "authorization" : "x-api-key")).toBe(openai ? `Bearer ${OPENAI}` : ANTHROPIC);
+			const all = JSON.stringify([...sent.headers]) + (await sent.text());
+			expect(all).not.toContain(openai ? ANTHROPIC : OPENAI);
+			vi.restoreAllMocks();
+		}
+	});
+
+	it("removes both keys from either provider's errors, also when one key begins with the other", async () => {
+		const keys = { ANTHROPIC_API_KEY: "sk-shared", OPENAI_API_KEY: "sk-shared-and-longer" };
+		const env = { ...keys, OTTO_SECOND_OPINION_MODEL: "openai/gpt-6.2-sol" };
+		vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+			Response.json(
+				{ type: "error", error: { type: "e", message: `${keys.OPENAI_API_KEY}, ${keys.ANTHROPIC_API_KEY}.` } },
+				{ status: 401 },
+			),
+		);
+		for (const select of [selectModel, selectSecondOpinion]) {
+			const failed = await failWith(select, env);
+			expect(failed.errorMessage).toContain("[redacted], [redacted].");
+			expect(JSON.stringify(failed)).not.toMatch(/sk-shared|longer/);
+		}
+	});
+
+	it("without its provider's key, still opens; asking it says which secret to set, and Otto's own key isn't used", async () => {
+		const env = { ANTHROPIC_API_KEY: ANTHROPIC, OTTO_SECOND_OPINION_MODEL: "openai/gpt-6.2-sol" };
+		expect(selectSecondOpinion(env).key).toBeUndefined();
+		const request = vi.spyOn(globalThis, "fetch");
+		const failed = await failWith(selectSecondOpinion, env);
+		expect(request).not.toHaveBeenCalled();
+		expect(failed.errorMessage).toContain("npx wrangler secret put OPENAI_API_KEY");
+	});
+
+	it.each([
+		[undefined, "anthropic/claude-sonnet-5-5", "anthropic/claude-opus-5-5"],
+		["anthropic/claude-opus-5-5", " anthropic/claude-opus-5-5 ", "anthropic/claude-sonnet-5-5"],
+		["openai/gpt-6.2-sol", "openai/gpt-6.2-sol", "openai/gpt-6.2-astra"],
+	])("with Otto on %s, refuses the same model (%s), and suggests %s", async (OTTO_MODEL, same, suggested) => {
+		const message = refusedFor(OTTO_MODEL, same);
+		expect(message).toContain("must differ from Otto's own");
+		expect(message).toContain(`such as ${suggested}; got "${same.trim()}"`);
+		await expect(selectedModels({ ...both, OTTO_MODEL, OTTO_SECOND_OPINION_MODEL: same })).rejects.toThrow(message);
+	});
+
+	it.each([
+		["opus", /provider\/model-id.*got "opus"/],
+		["openrouter/x", /anthropic or openai, such as openai\/gpt-6\.2-astra; got "openrouter\/x"/],
+		["openai/gpt-nope", /such as openai\/gpt-6\.2-astra; got "openai\/gpt-nope"/],
+		// Not a suggestion of Otto's own model.
+		["anthropic/claude-nope", /such as anthropic\/claude-opus-5-5; got "anthropic\/claude-nope"/],
+		[OPENAI, /got "\[redacted\]"/],
+		[`openai/${ANTHROPIC}`, /got "openai\/\[redacted\]"/],
+	])("refuses %s", async (value, reason) => {
+		const message = refusedFor(undefined, value);
+		expect(message).toMatch(reason);
+		await expect(selectedModels({ ...both, OTTO_SECOND_OPINION_MODEL: value })).rejects.toThrow(message);
 	});
 });

@@ -1,14 +1,14 @@
 // End to end for the laptop tools: a real workerd under `wrangler dev` hosts Otto (scripted model), and the real
 // `otto link`, started in a temp project, runs this machine's own pi-env daemon there. A Chord client says the owner's
 // lines and reads Otto's answers.
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHost, type Host, type Reference, webSocketLink } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { Conversation, type OttoPrincipal } from "@otto/core/conversation";
 import { type Browser, chromium } from "playwright";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFailed } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFailed, vi } from "vitest";
 import { screen } from "../../factory-bridge/src/tui/screen.ts";
 import { type BridgePrincipal, OttoView } from "../../factory-bridge/src/tui/v1.ts";
 import { FACTORY_TOKEN, type FakeFactory, startFakeFactory } from "../../factory-bridge/test/fake-factory.ts";
@@ -115,6 +115,32 @@ describe("Otto's laptop tools, through the bridge", () => {
 		expect(readFileSync(join(project, "made.txt"), "utf8")).toBe("by Otto");
 		await ask("edit notes.md: blue => green");
 		expect(readFileSync(join(project, "notes.md"), "utf8")).toBe("the plan is green\n");
+	});
+
+	it("refuses to write the factory's state database", async () => {
+		const db = join(project, ".factory/db/state.sqlite");
+		mkdirSync(join(project, ".factory/db"), { recursive: true });
+		writeFileSync(db, "state");
+		await ask("write .factory/db/state.sqlite: gone");
+		await ask("bash echo gone > .factory/db/state.sqlite");
+		const said = () => conversation.entries.value.map((entry) => entry.text).join("\n");
+		await vi.waitFor(() => {
+			expect(said()).toContain("write was refused by a hard limit");
+			expect(said()).toContain("bash was refused by a hard limit");
+		}, 15_000);
+		expect(readFileSync(db, "utf8")).toBe("state");
+	});
+
+	it("keeps the last Second opinion in /debug, however many calls a hard limit refuses after it", async () => {
+		const debug = async () => (await fetch(`http://127.0.0.1:${port}/debug`)).json();
+		await ask("write judged.txt: by Otto");
+		const before = await debug();
+		expect(before.lastVerdict).toMatchObject({ kind: "agreed" });
+		const newest = async () => Number(/^a(\d+): /m.exec(await ask("/audit"))?.[1]);
+		const judged = await newest();
+		expect(await ask("break the hard limit over and over")).toContain("write was refused by a hard limit");
+		expect((await newest()) - judged).toBeGreaterThan(50);
+		expect(await debug()).toMatchObject({ secondOpinions: before.secondOpinions, lastVerdict: before.lastVerdict });
 	});
 
 	it("runs a quick command in the project, without the bridge's secrets", async () => {

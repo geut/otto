@@ -25,6 +25,11 @@ import {
 } from "./webpush.ts";
 
 export const ECHO_MODEL: ModelRef = { provider: "faux", modelId: "faux-1" };
+/**
+ * The scripted Second opinion. It agrees with a call, unless the call's arguments or Otto's reason hold a marker:
+ * `[disagree]`, `[fail]` (a model error) or `[mumble]` (an answer with no verdict).
+ */
+export const SECOND_OPINION_MODEL: ModelRef = { provider: "faux", modelId: "second-opinion" };
 
 export type EchoModelOptions = {
 	/** Before answering (or calling a tool for) a line that starts with "slow", wait this long (to stop a run midway). */
@@ -38,6 +43,10 @@ export type EchoModelOptions = {
 	readonly calls?: { count: number };
 	/** Every request the model gets, in order: its transcript, system messages (the prompt's sections) included. */
 	readonly requests?: TranscriptContext[];
+	/** Every request the scripted Second opinion gets, in order; `calls` and `requests` don't hold them. */
+	readonly secondOpinions?: TranscriptContext[];
+	/** How long the scripted Second opinion takes, or a function of its prompt saying so; it answers at once by default. */
+	readonly secondOpinionMs?: number | ((prompt: string) => number);
 	/**
 	 * Stream each answer to a line at about this many tokens (a token is 4 characters) per second; at once by default.
 	 * An answer with a tool's result comes at once, however long the result, unless `paceResults`.
@@ -86,6 +95,36 @@ const textOf = (content: unknown) =>
 		? content
 		: ((content as Part[] | undefined) ?? []).map((part) => part.text ?? "").join("");
 
+/** The scripted Second opinion's answer to a call (see `SECOND_OPINION_MODEL`). */
+function secondOpinion(context: TranscriptContext) {
+	const asked = textOf(context.messages.findLast((message) => message.role === "user")?.content);
+	// Not the line Otto answers, which may quote an earlier call.
+	const call = asked
+		.split("\n")
+		.filter((line) => /^(?:Arguments|Otto's reason): /.test(line))
+		.join("\n");
+	if (call.includes("[fail]")) {
+		return fauxAssistantMessage("", { stopReason: "error", errorMessage: "scripted failure" });
+	}
+	if (call.includes("[mumble]")) return fauxAssistantMessage("Hard to say.");
+	return fauxAssistantMessage(
+		JSON.stringify(
+			call.includes("[disagree]")
+				? { verdict: "disagree", reasoning: "That goes too far." }
+				: { verdict: "agree", reasoning: "It does what was asked." },
+		),
+	);
+}
+
+/** `args`, with a `why` when `tool` requires one (a gated tool) and the script gives none, as a real model would. */
+function withWhy(context: TranscriptContext, tool: string, args: JsonObject): JsonObject {
+	const offered = context.messages
+		.flatMap((message) => (message.role === "system" ? (message.toolsAdded ?? []) : []))
+		.findLast(({ name }) => name === tool);
+	const { required } = (offered?.parameters ?? {}) as { required?: readonly string[] };
+	return required?.includes("why") && args.why === undefined ? { ...args, why: "The owner asked for it." } : args;
+}
+
 /** The first line of what the model is told about a judgment event: the ticket and the kind. */
 const JUDGMENT = /^A judgment event from the factory on ticket (\S+): (\w+)\./;
 
@@ -106,7 +145,17 @@ const RESUME_ANSWER = /^The owner's answer(?:, in their own words)?: (.*)$/m;
  * `option 2, "Wait"` or `"Ask the team first"`.
  */
 export function echoModels(options: EchoModelOptions = {}): Models {
-	const respond: FauxResponseFactory = async (context: TranscriptContext) => {
+	const respond: FauxResponseFactory = async (context: TranscriptContext, _options, _state, model) => {
+		if (model.id === SECOND_OPINION_MODEL.modelId) {
+			options.secondOpinions?.push(context);
+			const { secondOpinionMs } = options;
+			const ms =
+				typeof secondOpinionMs === "function"
+					? secondOpinionMs(textOf(context.messages.findLast((message) => message.role === "user")?.content))
+					: secondOpinionMs;
+			if (ms) await new Promise((resolve) => setTimeout(resolve, ms));
+			return secondOpinion(context);
+		}
 		if (options.calls) options.calls.count += 1;
 		options.requests?.push(context);
 		// A compaction's summary request (a long Conversation): a short summary, not an echo of the whole transcript,
@@ -135,7 +184,9 @@ export function echoModels(options: EchoModelOptions = {}): Models {
 				const next = walk[rounds - 1];
 				if (next !== undefined) {
 					const args = typeof next.args === "function" ? next.args(text, results) : (next.args ?? {});
-					return fauxAssistantMessage([fauxToolCall(next.tool, args)], { stopReason: "toolUse" });
+					return fauxAssistantMessage([fauxToolCall(next.tool, withWhy(context, next.tool, args))], {
+						stopReason: "toolUse",
+					});
 				}
 			}
 			const answer = (result: ToolResultSeen) =>
@@ -153,7 +204,7 @@ export function echoModels(options: EchoModelOptions = {}): Models {
 		const call = options.toolCalls?.find(({ line }) => line.test(text));
 		if (call !== undefined) {
 			const calls = [call, ...(call.also ?? [])].map(({ tool, args }) =>
-				fauxToolCall(tool, typeof args === "function" ? args(text) : (args ?? {})),
+				fauxToolCall(tool, withWhy(context, tool, typeof args === "function" ? args(text) : (args ?? {}))),
 			);
 			return fauxAssistantMessage(call.preamble === undefined ? calls : [fauxText(call.preamble), ...calls], {
 				stopReason: "toolUse",
@@ -172,14 +223,19 @@ export function echoModels(options: EchoModelOptions = {}): Models {
 		return fauxAssistantMessage(`heard ${JSON.stringify(text)} (line ${lines.length})`);
 	};
 	// One faux provider over two cores: the paced one answers lines, the instant one answers with tools' results.
-	const ids = { api: "faux-echo", provider: ECHO_MODEL.provider };
+	const ids = {
+		api: "faux-echo",
+		provider: ECHO_MODEL.provider,
+		models: [{ id: ECHO_MODEL.modelId }, { id: SECOND_OPINION_MODEL.modelId }],
+	};
 	const paced = createFauxCore(
 		options.tokensPerSecond ? { ...ids, tokensPerSecond: options.tokensPerSecond, tokenSize: { min: 1, max: 1 } } : ids,
 	);
 	const instant = createFauxCore(ids);
 	for (const core of [paced, instant]) core.setResponses(Array.from({ length: 10_000 }, () => respond));
-	const coreFor = (context: TranscriptContext) =>
-		context.messages.findLast((message) => message.role !== "system")?.role === "toolResult" && !options.paceResults
+	const coreFor = (context: TranscriptContext, model: { id: string }) =>
+		model.id === SECOND_OPINION_MODEL.modelId ||
+		(context.messages.findLast((message) => message.role !== "system")?.role === "toolResult" && !options.paceResults)
 			? instant
 			: paced;
 	const provider = createProvider({
@@ -187,8 +243,9 @@ export function echoModels(options: EchoModelOptions = {}): Models {
 		auth: { apiKey: { name: "Faux", resolve: async () => ({ auth: {} }) } },
 		models: paced.models,
 		api: {
-			stream: (model, context, streamOptions) => coreFor(context).stream(model, context, streamOptions),
-			streamSimple: (model, context, streamOptions) => coreFor(context).streamSimple(model, context, streamOptions),
+			stream: (model, context, streamOptions) => coreFor(context, model).stream(model, context, streamOptions),
+			streamSimple: (model, context, streamOptions) =>
+				coreFor(context, model).streamSimple(model, context, streamOptions),
 		},
 	});
 	const models = createModels();

@@ -15,6 +15,8 @@ import {
 } from "@earendil-works/pi-env";
 import { num, obj, opt, str } from "@earendil-works/pi-schema";
 import { literal } from "./conversation.ts";
+import type { Gate } from "./gate.ts";
+import { HardLimitBroken, NotStarted, type Touches } from "./hard-limits.ts";
 
 /** How long a `bash` command runs before it is stopped, unless the model asks for less or more; and the most it may. */
 export const BASH_DEFAULT_SECONDS = 30;
@@ -55,7 +57,7 @@ export type LaptopEnv = {
 	/** The environment as of now. */
 	env(): ExecutionEnv;
 	/** Run one tool call on the laptop, on the environment as of when the port let it start. */
-	call<T>(run: (env: ExecutionEnv) => Promise<T>, signal?: AbortSignal): Promise<T>;
+	call<T>(run: (env: RemoteExecutionEnv) => Promise<T>, signal?: AbortSignal): Promise<T>;
 	/** Whether Otto has work now. Without any, the daemon is stopped `idleMs` later, unless work starts again. */
 	working(active: boolean): void;
 	/** Stop the daemon, for good. */
@@ -165,14 +167,42 @@ const visible = (chunk: string) =>
 	// biome-ignore lint/suspicious/noControlCharactersInRegex: matching control characters is the point.
 	chunk.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, literal);
 
-/** The laptop tools, each call through `laptop` (`LaptopEnv.call`). */
-export function laptopExtension(laptop: Pick<LaptopEnv, "call">) {
-	/** `tool`, started when the port lets it, on the environment as of then: the one the Harness made may be stale. */
-	const onLaptop = <P extends object, D extends JsonValue>(tool: ToolRegistration<P, D>): ToolRegistration<P, D> => ({
+/**
+ * The laptop tools, each call through `laptop` (`LaptopEnv.call`). Those that write go through `gate` first, so a call the
+ * port would hold is judged before it waits.
+ */
+export function laptopExtension(laptop: Pick<LaptopEnv, "call">, gate: Gate) {
+	type Args<P extends object, D extends JsonValue> = Parameters<ToolRegistration<P, D>["execute"]>[0];
+	/**
+	 * `tool`, started when the port lets it, on the environment as of then: the one the Harness made may be stale. The
+	 * hard limits on what it `touches` are checked again as it starts. Such a call throws `NotStarted` when the laptop
+	 * can't be reached: nothing was sent there.
+	 */
+	const onLaptop = <P extends object, D extends JsonValue>(
+		tool: ToolRegistration<P, D>,
+		touches?: (args: Args<P, D>) => Touches,
+	): ToolRegistration<P, D> => ({
 		...tool,
 		execute: (args, api, context) =>
-			laptop.call((env) => tool.execute(args, { ...api, env }, context), context.abortSignal),
+			laptop.call(async (env) => {
+				if (touches !== undefined) {
+					// Before the limits, so they are as of the call's start however long the daemon takes to start.
+					await env.connection.info(context.abortSignal).catch((error: unknown) => {
+						context.abortSignal?.throwIfAborted();
+						throw new NotStarted(error instanceof Error ? error.message : String(error), { cause: error });
+					});
+				}
+				const limit = touches === undefined ? undefined : await gate.limit(touches(args), env.cwd);
+				if (limit !== undefined) throw new HardLimitBroken(limit);
+				context.abortSignal?.throwIfAborted();
+				return tool.execute(args, { ...api, env }, context);
+			}, context.abortSignal),
 	});
+	/** `tool` through the gate, and then on the laptop. */
+	const gated = <P extends object, D extends JsonValue>(
+		tool: ToolRegistration<P, D>,
+		touches: (args: Args<P, D>) => Touches,
+	) => gate(onLaptop(tool, touches), touches);
 	const piBash = createBashTool();
 	const bash = defineTool({
 		...piBash,
@@ -184,10 +214,11 @@ export function laptopExtension(laptop: Pick<LaptopEnv, "call">) {
 		parameters: BashParameters,
 		execute: async ({ command, timeout = BASH_DEFAULT_SECONDS }, api, context) => {
 			if (timeout > BASH_MAX_SECONDS) {
-				throw new Error(
+				throw new NotStarted(
 					`bash runs a command for at most ${BASH_MAX_SECONDS} seconds, so this one didn't run. Use laptop_run for longer work.`,
 				);
 			}
+			if (!(timeout > 0)) throw new NotStarted("bash needs a timeout above 0 seconds, so this one didn't run.");
 			const output: typeof api.output = (chunk, skipped) =>
 				api.output(typeof chunk === "string" ? visible(chunk) : chunk, skipped);
 			const result = await piBash.execute({ command, timeout }, { ...api, output }, context);
@@ -222,9 +253,9 @@ export function laptopExtension(laptop: Pick<LaptopEnv, "call">) {
 		name: "laptop",
 		tools: [
 			onLaptop(createReadTool()),
-			onLaptop(createWriteTool()),
-			onLaptop(createEditTool()),
-			onLaptop(bash),
+			gated(createWriteTool(), ({ path }) => ({ path })),
+			gated(createEditTool(), ({ path }) => ({ path })),
+			gated(bash, ({ command }) => ({ command })),
 			onLaptop(listFiles),
 		],
 	});

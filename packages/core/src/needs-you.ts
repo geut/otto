@@ -18,6 +18,7 @@ import {
 	type Tx,
 } from "@earendil-works/pi-durable";
 import { arr, obj, opt, str } from "@earendil-works/pi-schema";
+import { noteOnAsked } from "./audit.ts";
 import { needsYouUrl } from "./conversation.ts";
 import { type PushMessage, pushToOwner } from "./push.ts";
 
@@ -49,6 +50,8 @@ type Record = NeedsYouItem & {
 	pending?: boolean;
 	/** Whether the budget was checked once the run the answer resumed was answered (see `uncheckedResumes`). */
 	checked?: boolean;
+	/** The audit record of the gated call it was raised for, which gets the answer too. */
+	audit?: string;
 };
 
 export type NeedsYouValue = { items: Record[] };
@@ -174,7 +177,11 @@ export const needsYouPush = (item: Pick<NeedsYouItem, "id" | "decision">): PushM
 /** Where a Needs you is admitted: the Conversation it belongs to (a `Conversation`, or a task's or tool's handle). */
 type Admitter = { readonly id: ConversationId; admit(tx: Tx, draft: SubmissionDraft): Promise<SubmissionId> };
 
-export type RaiseNeedsYou = Pick<NeedsYouItem, "id" | "decision" | "options" | "reasoning"> & { askedAt: number };
+export type RaiseNeedsYou = Pick<NeedsYouItem, "id" | "decision" | "options" | "reasoning"> & {
+	askedAt: number;
+	/** The audit record (`audit.ts`) of the gated call it is raised for: the commit that records the answer notes it there. */
+	audit?: string;
+};
 
 /**
  * Raise a Needs you in `tx`: its record, its line in the Conversation, its waiter, and a push to the owner's phones
@@ -184,7 +191,7 @@ export type RaiseNeedsYou = Pick<NeedsYouItem, "id" | "decision" | "options" | "
  * tag, replacing the first notification while it is still shown; one the owner already tapped or dismissed shows
  * again. The service worker can't drop it: every push must show a notification, or Safari revokes the subscription.
  * It admits, so it must come before the commit's own table writes, once per commit.
- * Any caller can raise one, not only the model's `ask_owner` (the Second opinion, #12, will).
+ * Any caller can raise one, not only the model's `ask_owner` (the gate on Otto's writes does, see `gate.ts`).
  */
 export async function raiseNeedsYou(tx: Tx, conversation: Admitter, ask: RaiseNeedsYou): Promise<NeedsYouItem> {
 	const doc = (await tx.doc(NeedsYou)) as NeedsYouValue;
@@ -211,6 +218,7 @@ export async function raiseNeedsYou(tx: Tx, conversation: Admitter, ask: RaiseNe
 		taskId,
 		conversationId: conversation.id,
 		status: "open",
+		...(ask.audit === undefined ? {} : { audit: ask.audit }),
 	};
 	doc.items.push(record);
 	return itemOf(record);
@@ -266,6 +274,12 @@ export function checkAnswer(
 	return { record, item, read };
 }
 
+/** Record the owner's answer on its Needs you, and on the audit record of the gated call it was raised for. */
+async function recordAnswer(tx: Tx, record: Record, answer: NeedsYouAnswer): Promise<void> {
+	record.answer = { ...answer };
+	if (record.audit !== undefined) await noteOnAsked(tx, record.audit, { answer: { ...answer } });
+}
+
 /**
  * Answer the open Needs you `id` in `tx`: deliver the answer to its waiter and record it. It delivers a signal, so it
  * must come before the commit's own table writes. The host's wake-up must be armed before the commit: the waiter wakes.
@@ -282,14 +296,14 @@ export async function answerNeedsYou(tx: Tx, id: string, answer: string): Promis
 	if (delivered === "not_found" || delivered === "invalid") return { result: "not_found" };
 	record.status = "answered";
 	// Recorded only when this answer is the one the waiter takes.
-	if (delivered === "delivered") record.answer = "option" in read ? { option: read.option, text: read.text } : read;
+	if (delivered === "delivered") await recordAnswer(tx, record, read);
 	return delivered === "delivered" ? { result: "answered", item, answer: read } : { result: "already_answered", item };
 }
 
 /**
  * Take `answer` to the Needs you `id` in `tx` without delivering it: it is recorded as the answer, and marked pending
  * until `deliverAnswer` hands it to the waiter in a commit of its own. It reads the waiter (a waiter aborted meanwhile
- * makes it `already_answered`), so it comes before the commit's table writes; it writes only the document. An owner
+ * makes it `already_answered`), so it comes before the commit's table writes; it writes only documents. An owner
  * command takes the answer in the commit that writes its reply, so the reply shows before the work it resumes.
  */
 export async function takeAnswer(tx: Tx, id: string, answer: string): Promise<AnswerResult> {
@@ -302,7 +316,7 @@ export async function takeAnswer(tx: Tx, id: string, answer: string): Promise<An
 	const status = waiter.state.status;
 	if (status === "terminal" || status === "completing") return { result: "already_answered", item };
 	record.status = "answered";
-	record.answer = "option" in read ? { option: read.option, text: read.text } : { text: read.text };
+	await recordAnswer(tx, record, read);
 	record.pending = true;
 	return { result: "answered", item, answer: read };
 }

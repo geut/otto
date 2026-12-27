@@ -36,6 +36,7 @@ import {
 	echoModels,
 	memoryToolCalls,
 	type ScriptedNextCall,
+	SECOND_OPINION_MODEL,
 	testSubscriber,
 } from "../src/testing.ts";
 
@@ -181,6 +182,7 @@ async function openOtto(options: Partial<OttoOptions> = {}, requests: Transcript
 			],
 		}),
 		model: ECHO_MODEL,
+		secondOpinion: SECOND_OPINION_MODEL,
 		wakeHost: async (wake) => void wakes.push(wake),
 		now: () => clock.now,
 		...options,
@@ -978,6 +980,7 @@ describe("the Digest's proposal", () => {
 					return true;
 				},
 				settled: async () => {},
+				cwd: () => "/project",
 			},
 			models: echoModels({
 				requests,
