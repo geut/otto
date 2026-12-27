@@ -9,11 +9,14 @@
 // "start <owner/repo#n>", and `laptop_run` for "run <command>" ("run within <n> min: <command>" sets its deadline).
 // The laptop tools: `read` for "read <path>", `list_files` for "list <path>", `write` for "write <path>: <content>",
 // `edit` for "edit <path>: <old> => <new>", and `bash` for "bash <command>" ("bash for <n> s: <command>" sets its timeout).
+// With the scripted model the Second opinion is scripted too, whatever OTTO_SECOND_OPINION_MODEL says: it agrees with a
+// write unless its arguments hold "[disagree]" (see SECOND_OPINION_MODEL). When the owner answers such a `write`'s Needs
+// you with "go ahead", the scripted model makes that same write again.
 // Memory recall and writes use the shared scripted memoryToolCalls.
-import type { Models, TranscriptContext } from "@earendil-works/pi-ai";
+import type { Models, MutableModels, TranscriptContext } from "@earendil-works/pi-ai";
 import type { JsonObject } from "@earendil-works/pi-durable";
-import { type Otto, parseModelRef } from "@otto/core";
-import { ECHO_MODEL, echoModels, memoryToolCalls } from "@otto/core/testing";
+import { type AuditVerdict, type ModelRef, type Otto, parseModelRef } from "@otto/core";
+import { ECHO_MODEL, echoModels, memoryToolCalls, SECOND_OPINION_MODEL } from "@otto/core/testing";
 import { authorize, withCaller } from "../src/access.ts";
 import { alarmTime, digestDue, resetDue } from "../src/expiry.ts";
 import { CHORD, type Env, OttoObject } from "../src/object.ts";
@@ -21,6 +24,9 @@ import worker from "../src/worker.ts";
 
 const FETCHES = "test:fetches";
 const MODEL_CALLS = "test:model-calls";
+const SECOND_OPINIONS = "test:second-opinions";
+/** The verdicts that come from asking for a Second opinion, not from a hard limit or the owner. */
+const OPINIONS: ReadonlySet<string> = new Set(["agreed", "disagreed", "unavailable"]);
 
 /** Keeps only the first request the model gets: what its context held when this instance first called it. */
 class FirstRequest extends Array<TranscriptContext> {
@@ -44,9 +50,15 @@ const HARNESS_CLOCK_OFFSET = "test:harness-clock-offset";
 const HOLD_LAPTOP = "test:hold-laptop";
 const DELAY_RESULTS = "test:delay-results";
 const DELAYED = Symbol("delayed results");
+/** More than the audit records read at once for `/debug`'s `lastVerdict`. */
+const LIMIT_BREAKS = 55;
+const stateWrite = { tool: "write", args: { path: ".factory/db/state.sqlite", content: "gone" } };
 const EDIT_LINE = /^edit (\S+): (.+) => (.+)$/s;
 const WRITE_LINE = /^write (\S+): (.+)$/s;
 const BASH_LINE = /^bash (?:for (\d+) s: )?(.+)$/s;
+/** What Otto is told once the owner says go ahead with a `write` the gate sent them, with its decision. */
+const GO_AHEAD_LINE =
+	/^The owner answered Needs you \S+\.\n.*^Decision: ("Let Otto run write with [^\n]*")$.*^The owner's answer: option 1, /ms;
 const RUN_LINE = /^run (?:within (\d+) min: )?(.+)$/s;
 
 export class TestOtto extends OttoObject {
@@ -70,8 +82,44 @@ export class TestOtto extends OttoObject {
 	/** The model's first request since this instance started. */
 	readonly #firstRequest = new FirstRequest();
 
+	/** The scripted Second opinion, beside the scripted model. */
+	protected override secondOpinion(): ModelRef {
+		const scripted = parseModelRef(this.env.OTTO_MODEL).provider === ECHO_MODEL.provider;
+		return scripted ? SECOND_OPINION_MODEL : super.secondOpinion();
+	}
+
+	/** The scripted or the real models, with each request to the Second opinion's counted in storage, as `#modelCalls` is. */
 	protected override async models(): Promise<Models> {
-		if (parseModelRef(this.env.OTTO_MODEL).provider !== ECHO_MODEL.provider) return super.models();
+		const scripted = parseModelRef(this.env.OTTO_MODEL).provider === ECHO_MODEL.provider;
+		const models = (scripted ? this.#scriptedModels() : await super.models()) as MutableModels;
+		const { provider: id, modelId } = this.secondOpinion();
+		const provider = models.getProvider(id);
+		if (provider === undefined) throw new Error(`no provider ${id}`);
+		const { kv } = this.ctx.storage;
+		models.setProvider({
+			...provider,
+			// How the gate asks. A request without its key never gets here.
+			streamSimple: (model, context, options) => {
+				if (model.id === modelId) kv.put(SECOND_OPINIONS, (kv.get<number>(SECOND_OPINIONS) ?? 0) + 1);
+				return provider.streamSimple(model, context, options);
+			},
+		});
+		return models;
+	}
+
+	/** The last verdict of a Second opinion, however many calls were refused or let through without one since. */
+	async #lastVerdict(): Promise<AuditVerdict | null> {
+		let before: string | undefined;
+		for (;;) {
+			const records = await this.otto.auditRecords({ limit: 50, ...(before === undefined ? {} : { before }) });
+			const found = records.find(({ verdict }) => OPINIONS.has(verdict.kind));
+			if (found !== undefined) return found.verdict;
+			before = records.at(-1)?.id;
+			if (before === undefined) return null;
+		}
+	}
+
+	#scriptedModels(): Models {
 		return echoModels({
 			slowMs: 4_000,
 			tokensPerSecond: 10,
@@ -164,6 +212,20 @@ export class TestOtto extends OttoObject {
 						const [, path = "", content = ""] = WRITE_LINE.exec(line) ?? [];
 						return { path, content };
 					},
+				},
+				{
+					line: GO_AHEAD_LINE,
+					tool: "write",
+					args: (line) => {
+						const decision = JSON.parse(GO_AHEAD_LINE.exec(line)?.[1] ?? '""') as string;
+						return JSON.parse(decision.slice("Let Otto run write with ".length, -"?".length));
+					},
+				},
+				{
+					// LIMIT_BREAKS writes, each refused by a hard limit; one per turn, as only the first turn is paced.
+					line: /^break the hard limit over and over$/,
+					...stateWrite,
+					next: Array.from({ length: LIMIT_BREAKS - 1 }, () => stateWrite),
 				},
 				{
 					line: EDIT_LINE,
@@ -350,6 +412,10 @@ export class TestOtto extends OttoObject {
 			bridges: this.ctx.getWebSockets("bridge").length,
 			/** How many times the model has started answering, across hibernation and restarts. */
 			modelCalls: this.#modelCalls.count,
+			/** How many requests the Second opinion, scripted or real, has had, across hibernation and restarts. */
+			secondOpinions: this.ctx.storage.kv.get<number>(SECOND_OPINIONS) ?? 0,
+			/** The last verdict of a Second opinion, scripted or real; null before one. */
+			lastVerdict: await this.#lastVerdict(),
 			/** The transcript of the model's first request since this instance started (empty before it): what it saw. */
 			firstModelTranscript: transcriptOf(this.#firstRequest[0]),
 			/** How many requests have reached the object's `fetch`. */
@@ -418,6 +484,9 @@ export default {
 		// The deployed Worker refuses the scripted model. Its check gets the default model instead; the object
 		// reads its own env, so it still answers with the scripted one.
 		const scripted = env.OTTO_MODEL === `${ECHO_MODEL.provider}/${ECHO_MODEL.modelId}`;
-		return worker.fetch(request, scripted ? { ...env, OTTO_MODEL: undefined } : env);
+		return worker.fetch(
+			request,
+			scripted ? { ...env, OTTO_MODEL: undefined, OTTO_SECOND_OPINION_MODEL: undefined } : env,
+		);
 	},
 } satisfies ExportedHandler<Env>;

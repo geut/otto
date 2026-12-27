@@ -7,6 +7,7 @@ import {
 	defineDoc,
 	defineExtension,
 	defineSignal,
+	defineTask,
 	defineTool,
 	type JsonObject,
 	type TaskId,
@@ -14,6 +15,7 @@ import {
 	type Tx,
 } from "@earendil-works/pi-durable";
 import { compile, int, obj, opt, str } from "@earendil-works/pi-schema";
+import type { Gate } from "./gate.ts";
 import {
 	type AckOutcome,
 	type CancelMessage,
@@ -52,10 +54,20 @@ export interface BridgeRuns {
 	 * whether a request was sent once the welcome has settled that, never in between.
 	 */
 	settled(): Promise<void>;
+	/**
+	 * The directory the bridge a run goes to now runs commands in; undefined with none linked, and until it has said so
+	 * (after its welcome). A command waits for it: the hard limits are checked against it.
+	 */
+	cwd(): string | undefined;
 }
 
 /** The port of an Otto with no bridge: nothing is ever sent, so every call says at its deadline that it did not run. */
-export const NO_RUNS: BridgeRuns = { linked: () => false, send: () => false, settled: async () => {} };
+export const NO_RUNS: BridgeRuns = {
+	linked: () => false,
+	send: () => false,
+	settled: async () => {},
+	cwd: () => undefined,
+};
 
 /** One request a parked call waits on. */
 export type PendingRun = {
@@ -142,11 +154,21 @@ export const runMessage = ({ requestId, action, params, deadline }: PendingRun):
 const STALE_MS = 24 * 60 * MINUTE;
 
 /**
- * What a newly welcomed bridge gets: the `cancel` of every request withdrawn lately (kept: a socket that drops before
+ * Which pending requests go out: a command waits until its bridge has said where it runs (`BridgeRuns.cwd`). `cancels`:
+ * none, only the cancels of those withdrawn.
+ */
+export type Resends = "all" | "actions" | "commands" | "cancels";
+
+/**
+ * What a newly welcomed bridge gets (`commands`: what it gets once it has said where it runs, without the cancels): the `cancel` of every request withdrawn lately (kept: a socket that drops before
  * it is handed over loses nothing), then every pending request whose deadline hasn't passed (at `now`), oldest first,
  * each marked sent. The bridge runs each request ID once.
  */
-export async function takeResends(tx: Tx, now: number): Promise<Array<RunMessage | CancelMessage>> {
+export async function takeResends(
+	tx: Tx,
+	now: number,
+	which: Resends = "all",
+): Promise<Array<RunMessage | CancelMessage>> {
 	const doc = (await tx.doc(Parked)) as ParkedValue;
 	if (doc.requests.some((request) => request.deadline + STALE_MS < now)) {
 		doc.requests = doc.requests.filter((request) => request.deadline + STALE_MS >= now);
@@ -155,8 +177,13 @@ export async function takeResends(tx: Tx, now: number): Promise<Array<RunMessage
 	if (withdrawn.some((request) => request.until < now)) {
 		doc.withdrawn = withdrawn.filter((request) => request.until >= now);
 	}
-	const cancels: CancelMessage[] = (doc.withdrawn ?? []).map(({ requestId }) => ({ type: "cancel", requestId }));
-	const due = doc.requests.filter((request) => request.deadline > now);
+	const cancels: CancelMessage[] = (which === "commands" ? [] : (doc.withdrawn ?? [])).map(({ requestId }) => ({
+		type: "cancel",
+		requestId,
+	}));
+	const goes = (action: RunAction) =>
+		which === "all" || (which !== "cancels" && (action === "command") === (which === "commands"));
+	const due = doc.requests.filter(({ deadline, action }) => deadline > now && goes(action));
 	for (const request of due) claim(request);
 	return [...cancels, ...due.map(runMessage)];
 }
@@ -172,6 +199,61 @@ export async function retractResends(tx: Tx, requestIds: readonly string[]): Pro
 		if (request !== undefined) retract(request);
 	}
 }
+
+/** Whether the pending request `requestId` was handed over before the handoff that claims it now. */
+export async function sentBefore(tx: Tx, requestId: string): Promise<boolean> {
+	const { requests } = (await tx.doc(Parked)) as ParkedValue;
+	return (requests.find((request) => request.requestId === requestId)?.claims ?? 1) > 1;
+}
+
+type ReleaseInput = { requestIds: string[]; reason: string };
+
+/**
+ * The task that ends the parked calls waiting on `requestIds`, as the run they are in ends for `reason`: each wakes, and
+ * answers that its outcome is unknown, or that it did not run when it was never sent. The bridge gets their `cancel`,
+ * now, after each welcome, and when a host starts on a bridge welcomed before (`BridgeLink.resume`). A task, so a process that stops meanwhile releases them on the next start; one released
+ * already isn't found again. One commit each: a signal reads tables, so it can't follow another's writes.
+ */
+export const releaseTask = (runs: BridgeRuns) =>
+	defineTask<ReleaseInput, { phase: "release" }, null>({
+		name: "otto.release-parked",
+		version: 1,
+		initial: () => ({ phase: "release" }),
+		phases: {
+			release: async (task, runtime, context) => {
+				const { requestIds, reason } = task.input;
+				for (const requestId of requestIds) {
+					// After a welcome's handoff in flight, which may retract its claim, or still send it.
+					await runs.settled();
+					let released = false;
+					await runtime.commit(async (tx) => {
+						const doc = (await tx.doc(Parked)) as ParkedValue;
+						const index = doc.requests.findIndex((request) => request.requestId === requestId);
+						const request = doc.requests[index];
+						// Its result came meanwhile, or its deadline has: it wakes by itself.
+						if (request === undefined || request.deadline <= runtime.now()) return undefined;
+						const { taskId, sent } = request;
+						const failure = sent
+							? { kind: "interrupted" as const, detail: reason }
+							: { kind: "refused" as const, reason };
+						await tx.signal(taskId as TaskId, RunDone, RESULT_KEY, { ok: false, failure });
+						doc.requests.splice(index, 1);
+						doc.withdrawn = [...(doc.withdrawn ?? []), { requestId, sent, until: runtime.now() + STALE_MS }].slice(
+							-MAX_WITHDRAWN,
+						);
+						released = true;
+						return undefined;
+					}, context);
+					if (!released) continue;
+					await runs.settled();
+					runs.send({ type: "cancel", requestId });
+				}
+				await runtime.commit(() => ({ status: "terminal", outcome: { status: "completed", result: null } }), context);
+			},
+		},
+		abort: (_task, runtime, context) =>
+			runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context),
+	});
 
 /** Whether a parked call waits on `requestId` and its deadline hasn't passed (at `now`). */
 export async function isPending(tx: Tx, requestId: string, now: number): Promise<boolean> {
@@ -286,9 +368,32 @@ const text = (value: string, isError: boolean, details: JsonObject): Result => (
 	details,
 });
 
+/** The answer of a call the bridge may have run, and the outcome its audit record gets (see `gate.ts`). */
+const interrupted = (detail: string | undefined, details: JsonObject): Result =>
+	text(runFailureText({ kind: "interrupted", ...(detail === undefined ? {} : { detail }) }), true, {
+		...details,
+		outcome: { kind: "unknown", reason: detail ?? "The bridge lost it midway." },
+	});
+
+/** The answer of a call whose deadline passed, and the outcome its audit record gets. */
+const pastDeadline = (sent: boolean, waitMs: number, details: JsonObject): Result =>
+	text(deadlineText(sent, waitMs), true, {
+		...details,
+		outcome: sent
+			? { kind: "unknown", reason: "It was sent, and no result came back before its deadline." }
+			: { kind: "not_run" },
+	});
+
 /** A run's result as the tool's answer to the model, labelled as data. */
 function resultText(action: RunAction, result: RunResult, details: JsonObject): Result {
-	if (!result.ok) return text(runFailureText(result.failure), true, details);
+	if (!result.ok) {
+		const { failure } = result;
+		if (failure.kind === "refused") {
+			return text(runFailureText(failure), true, { ...details, outcome: { kind: "refused", reason: failure.reason } });
+		}
+		if (failure.kind === "interrupted") return interrupted(failure.detail, details);
+		return text(runFailureText(failure), true, details);
+	}
 	if (action === "command") {
 		if (!commandOutput.check(result.data))
 			return text("The bridge's result wasn't in the expected shape.", true, details);
@@ -325,6 +430,10 @@ async function park(
 	waitMs: number,
 	api: ToolExecutionApi<JsonObject, Checkpoint>,
 	context: Parameters<ToolExecutionApi["commit"]>[1],
+	/** Why the call may not run any more (its run has ended), read in the commit that records its request. */
+	ended: (tx: Tx) => Promise<string | undefined>,
+	/** For a command: the hard limit it would break when run in `cwd`. */
+	limit?: (cwd: string | undefined) => Promise<string | undefined>,
 ): Promise<
 	Result | { kind: "sleep"; signals: [ReturnType<typeof RunDone.key>]; until: number; checkpoint: Checkpoint }
 > {
@@ -337,30 +446,62 @@ async function park(
 	}
 	if (state?.kind === "expired") {
 		const sent = await withdraw(runs, requestId, api, context);
-		return text(deadlineText(sent, waitMs), true, details);
+		return pastDeadline(sent, waitMs, details);
 	}
 	const deadline = await api.memo("parked.deadline", api.now() + waitMs, context);
 	const expired = async (skipped = false) =>
-		text(deadlineText(await withdraw(runs, requestId, api, context, skipped), waitMs), true, details);
+		pastDeadline(await withdraw(runs, requestId, api, context, skipped), waitMs, details);
 	// A rerun past the deadline (the process stopped before the park was stored): nothing more goes out.
 	if (api.now() >= deadline) return expired();
-	const linked = await api.commit(async (tx) => {
+	// Checked again at the handoff, where the bridge runs it: a ticket's run may have gone live since the call was judged.
+	let cwd: string | undefined;
+	let broken: string | undefined;
+	do {
+		cwd = runs.cwd();
+		broken = await limit?.(cwd);
+	} while (broken === undefined && runs.cwd() !== cwd);
+	// A command goes only to a bridge that runs it where it was checked. Else it goes out once a bridge has said where.
+	const ready = () => limit === undefined || (cwd !== undefined && runs.cwd() === cwd);
+	if (broken !== undefined) {
+		// Known already: an earlier run of this call may have sent it before the process stopped.
+		const known = await api.commit(
+			async (tx) => ((await tx.doc(Parked)) as ParkedValue).requests.some((known) => known.requestId === requestId),
+			context,
+		);
+		const sent = known && (await withdraw(runs, requestId, api, context));
+		return sent
+			? interrupted(broken, details)
+			: text(`It was refused by a hard limit, so it did not run: ${broken}`, true, {
+					...details,
+					outcome: { kind: "refused", reason: broken },
+				});
+	}
+	const handoff = await api.commit(async (tx) => {
 		const doc = (await tx.doc(Parked)) as ParkedValue;
 		// Claimed before it is handed to a socket. A new request is claimed before it is pushed: the document keeps a
 		// copy of what is pushed.
-		const linked = runs.linked();
 		const known = doc.requests.find((request) => request.requestId === requestId);
+		const over = known === undefined ? await ended(tx) : undefined;
+		if (over !== undefined) return { over };
+		const linked = runs.linked() && ready();
 		const request = known ?? { requestId, taskId: api.taskId, action, params, deadline, sent: false, claims: 0 };
 		if (linked) claim(request);
 		if (known === undefined) doc.requests.push(request);
-		return linked;
+		return { linked };
 	}, context);
+	if (handoff.over !== undefined) {
+		return text(`It did not run: ${handoff.over}`, true, {
+			...details,
+			outcome: { kind: "refused", reason: handoff.over },
+		});
+	}
+	const { linked } = handoff;
 	// The deadline again, at the handoff: it may have passed while the request was being stored. Then nothing goes out,
 	// and this handoff's claim is retracted: the answer says it did not run unless an earlier handoff may have sent it.
 	if (api.now() >= deadline) return expired(linked);
 	// No socket took it (it closed since the commit): this handoff's claim is retracted, so the answer at the deadline says
 	// it did not run unless another handoff may have sent it. The next welcome sends it.
-	if (linked && !runs.send({ type: "run", requestId, action, params, deadline })) {
+	if (linked && !(ready() && runs.send({ type: "run", requestId, action, params, deadline }))) {
 		await api.commit((tx) => retractResends(tx, [requestId]), context);
 	}
 	return { kind: "sleep", signals: [RunDone.key(RESULT_KEY)], until: deadline, checkpoint: { requestId } };
@@ -412,11 +553,12 @@ const RunParameters = obj({
 	),
 });
 
-/** The parked tools' names. Every one acts on the factory or the laptop: the write tools a gate (#12) wraps. */
+/** The parked tools' names. Every one acts on the factory or the laptop: write tools, so each is gated. */
 export const PARKED_TOOLS = ["factory_reply", "factory_retry", "factory_start", "laptop_run"] as const;
 
-/** The parked tools, sending through `runs`. */
-export function parkedExtension(runs: BridgeRuns) {
+/** The parked tools, sending through `runs` what `gate` lets through. */
+export function parkedExtension(runs: BridgeRuns, gate: Gate) {
+	const ended = (api: ToolExecutionApi<JsonObject, Checkpoint>) => (tx: Tx) => gate.runEnded(tx, api.conversationId);
 	const factoryReply = defineTool<typeof ReplyParameters, JsonObject, Checkpoint>({
 		name: "factory_reply",
 		description:
@@ -433,6 +575,7 @@ export function parkedExtension(runs: BridgeRuns) {
 				ACTION_DEADLINE_MS.factory_reply,
 				api,
 				context,
+				ended(api),
 			),
 		cancel: (_args, api, context) => stop(runs, api, context),
 	});
@@ -444,7 +587,7 @@ export function parkedExtension(runs: BridgeRuns) {
 		parameters: RetryParameters,
 		replay: "safe",
 		execute: (args, api, context) =>
-			park(runs, "factory_retry", { ticket: args.ticket }, ACTION_DEADLINE_MS.factory_retry, api, context),
+			park(runs, "factory_retry", { ticket: args.ticket }, ACTION_DEADLINE_MS.factory_retry, api, context, ended(api)),
 		cancel: (_args, api, context) => stop(runs, api, context),
 	});
 	const factoryStart = defineTool<typeof StartParameters, JsonObject, Checkpoint>({
@@ -455,7 +598,7 @@ export function parkedExtension(runs: BridgeRuns) {
 		parameters: StartParameters,
 		replay: "safe",
 		execute: (args, api, context) =>
-			park(runs, "factory_start", { ref: args.ref }, ACTION_DEADLINE_MS.factory_start, api, context),
+			park(runs, "factory_start", { ref: args.ref }, ACTION_DEADLINE_MS.factory_start, api, context, ended(api)),
 		cancel: (_args, api, context) => stop(runs, api, context),
 	});
 	const laptopRun = defineTool<typeof RunParameters, JsonObject, Checkpoint>({
@@ -476,8 +619,18 @@ export function parkedExtension(runs: BridgeRuns) {
 				(args.deadline_minutes ?? LAPTOP_RUN_DEFAULT_MINUTES) * MINUTE,
 				api,
 				context,
+				ended(api),
+				(cwd) => gate.limit({ command: args.command }, cwd),
 			),
 		cancel: (_args, api, context) => stop(runs, api, context),
 	});
-	return defineExtension({ name: "parked", tools: [factoryReply, factoryRetry, factoryStart, laptopRun] });
+	return defineExtension({
+		name: "parked",
+		tools: [
+			gate(factoryReply),
+			gate(factoryRetry),
+			gate(factoryStart),
+			gate(laptopRun, ({ command }) => ({ command })),
+		],
+	});
 }

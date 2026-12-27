@@ -201,6 +201,59 @@ describe("otto tui's served side", () => {
 		expect(await otto.needsYou()).toEqual([]);
 	});
 
+	it("shows an audit reply taller than the pane in full, a page at a time", async () => {
+		const content = Array.from({ length: 400 }, (_, i) => `w${String(i).padStart(3, "0")}`).join(" ");
+		const { otto, dial } = await ottoInMemory({
+			toolCalls: [{ line: /^write it/, tool: "write", args: () => ({ path: "a.txt", content }) }],
+		});
+		const dataDir = mkdtempSync(join(tmpdir(), "otto-tui-"));
+		cleanup.push(() => rmSync(dataDir, { recursive: true, force: true }));
+		const server = await serveTui({ dataDir, dial, onError: () => {} });
+		cleanup.push(() => server.close());
+		const view = await tuiClient(server.url, server.ownerTokenFile);
+		await view.say({ text: "write it", waitForAnswer: true }, context);
+		const id = (await otto.auditRecords({ limit: 1 }))[0]?.id;
+		// As `main.ts` wires them.
+		const prompt = createPrompt(
+			(text) => view.say({ text, waitForAnswer: true }, context),
+			() => {},
+			() => {},
+		);
+		const draw = () => {
+			prompt.onEntries(view.entries.value);
+			return screen(
+				{
+					live: true,
+					reach: view.reach.value,
+					entries: view.entries.value,
+					answering: false,
+					answer: "",
+					needsYou: view.needsYou.value,
+					...prompt.state,
+				},
+				{ columns: 80, rows: 24 },
+			);
+		};
+		draw();
+		prompt.onInput(`/audit ${id}\r`);
+		const pages = [await until(draw, (lines) => lines.at(-2)?.startsWith("Page 1 of ") === true)];
+		while (pages.at(-1)?.at(-2)?.endsWith("Enter for more")) {
+			prompt.onInput("\r");
+			pages.push(draw());
+		}
+		expect(pages.length).toBeGreaterThan(1);
+		for (const page of pages) expect(page.length).toBeLessThanOrEqual(24);
+		// The pages' rows, joined, are the whole reply: the header and the open Needs you are above, where it is below.
+		const read = pages.flatMap((page) => page.slice(4, -2)).map((row) => row.slice(5));
+		const reply = view.entries.value.at(-1)?.text ?? "";
+		expect(reply).toContain(content);
+		expect(pages[0]?.[4]).toBe(`otto Audit record ${id}`);
+		expect(read.join("")).toBe(reply.replaceAll("\n", ""));
+		// Enter on the last page goes back to the Conversation.
+		prompt.onInput("\r");
+		expect(draw().at(-2)).not.toContain("Page");
+	});
+
 	it("re-exposes Otto's Conversation to the TUI, answers streaming, and links only while it runs", async () => {
 		const { otto, dial, links } = await ottoInMemory();
 		await otto.say({ sayId: toSayId("s1"), text: "before the tui" });
@@ -1288,6 +1341,30 @@ describe("the TUI's screen", () => {
 		prompt.onInput("/answer 1a2b3c4d 2\r");
 		expect(prompt.state.show).toBeUndefined();
 		expect(said).toEqual(["/answer 1a2b3c4d 2"]);
+	});
+
+	it("opens the reply to the `/audit` line just said, not an earlier one's, unless something else was said since", () => {
+		const prompt = createPrompt(
+			async () => {},
+			() => {},
+			() => {},
+		);
+		const pair = (id: string, reply: string) => [
+			{ id, who: "owner" as const, text: "/audit" },
+			{ id: `${id}:reply`, who: "otto" as const, text: reply },
+		];
+		const old = pair("1", "old");
+		prompt.onEntries(old);
+		prompt.onInput("/audit\r");
+		prompt.onEntries(old);
+		expect(prompt.state.show).toBeUndefined();
+		prompt.onEntries([...old, ...pair("2", "new")]);
+		expect(prompt.state.show).toEqual({ reply: "new", page: 0 });
+		prompt.onInput("/audit\r");
+		expect(prompt.state.show).toBeUndefined();
+		prompt.onInput("hello\r");
+		prompt.onEntries([...old, ...pair("2", "new"), ...pair("3", "newer")]);
+		expect(prompt.state.show).toBeUndefined();
 	});
 
 	it("keeps a Needs you's headline in view when its line is cut at the top", () => {

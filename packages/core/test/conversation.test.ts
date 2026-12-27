@@ -34,7 +34,7 @@ import type { FactoryReads } from "../src/factory.ts";
 import type { LaptopPort } from "../src/laptop.ts";
 import { Otto } from "../src/otto.ts";
 import { type ReadFailure, type StatusData, toSayId } from "../src/protocol.ts";
-import { ECHO_MODEL, echoModels, type ScriptedToolCall } from "../src/testing.ts";
+import { ECHO_MODEL, echoModels, type ScriptedToolCall, SECOND_OPINION_MODEL } from "../src/testing.ts";
 
 /** "unsure <topic>" makes the model ask the owner about <topic>, with two options. */
 const ASK: ScriptedToolCall = {
@@ -93,6 +93,7 @@ async function linked(options: Parameters<typeof echoModels>[0] = {}, factory?: 
 		storage: new MemoryStorage(),
 		models: echoModels(options),
 		model: ECHO_MODEL,
+		secondOpinion: SECOND_OPINION_MODEL,
 		wakeHost: async () => {},
 		...(factory === undefined ? {} : { factory }),
 		...(laptop === undefined ? {} : { laptop }),

@@ -254,7 +254,7 @@ async function newestInput(
 }
 
 /** The input the run under way in a Conversation answers: its newest one, as an input that comes meanwhile waits. */
-const runInput = (tx: Tx, conversationId: ConversationId) =>
+export const runInput = (tx: Tx, conversationId: ConversationId) =>
 	newestInput((cursor) => tx.scanEntries({ conversationId, order: "descending" }, 100, cursor));
 
 /**

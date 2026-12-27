@@ -16,6 +16,15 @@ import {
 	type Wake,
 } from "@earendil-works/pi-durable";
 import {
+	type AuditCommand,
+	type AuditRecord,
+	auditCommand,
+	auditRecord,
+	auditRecords,
+	auditReply,
+	settled,
+} from "./audit.ts";
+import {
 	BUDGET_NOTICE_ENTRY,
 	Budget,
 	type BudgetCommand,
@@ -37,7 +46,7 @@ import {
 	totalTokens,
 	utcDay,
 } from "./budget.ts";
-import type { OttoPrincipal } from "./conversation.ts";
+import { needsYouText, type OttoPrincipal } from "./conversation.ts";
 import {
 	applyDigest,
 	composeDigest,
@@ -63,6 +72,7 @@ import {
 } from "./digest.ts";
 import { ottoExtension } from "./extension.ts";
 import { type FactoryReads, factoryExtension, NO_BRIDGE } from "./factory.ts";
+import { createGate, type Gate, gateNeedsYouOf } from "./gate.ts";
 import { type GitHubReads, githubExtension, NO_GITHUB } from "./github.ts";
 import {
 	DIGEST_RUN_ENTRY,
@@ -115,7 +125,9 @@ import {
 	Parked,
 	type ParkedValue,
 	parkedExtension,
+	type Resends,
 	retractResends,
+	sentBefore,
 	takeResends,
 } from "./parked.ts";
 import {
@@ -157,12 +169,15 @@ const TEST_PUSH: PushMessage = {
 
 /** A line Otto answers itself, without the model. */
 type OwnerCommand =
+	| { kind: "audit"; command: AuditCommand }
 	| { kind: "budget"; command: BudgetCommand }
 	| { kind: "digest"; command: DigestCommand }
 	| { kind: "memory"; command: MemoryCommand }
 	| { kind: "needs"; command: NeedsYouCommand };
 
 function ownerCommand(text: string): OwnerCommand | undefined {
+	const audit = auditCommand(text);
+	if (audit !== undefined) return { kind: "audit", command: audit };
 	const budget = budgetCommand(text);
 	if (budget !== undefined) return { kind: "budget", command: budget };
 	const digest = digestCommand(text);
@@ -180,6 +195,11 @@ export type OttoOptions = {
 	readonly storage: Storage;
 	readonly models: Models;
 	readonly model: ModelRef;
+	/**
+	 * The model that gives a Second opinion on each write before it runs (see `gate.ts`): one of `models`, other than
+	 * `model`. Without one, every write goes to the owner as a Needs you.
+	 */
+	readonly secondOpinion?: ModelRef;
 	/**
 	 * Keep the host's own wake-up (a Durable Object's alarm) in step with what the Harness needs. Otto calls it whenever
 	 * that changes, and with `active: true` before anything that can start work. It must not throw for the first kind:
@@ -242,6 +262,7 @@ const detailText = (detail: unknown): string | undefined =>
 export class Otto {
 	readonly #harness: Harness;
 	readonly #laptop: LaptopEnv;
+	readonly #gate: Gate;
 	readonly #wakeHost: (wake: Wake) => Promise<void>;
 	readonly #root: Conversation;
 	readonly #dailyBudget: number;
@@ -265,8 +286,9 @@ export class Otto {
 	/** Whether a wake-up was held back while calls were in flight: the Harness's is sent once the last one ends. */
 	#restore = false;
 
-	private constructor(harness: Harness, root: Conversation, options: OttoOptions, laptop: LaptopEnv) {
+	private constructor(harness: Harness, root: Conversation, options: OttoOptions, laptop: LaptopEnv, gate: Gate) {
 		this.#harness = harness;
+		this.#gate = gate;
 		this.#laptop = laptop;
 		this.#root = root;
 		// Every wake-up the host gets also says whether Otto has work, which the laptop connection's idle close follows.
@@ -287,6 +309,12 @@ export class Otto {
 	 * wake-up is armed before anything runs.
 	 */
 	static async open(options: OttoOptions): Promise<Otto> {
+		const { model: own, secondOpinion } = options;
+		if (secondOpinion?.provider === own.provider && secondOpinion.modelId === own.modelId) {
+			throw new Error(
+				`The Second opinion's model must differ from Otto's own; both are ${own.provider}/${own.modelId}.`,
+			);
+		}
 		// The Harness tells the host about its wake-up from here; once Otto exists, through `#onWake`.
 		// Until Otto has looked for answers stored and not delivered yet, which the Harness can't see (their waiters still
 		// sleep), the host stays armed: a recovery wake-up is never replaced by an idle one while Otto starts.
@@ -313,9 +341,19 @@ export class Otto {
 		registry.install(notionExtension(options.notion ?? NO_NOTION));
 		registry.install(linearExtension(options.linear ?? NO_LINEAR));
 		registry.install(pushExtension(options.push));
-		registry.install(parkedExtension(options.runs ?? NO_RUNS));
+		// The gate asks about the budget only while a tool runs, and none does before Otto exists.
+		const budget = { mayAsk: async () => false };
+		const gate = createGate({
+			...(secondOpinion === undefined ? {} : { secondOpinion }),
+			project: () => (options.laptop ?? NO_LAPTOP).project(),
+			factory: options.factory ?? NO_BRIDGE,
+			runs: options.runs ?? NO_RUNS,
+			mayAsk: () => budget.mayAsk(),
+		});
+		registry.install(gate.extension);
+		registry.install(parkedExtension(options.runs ?? NO_RUNS, gate));
 		const laptop = laptopEnv(options.laptop ?? NO_LAPTOP, options.laptopIdleMs);
-		registry.install(laptopExtension(laptop));
+		registry.install(laptopExtension(laptop, gate));
 		const harness = await Harness.open(
 			options.storage,
 			{
@@ -338,8 +376,9 @@ export class Otto {
 		if (model?.provider !== options.model.provider || model.modelId !== options.model.modelId) {
 			await root.configure({ model: options.model }, context);
 		}
-		const otto = new Otto(harness, root, options, laptop);
+		const otto = new Otto(harness, root, options, laptop, gate);
 		wake.to = (next) => otto.#onWake(next);
+		budget.mayAsk = () => otto.mayWorkUnprompted();
 		await otto.#followDigest();
 		// In flight until the stored answers are delivered: then the host gets the Harness's own wake-up.
 		otto.#restore = true;
@@ -442,7 +481,10 @@ export class Otto {
 		// A read answered from the Snapshot labels the reply itself: the model may word it as it likes, but never as live.
 		// Its age is as of the answer, as the TUI shows it.
 		const at = messages[0]?.timestamp ?? Date.now();
-		return { kind: "answer", text: labelled(answer, await this.#readSources(first, last), at) };
+		const said = answer === "" ? "" : labelled(answer, await this.#readSources(first, last), at);
+		// A run the gate ended has no last words: what it asks the owner is its answer.
+		const asked = messages.some((message) => message.stopReason === "toolUse") ? await this.#askedBy(last) : [];
+		return { kind: "answer", text: [said, ...asked].filter((part) => part !== "").join("\n") };
 	}
 
 	/**
@@ -538,6 +580,32 @@ export class Otto {
 	 */
 	setFactoryReachable(reachable: boolean): void {
 		this.#reach.set(reachable);
+	}
+
+	/** The Needs you texts of the calls the gate sent to the owner in the round of the turn `turn`, which ended its run. */
+	async #askedBy(turn: EntryId): Promise<string[]> {
+		return this.#root.commit(async (tx) => {
+			const { items } = (await tx.doc(NeedsYou)) as NeedsYouValue;
+			const asked: string[] = [];
+			let cursor: Cursor | undefined;
+			do {
+				const page = await tx.scanEntries(
+					{ conversationId: this.#root.id, minEntryId: turn, order: "ascending" },
+					100,
+					cursor,
+				);
+				for (const entry of page.items) {
+					if (entry.id === turn) continue;
+					// The round's results come right after its turn; another turn is another round's.
+					if (entry.kind === "pi.assistant") return asked;
+					const id = gateNeedsYouOf(entry);
+					const item = items.find((known) => known.id === id);
+					if (item !== undefined) asked.push(needsYouText(item));
+				}
+				cursor = page.next;
+			} while (cursor !== undefined);
+			return asked;
+		}, context);
 	}
 
 	/** Where the read tools' results between `first` and `last` (one say's run) came from: live or the Snapshot. */
@@ -728,7 +796,7 @@ export class Otto {
 	}
 
 	/**
-	 * Whether Otto may start model work nobody asked for (a judgment event, a Digest's proposal; later Second opinions): only
+	 * Whether Otto may start model work nobody asked for (a judgment event, a Digest's proposal, a Second opinion): only
 	 * while today's spend is under the daily budget. The owner's own lines are answered either way. Checking it starts a
 	 * new day when the old one is past, and posts the once-a-day notice when the spend first reached the budget.
 	 */
@@ -981,18 +1049,20 @@ export class Otto {
 	}
 
 	/**
-	 * Answer an owner command (`/budget`, `/digest`, `/memory`, `/needs`, `/answer`) without the model: the line and
+	 * Answer an owner command (`/audit`, `/budget`, `/digest`, `/memory`, `/needs`, `/answer`) without the model: the line and
 	 * Otto's reply go in the Conversation as one entry (an owner line and Otto's), in the commit that reads or changes what it is about. A
 	 * `requestId` seen before finds the reply given then instead. Only an `/answer` starts work: the answer it takes is
 	 * delivered to the Needs you's waiter after the reply is stored, with the host's wake-up armed first.
 	 */
 	async #ownerCommand(command: OwnerCommand, text: string, requestId: string | undefined): Promise<string> {
 		const needs = command.kind === "needs" ? command.command : undefined;
-		// Read committed Memory before opening the Conversation write transaction.
-		const memory =
+		// Read committed Memory, or the audit log, before opening the Conversation write transaction.
+		const read =
 			command.kind === "memory"
 				? await memoryReply(this.#harness, command.command, this.#memoryTopicSize, context)
-				: undefined;
+				: command.kind === "audit"
+					? await auditReply(this.#harness, command.command, this.#root.id, context)
+					: undefined;
 		const write = () =>
 			this.#root.commit(async (tx) => {
 				if (requestId !== undefined) {
@@ -1011,7 +1081,7 @@ export class Otto {
 										? await this.#needsYouReply(tx, command.command)
 										: command.kind === "digest"
 											? await applyDigest(tx, command.command, this.#now())
-											: (memory ?? ""),
+											: (read ?? ""),
 							};
 				await this.#root.admit(tx, {
 					type: "write",
@@ -1172,10 +1242,28 @@ export class Otto {
 	/**
 	 * What a bridge welcomed now must get: the cancels of requests withdrawn lately (again after each welcome), then the run messages of the requests
 	 * parked calls still wait on (their deadline not passed), oldest first, each marked sent first. It gets them again,
-	 * with the same request IDs, and runs each once.
+	 * with the same request IDs, and runs each once. `which` leaves the commands for later, or takes only them: they wait
+	 * until the bridge has said where it runs.
 	 */
-	async pendingRuns(): Promise<Array<RunMessage | CancelMessage>> {
-		return this.#root.commit((tx) => takeResends(tx, this.#harnessNow()), context);
+	async pendingRuns(which: Resends = "all"): Promise<Array<RunMessage | CancelMessage>> {
+		return this.#root.commit((tx) => takeResends(tx, this.#harnessNow(), which), context);
+	}
+
+	/**
+	 * Refuse a resend from `pendingRuns` that would break a hard limit now in `cwd` (a ticket's run went live while it waited): its
+	 * call wakes and says so. Whether it was refused; the bridge then gets its `cancel` instead. Undefined when it breaks
+	 * one and its call can't be told any more (its deadline passed meanwhile, say): it isn't handed over either.
+	 */
+	async refuseRun({ requestId, action, params }: RunMessage, cwd: string | undefined): Promise<boolean | undefined> {
+		const command = action === "command" ? (params as { command?: unknown }).command : undefined;
+		if (typeof command !== "string") return false;
+		const limit = await this.#gate.limit({ command }, cwd);
+		if (limit === undefined) return false;
+		const sent = await this.#root.commit((tx) => sentBefore(tx, requestId), context);
+		const failure = sent
+			? ({ kind: "interrupted", detail: limit } as const)
+			: ({ kind: "refused", reason: limit } as const);
+		return (await this.deliverRun(requestId, { ok: false, failure })) === "delivered" ? true : undefined;
 	}
 
 	/**
@@ -1231,6 +1319,18 @@ export class Otto {
 	/** The open Needs you items, oldest first, with their decision, options and Otto's reasoning. */
 	async needsYou(): Promise<NeedsYouItem[]> {
 		return this.#root.commit(async (tx) => openNeedsYou((await tx.doc(NeedsYou)) as NeedsYouValue), context);
+	}
+
+	/** The audit log's newest `limit` records, newest first; those older than the record `before`, when given. */
+	async auditRecords(query: { limit: number; before?: string }): Promise<AuditRecord[]> {
+		const records = await auditRecords(this.#harness, query, context);
+		return Promise.all(records.map((record) => settled(this.#harness, record, this.#root.id, context)));
+	}
+
+	/** The audit record `id`; undefined when there is none. */
+	async auditRecord(id: string): Promise<AuditRecord | undefined> {
+		const record = await auditRecord(this.#harness, id, context);
+		return record && settled(this.#harness, record, this.#root.id, context);
 	}
 
 	/**

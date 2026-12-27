@@ -1,15 +1,16 @@
-// End to end for OTTO_MODEL: a real workerd under `wrangler dev` hosts Otto with its real models, their provider pointed
+// End to end for OTTO_MODEL and OTTO_SECOND_OPINION_MODEL: a real workerd under `wrangler dev` hosts Otto with its real models, their provider pointed
 // at a fake on loopback. Lines are said with the real `otto say`, or over a Chord link (as `otto tui` says them) to see
 // the answer stream. Both fakes always run, so a request to the wrong provider would show.
 import { execFile } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { createHost, type Reference, webSocketLink } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { Conversation, type OttoPrincipal } from "@otto/core/conversation";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFailed } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFailed, vi } from "vitest";
+import { FACTORY_TOKEN, type FakeFactory, startFakeFactory } from "../../factory-bridge/test/fake-factory.ts";
 import { startFakeAccess } from "./fake-access.ts";
 import { type FakeModels, startFakeAnthropic, startFakeOpenAI } from "./fake-models.ts";
 import { cli, freePort, config as hostConfig, root, sleep, start, wranglerBin } from "./processes.ts";
@@ -34,15 +35,16 @@ describe("Otto's model, as OTTO_MODEL selects it", () => {
 	const dirs: string[] = [];
 	const children: Array<ReturnType<typeof start>> = [];
 	const fakes = {} as Record<Provider, FakeModels>;
+	let factory: FakeFactory;
 	let port: number;
 	/** The running host's config, secrets and state. */
 	let hostDir: string;
 
-	/** Otto on fresh storage with this OTTO_MODEL (undefined: not set at all) and these secrets. */
+	/** Otto on fresh storage with this OTTO_MODEL (undefined: not set at all), these secrets and these other vars. */
 	const startHost = async (
 		model: string | undefined,
 		secrets: Record<string, string>,
-		access: Record<string, string> = {},
+		vars: Record<string, string> = {},
 	) => {
 		const dir = mkdtempSync(join(tmpdir(), "otto-e2e-model-"));
 		dirs.push(dir);
@@ -54,18 +56,18 @@ describe("Otto's model, as OTTO_MODEL selects it", () => {
 		delete config.vars.OTTO_MODEL;
 		if (model !== undefined) config.vars.OTTO_MODEL = model;
 		// Behind Access, the local bypass is off.
-		if (Object.keys(access).length > 0) delete config.vars.OTTO_LOCAL_DEV;
-		Object.assign(config.vars, access);
+		if (vars.ACCESS_ISSUER !== undefined) delete config.vars.OTTO_LOCAL_DEV;
+		Object.assign(config.vars, vars);
 		writeFileSync(join(dir, "wrangler.json"), JSON.stringify(config));
 		// Secrets in an env file, as `.dev.vars` would hold them: wrangler doesn't print them.
-		const vars = {
+		const settings = {
 			...secrets,
 			OTTO_OPENAI_API_URL: fakes.openai.url,
 			OTTO_ANTHROPIC_API_URL: fakes.anthropic.url,
 		};
 		writeFileSync(
 			join(dir, "secrets.env"),
-			Object.entries(vars)
+			Object.entries(settings)
 				.map(([name, value]) => `${name}="${value}"\n`)
 				.join(""),
 		);
@@ -138,6 +140,23 @@ describe("Otto's model, as OTTO_MODEL selects it", () => {
 			return { error, conversation: JSON.stringify(conversation.entries.value) };
 		});
 
+	/** The real `otto link`, in a temp project whose path it returns: the laptop Otto writes on. */
+	const link = async () => {
+		const [project, home] = ["otto-project-", "otto-"].map((prefix) => mkdtempSync(join(tmpdir(), prefix)));
+		dirs.push(project as string, home as string);
+		const env = {
+			OTTO_HOME: home as string,
+			OTTO_URL: `ws://127.0.0.1:${port}/bridge`,
+			OTTO_FACTORY_URL: factory.url,
+			OTTO_FACTORY_TOKEN: FACTORY_TOKEN,
+		};
+		const bridge = start({ name: "otto link", args: [cli, "link"], env, cwd: project as string });
+		children.push(bridge);
+		await bridge.until("linked to Otto");
+		return project as string;
+	};
+	const debug = async () => (await fetch(`http://127.0.0.1:${port}/debug`)).json();
+
 	const shown = () => children.map((child) => child.output()).join("\n");
 	const expectNoSecret = (text: string) => {
 		for (const secret of [OPENAI_KEY, ANTHROPIC_KEY, DECOY]) expect(text).not.toContain(secret);
@@ -146,6 +165,7 @@ describe("Otto's model, as OTTO_MODEL selects it", () => {
 	beforeAll(async () => {
 		fakes.openai = await startFakeOpenAI();
 		fakes.anthropic = await startFakeAnthropic();
+		factory = await startFakeFactory();
 	});
 
 	beforeEach(async () => {
@@ -167,6 +187,7 @@ describe("Otto's model, as OTTO_MODEL selects it", () => {
 
 	afterAll(async () => {
 		for (const fake of Object.values(fakes)) await fake.stop();
+		await factory?.stop();
 		for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
 	});
 
@@ -265,6 +286,73 @@ describe("Otto's model, as OTTO_MODEL selects it", () => {
 		expectNoSecret(stored);
 	});
 
+	const write = { tool: "write", args: { path: "made.txt", content: "by Otto", why: "The owner asked for made.txt." } };
+	const agree = { text: '{"verdict": "agree", "reasoning": "It was asked for."}' };
+
+	it.each<[string, string, Provider, string]>([
+		["openai/gpt-6.2-sol", "asks OpenAI with OpenAI's key only", "openai", "gpt-6.2-sol"],
+		["", "asks Otto's own provider, on another model", "anthropic", "claude-opus-5-5"],
+	])("with OTTO_SECOND_OPINION_MODEL %j, %s, and then writes", async (setting, _, provider, id) => {
+		await startHost("anthropic/claude-sonnet-5-5", everything, setting ? { OTTO_SECOND_OPINION_MODEL: setting } : {});
+		const project = await link();
+		if (provider === "openai") {
+			fakes.anthropic.script(write, { text: "Written." });
+			fakes.openai.script(agree);
+		} else fakes.anthropic.script(write, agree, { text: "Written." });
+		const { conversation } = await stream("make made.txt", "Written.");
+		expect(readFileSync(join(project, "made.txt"), "utf8")).toBe("by Otto");
+
+		const all = [...fakes.anthropic.requests, ...fakes.openai.requests];
+		expect(all).toHaveLength(3);
+		const opinions = all.filter(({ body }) => body.model === id);
+		expect(opinions).toHaveLength(1);
+		expect(fakes[provider].requests).toContain(opinions[0]);
+		expect(JSON.stringify(opinions[0]?.body)).toContain("The owner asked for made.txt.");
+		for (const [name, header, key] of [
+			["openai", "authorization", `Bearer ${OPENAI_KEY}`],
+			["anthropic", "x-api-key", ANTHROPIC_KEY],
+		] as const) {
+			for (const { headers, body } of fakes[name].requests) {
+				const { [header]: credential, ...rest } = headers;
+				expect(credential).toBe(key);
+				expectNoSecret(JSON.stringify([rest, body]));
+			}
+		}
+		expect(await debug()).toMatchObject({
+			secondOpinions: 1,
+			lastVerdict: { kind: "agreed", reasoning: "It was asked for.", model: `${provider}/${id}` },
+		});
+		expectNoSecret(conversation + shown());
+	});
+
+	it("without the Second opinion's key, still answers, and sends a write to the owner saying which to set", async () => {
+		await startHost(
+			"anthropic/claude-sonnet-5-5",
+			{ ...anthropicKey, ...DECOYS },
+			{ OTTO_SECOND_OPINION_MODEL: "openai/gpt-6.2-sol" },
+		);
+		const project = await link();
+		fakes.anthropic.script({ text: "Hello there." }, write);
+		await stream("hello", "Hello there.");
+		const needsYou = await overChord(async (conversation) => {
+			await conversation.say({ text: "make made.txt" }, BACKGROUND_CONTEXT);
+			const raised = () => conversation.entries.value.find(({ text }) => text.includes("Let Otto run write"))?.text;
+			await vi.waitFor(() => expect(raised()).toBeDefined(), 30_000);
+			return raised() ?? "";
+		});
+		expect(needsYou).toContain("OPENAI_API_KEY isn't set");
+		expect(needsYou).toContain("npx wrangler secret put OPENAI_API_KEY -c packages/host-cloudflare/wrangler.jsonc");
+		expect(existsSync(join(project, "made.txt"))).toBe(false);
+		expect(fakes.anthropic.requests).toHaveLength(2);
+		expect(fakes.openai.requests).toEqual([]);
+		// Without a key no request was made.
+		expect(await debug()).toMatchObject({
+			secondOpinions: 0,
+			lastVerdict: { kind: "unavailable", model: "openai/gpt-6.2-sol" },
+		});
+		expectNoSecret(needsYou + shown());
+	});
+
 	it.each([
 		["openrouter/x", ['"openrouter/x"', "anthropic or openai", "openai/gpt-6.2-sol"]],
 		["faux/faux-2", ['"faux/faux-2"', "anthropic or openai", "openai/gpt-6.2-sol"]],
@@ -286,15 +374,21 @@ describe("Otto's model, as OTTO_MODEL selects it", () => {
 		expectNoSecret(shown());
 	});
 
+	const SECOND = "OTTO_SECOND_OPINION_MODEL";
 	it.each([
-		["openrouter/x", ['"openrouter/x"', "anthropic or openai", "openai/gpt-6.2-sol"]],
-		["openai/gpt-nope", ['"openai/gpt-nope"', "openai/gpt-6.2-sol"]],
-		[`openai/${ANTHROPIC_KEY}`, ['"openai/[redacted]"', "openai/gpt-6.2-sol"]],
-	])("behind Access, tells the logged-in owner who opens Otto why OTTO_MODEL %s is refused", async (model, names) => {
+		["OTTO_MODEL", "openrouter/x", ['"openrouter/x"', "anthropic or openai", "openai/gpt-6.2-sol"]],
+		["OTTO_MODEL", "openai/gpt-nope", ['"openai/gpt-nope"', "openai/gpt-6.2-sol"]],
+		["OTTO_MODEL", `openai/${ANTHROPIC_KEY}`, ['"openai/[redacted]"', "openai/gpt-6.2-sol"]],
+		[SECOND, "anthropic/claude-sonnet-5-5", ["must differ from Otto's own", '"anthropic/claude-sonnet-5-5"']],
+		[SECOND, "opus", ['"opus"', "provider/model-id"]],
+		[SECOND, "openrouter/x", ['"openrouter/x"', "anthropic or openai"]],
+		[SECOND, `openai/${OPENAI_KEY}`, ['"openai/[redacted]"', "openai/gpt-6.2-astra"]],
+	])("behind Access, tells the logged-in owner who opens Otto why %s %s is refused", async (setting, value, names) => {
 		const audience = "otto-model-aud";
 		const access = await startFakeAccess({ audience, target: port });
 		try {
-			await startHost(model, everything, {
+			await startHost(setting === SECOND ? "anthropic/claude-sonnet-5-5" : value, everything, {
+				...(setting === SECOND ? { [SECOND]: value } : {}),
 				ACCESS_ISSUER: access.issuer,
 				ACCESS_AUD: audience,
 				OTTO_OWNER_EMAIL: "owner@example.com",
@@ -306,7 +400,7 @@ describe("Otto's model, as OTTO_MODEL selects it", () => {
 			expect((await open("/")).status).toBe(302);
 			const direct = await fetch(`http://127.0.0.1:${port}/`);
 			expect(direct.status).toBe(401);
-			expect(await direct.text()).not.toContain("OTTO_MODEL");
+			expect(await direct.text()).not.toContain(setting);
 
 			// The owner opens Otto's address, as a browser does: a GET with no Origin.
 			access.login = { email: "owner@example.com", type: "app", sub: "owner" };
@@ -314,7 +408,7 @@ describe("Otto's model, as OTTO_MODEL selects it", () => {
 			const body = await page.text();
 			expect(page.status).toBe(500);
 			expect(page.headers.get("content-type")).toContain("text/plain");
-			expect(body).toMatch(/^OTTO_MODEL: /);
+			expect(body.startsWith(`${setting}: `)).toBe(true);
 			for (const name of names) expect(body).toContain(name);
 			expectNoSecret(body);
 			// The link's own check stands: without Otto's Origin the owner is refused there.
@@ -327,7 +421,7 @@ describe("Otto's model, as OTTO_MODEL selects it", () => {
 				"CF-Access-Client-Secret": "bridge-secret",
 			});
 			expect(bridge.status).toBe(403);
-			expect(await bridge.text()).not.toContain("OTTO_MODEL");
+			expect(await bridge.text()).not.toContain(setting);
 			expect(fakes.openai.requests).toEqual([]);
 			expect(fakes.anthropic.requests).toEqual([]);
 		} finally {

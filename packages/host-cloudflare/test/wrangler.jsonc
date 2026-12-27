@@ -11,5 +11,7 @@
 	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["TestOtto"] }],
 	// No Access in front of this test: every caller is taken for the bridge. A test that sets the Access vars
 	// (`--var ACCESS_ISSUER:...` and the rest) gets the real check instead.
+	// With a `faux/...` OTTO_MODEL the Second opinion is scripted too, and OTTO_SECOND_OPINION_MODEL isn't read. With a real
+	// one, OTTO_SECOND_OPINION_MODEL selects it as in the deployed config.
 	"vars": { "OTTO_MODEL": "faux/faux-1", "OTTO_LOCAL_DEV": "true" }
 }

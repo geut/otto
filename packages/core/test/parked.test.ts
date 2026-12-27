@@ -4,11 +4,12 @@ import { join } from "node:path";
 import { MemoryStorage, type Storage, type Wake } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { FactoryReads } from "../src/factory.ts";
 import { BridgeLink, type BridgePeer } from "../src/link.ts";
 import { Otto } from "../src/otto.ts";
 import { deadlineText } from "../src/parked.ts";
 import { encode, type OttoMessage, type RunResult, type SayOutcome, toSayId } from "../src/protocol.ts";
-import { ECHO_MODEL, echoModels, type ScriptedToolCall } from "../src/testing.ts";
+import { ECHO_MODEL, echoModels, type ScriptedToolCall, SECOND_OPINION_MODEL } from "../src/testing.ts";
 
 const MINUTE = 60_000;
 const START = Date.UTC(2026, 11, 22, 9);
@@ -70,16 +71,26 @@ type Clock = { now: number };
 async function openOtto(
 	storage: Storage,
 	clock: Clock,
-	options: { linked?: boolean; onLinked?: () => void; onSend?: (message: OttoMessage) => void } = {},
+	options: {
+		linked?: boolean;
+		onLinked?: () => void;
+		onSend?: (message: OttoMessage) => void;
+		/** Where the bridge runs commands; `/project` by default. */
+		cwd?: () => string;
+		factory?: FactoryReads;
+	} = {},
 ) {
 	const sent: OttoMessage[] = [];
 	const wakes: Wake[] = [];
 	const socket = { open: options.linked ?? false };
 	let link: BridgeLink | undefined;
+	const cwd = options.cwd ?? (() => "/project");
 	const otto = await Otto.open({
+		...(options.factory === undefined ? {} : { factory: options.factory }),
 		storage,
 		models: echoModels({ toolCalls: TOOLS }),
 		model: ECHO_MODEL,
+		secondOpinion: SECOND_OPINION_MODEL,
 		wakeHost: async (wake) => void wakes.push(wake),
 		harnessNow: () => clock.now,
 		// As the link's port: linked while the socket is open, and its sends go to the socket.
@@ -95,6 +106,7 @@ async function openOtto(
 				return true;
 			},
 			settled: async () => link?.settled(),
+			cwd,
 		},
 	});
 	let closed = false;
@@ -109,7 +121,7 @@ async function openOtto(
 		(message) => {
 			if (socket.open) sent.push(message);
 		},
-		{ linked: () => socket.open },
+		{ linked: () => socket.open, project: () => "/project", runsCwd: cwd },
 	);
 	const bridge = peer();
 	/** The bridge links: its socket opens and it says hello. */
@@ -484,6 +496,34 @@ describe("parked calls", () => {
 		expect(runs(sent)).toEqual([]);
 	});
 
+	it("says it did not run when its deadline passes while a welcome finds it breaks a hard limit", async () => {
+		const clock = { now: START };
+		const ticket = "geut-otto-7-ab6b5d15";
+		let cwd = "/project";
+		const agents = [{ ticket, stage: "work", task: null, model: "faux", startedAt: null }];
+		const factory: FactoryReads = {
+			read: async () => {
+				clock.now = START + MINUTE;
+				return { ok: true, data: { tickets: [], more: false, agents } };
+			},
+		};
+		const { otto, sent, connect } = await openOtto(new MemoryStorage(), clock, { cwd: () => cwd, factory });
+		const saying = otto.say({ sayId: toSayId("s1"), text: "run the tests for 1 min" });
+		await until(
+			() => otto.wake(),
+			(wake) => !wake.active && wake.at === START + MINUTE,
+		);
+		// The bridge that links runs in a live run's worktree; reading that takes until past the deadline.
+		cwd = `/project/.factory/worktrees/${ticket}`;
+		await connect();
+		expect(clock.now).toBe(START + MINUTE);
+		expect(await otto.parkedRuns()).toMatchObject([{ sent: false }]);
+		await otto.resume();
+		expect(await answerOf(saying)).toBe(`laptop_run failed: ${deadlineText(false, MINUTE)}`);
+		expect(runs(sent)).toEqual([]);
+		expect(await otto.auditRecords({ limit: 1 })).toMatchObject([{ outcome: { kind: "not_run" } }]);
+	});
+
 	it("still says the outcome is unknown when the process stops again after the deadline's cleanup, before its answer", async () => {
 		const clock = { now: START };
 		const file = sqliteFile();
@@ -569,6 +609,7 @@ describe("parked calls", () => {
 		clock.now += 2 * MINUTE;
 		await otto.resume();
 		const answer = await answerOf(saying);
+		expect(await otto.auditRecords({ limit: 1 })).toMatchObject([{ outcome: { kind: "not_run" } }]);
 		expect(answer).toBe(`factory_reply failed: ${deadlineText(false, 2 * MINUTE)}`);
 		expect(answer).toContain("It was never sent, it did not run.");
 
@@ -683,6 +724,9 @@ describe("parked calls", () => {
 		clock.now += MINUTE;
 		await otto.resume();
 		const answer = await answerOf(saying);
+		expect(await otto.auditRecords({ limit: 1 })).toMatchObject([
+			{ outcome: { kind: "unknown", reason: expect.stringContaining("no result came back") } },
+		]);
 		expect(answer).toContain("It was sent, no result came back, its outcome is unknown");
 		const requestId = run?.requestId ?? "";
 		expect(ofType(sent, "cancel")).toEqual([{ type: "cancel", requestId }]);

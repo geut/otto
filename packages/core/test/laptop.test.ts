@@ -11,7 +11,7 @@ import { type LaptopPort, NO_LAPTOP } from "../src/laptop.ts";
 import { BridgeLink, type BridgePeer } from "../src/link.ts";
 import { Otto } from "../src/otto.ts";
 import { encode, envFrame, type OttoMessage, parseEnvFrame, toSayId } from "../src/protocol.ts";
-import { ECHO_MODEL, echoModels, type ScriptedToolCall } from "../src/testing.ts";
+import { ECHO_MODEL, echoModels, type ScriptedToolCall, SECOND_OPINION_MODEL } from "../src/testing.ts";
 
 /** `<tool> <arguments as JSON>` makes the model call that tool. */
 const TOOLS: ScriptedToolCall[] = ["read", "write", "edit", "bash", "list_files"].map((tool) => ({
@@ -54,6 +54,7 @@ async function openOtto(
 		storage: new MemoryStorage(),
 		models: echoModels({ toolCalls: TOOLS, requests }),
 		model: ECHO_MODEL,
+		secondOpinion: SECOND_OPINION_MODEL,
 		wakeHost: async () => {},
 		...(options.idleMs === undefined ? {} : { laptopIdleMs: () => options.idleMs as number }),
 		laptop: {
@@ -138,6 +139,8 @@ describe("Otto's laptop tools", () => {
 		const refused = await call("bash", { command: "touch ran", timeout: 61 });
 		expect(refused).toContain("bash failed");
 		expect(refused).toContain("laptop_run");
+		expect(existsSync(join(cwd, "ran"))).toBe(false);
+		expect(await call("bash", { command: "touch ran", timeout: 0 })).toContain("didn't run");
 		expect(existsSync(join(cwd, "ran"))).toBe(false);
 		expect(await call("bash", { command: "sleep 2; touch survived", timeout: 0.5 })).toMatch(
 			/bash failed: .*timed out/s,

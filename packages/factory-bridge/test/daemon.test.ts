@@ -176,6 +176,17 @@ describe("Link's laptop sessions", () => {
 			reason: expect.stringContaining("holds one of the bridge's secrets"),
 		});
 		expect(socket.messages()).toContainEqual({ type: "project", cwd: "/" });
+		// Nor a command: Otto couldn't check where it would run.
+		const run = { type: "run", requestId: crypto.randomUUID(), action: "command", params: { command: "ls" } } as const;
+		socket.receive({ ...run, deadline: Date.now() + 60_000 });
+		expect(socket.messages()).toContainEqual({
+			type: "result",
+			requestId: run.requestId,
+			result: {
+				ok: false,
+				failure: { kind: "refused", reason: expect.stringContaining("holds one of the bridge's secrets") },
+			},
+		});
 		expect(socket.sent.join("\n")).not.toMatch(/redacted|fct_path/);
 		expect(logged.filter((line) => line.includes("holds one of the bridge's secrets"))).toHaveLength(1);
 	});

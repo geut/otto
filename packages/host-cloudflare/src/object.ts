@@ -13,6 +13,7 @@ import {
 	type LaptopPort,
 	type LinearToken,
 	linearClient,
+	type ModelRef,
 	NO_LAPTOP,
 	notionClient,
 	Otto,
@@ -25,7 +26,7 @@ import { encode, isSessionMessage, type OttoMessage } from "@otto/core/protocol"
 import { type AccessEnv, type Caller, callerFrom } from "./access.ts";
 import { alarmTime, digestDue, EXPIRED, isExpired, resetDue, socketDue } from "./expiry.ts";
 import { HibernatingLink } from "./hibernating-link.ts";
-import { type ModelEnv, selectedModels } from "./model.ts";
+import { type ModelEnv, selectedModels, selectSecondOpinion } from "./model.ts";
 import { chordPrincipal, vapidSubject } from "./push.ts";
 
 /** While the Harness has work, the alarm comes back this often, so work a lost instance left is picked up. */
@@ -139,6 +140,7 @@ export class OttoObject extends DurableObject<Env> {
 				linked: () => this.#link?.linked() ?? false,
 				send: (message) => this.#link?.send(message) ?? false,
 				settled: async () => this.#link?.settled(),
+				cwd: () => this.#link?.cwd(),
 			};
 			// The laptop tools too: with no link yet, a call fails as with no bridge.
 			const laptop: LaptopPort = {
@@ -187,6 +189,7 @@ export class OttoObject extends DurableObject<Env> {
 				storage: await openDurableObjectSqliteStorage(ctx.storage),
 				models: await this.models(),
 				model: parseModelRef(env.OTTO_MODEL),
+				secondOpinion: this.secondOpinion(),
 				dailyBudgetTokens: parseDailyBudget(env.OTTO_DAILY_BUDGET_TOKENS),
 				now: () => Date.now() + this.clockOffset(),
 				harnessNow: () => Date.now() + this.harnessClockOffset(),
@@ -202,8 +205,11 @@ export class OttoObject extends DurableObject<Env> {
 			this.#link = new BridgeLink(this.#otto, (message) => this.#sendToBridge(message), {
 				linked: () => this.#readableBridge() !== undefined,
 				project: () => this.#projectOf(this.#link.inSession() ? this.#laptopSocket : this.#readableBridge()),
+				runsCwd: () => this.#projectOf(this.#readableBridge()),
 				sendBytes: (data) => this.#sendBytesToBridge(data),
 			});
+			// The bridge's socket may have outlived the instance that welcomed it.
+			await this.#link.resume();
 			this.#chord = await this.#otto.serveConversation({
 				onError: (error) => console.error("otto: chord", JSON.stringify(error, errorFields)),
 			});
@@ -219,7 +225,12 @@ export class OttoObject extends DurableObject<Env> {
 		return this.#otto;
 	}
 
-	/** The models Otto can use: those of the provider `OTTO_MODEL` selects. Tests replace them. */
+	/** The Second opinion's model: the one `OTTO_SECOND_OPINION_MODEL` selects, or the default. Tests replace it. */
+	protected secondOpinion(): ModelRef {
+		return selectSecondOpinion(this.env).model;
+	}
+
+	/** The models Otto can use: those of its own provider and of the Second opinion's. Tests replace them. */
 	protected async models(): Promise<Models> {
 		return selectedModels(this.env);
 	}

@@ -2,7 +2,7 @@ import { RemoteError, type Transport, type TransportEvents } from "@earendil-wor
 import type { FactoryReads } from "./factory.ts";
 import { type LaptopPort, NO_BRIDGE_CONNECTED } from "./laptop.ts";
 import type { Otto } from "./otto.ts";
-import type { BridgeRuns } from "./parked.ts";
+import type { BridgeRuns, Resends } from "./parked.ts";
 import {
 	type BridgeMessage,
 	type CancelMessage,
@@ -63,6 +63,8 @@ export type BridgeLinkOptions = {
 	 * the open sessions are on, else the linked one. None: no laptop tools.
 	 */
 	readonly project?: () => string | undefined;
+	/** The directory the bridge a `run` goes to now runs in, as it last reported; `project` when not given. */
+	readonly runsCwd?: () => string | undefined;
 	/** Hands a binary message to the bridge socket the open sessions are on. Says whether it took it. */
 	readonly sendBytes?: (data: Uint8Array<ArrayBuffer>) => boolean;
 	/** How long a read waits for its result before it fails as `bridge_unreachable`. */
@@ -89,6 +91,7 @@ export class BridgeLink implements FactoryReads, BridgeRuns, LaptopPort {
 	readonly #linked: () => boolean;
 	readonly #readTimeoutMs: number;
 	readonly #project: () => string | undefined;
+	readonly #runsCwd: () => string | undefined;
 	readonly #sendBytes: (data: Uint8Array<ArrayBuffer>) => boolean;
 	/** Open laptop sessions, by token: where each one's bytes go. */
 	readonly #sessions = new Map<string, TransportEvents>();
@@ -109,6 +112,7 @@ export class BridgeLink implements FactoryReads, BridgeRuns, LaptopPort {
 		this.#linked = options.linked;
 		this.#readTimeoutMs = options.readTimeoutMs ?? READ_TIMEOUT_MS;
 		this.#project = options.project ?? (() => undefined);
+		this.#runsCwd = options.runsCwd ?? this.#project;
 		this.#sendBytes = options.sendBytes ?? (() => false);
 	}
 
@@ -140,6 +144,11 @@ export class BridgeLink implements FactoryReads, BridgeRuns, LaptopPort {
 	/** The directory the laptop tools work in; undefined when no bridge can take a call. */
 	project(): string | undefined {
 		return this.#project();
+	}
+
+	/** The directory the bridge a parked call goes to runs in (see {@link BridgeRuns.cwd}). */
+	cwd(): string | undefined {
+		return this.#runsCwd();
 	}
 
 	/** Whether a laptop session is open: closing its bridge socket would fail its call. */
@@ -208,19 +217,48 @@ export class BridgeLink implements FactoryReads, BridgeRuns, LaptopPort {
 		}
 	}
 
+	/**
+	 * A host calls it once this link can send, after Otto opened. A bridge welcomed before the process stopped may still
+	 * be linked, and says no hello: it gets the cancels of the requests withdrawn lately, which may have found no link
+	 * while Otto opened, or been stored just before the process stopped.
+	 */
+	async resume(): Promise<void> {
+		if (this.#linked()) await this.#handOver("cancels");
+	}
+
 	/** Resolves once no welcome's handoff is in flight (see {@link BridgeRuns.settled}). */
 	async settled(): Promise<void> {
 		while (this.#handoffs.size > 0) await Promise.allSettled([...this.#handoffs]);
 	}
 
+	/** `#resend`, which `settled` waits for. */
+	async #handOver(which: Resends): Promise<void> {
+		const handoff = this.#resend(which);
+		this.#handoffs.add(handoff);
+		try {
+			await handoff;
+		} finally {
+			this.#handoffs.delete(handoff);
+		}
+	}
+
 	/** Claim the resends, hand over those whose deadline hasn't passed, and retract the claims of the others. */
-	async #resend(): Promise<void> {
+	async #resend(which: Resends): Promise<void> {
 		// Not read (Otto's storage failed): they go out after the next welcome.
-		const runs = await this.#otto.pendingRuns().catch(() => []);
+		const runs = await this.#otto.pendingRuns(which).catch(() => []);
 		// The deadline again at the handoff: it may have passed while they were read. One past it isn't handed over.
 		const skipped: string[] = [];
 		for (const run of runs) {
-			if (run.type === "run" && run.deadline <= this.#otto.harnessNow()) skipped.push(run.requestId);
+			const cwd = this.#runsCwd();
+			// Refused by a hard limit it breaks by now. Neither refused nor
+			// let through (Otto's storage failed, or its deadline passed during the check): this handoff's claim is retracted.
+			const refused = run.type === "run" && (await this.#otto.refuseRun(run, cwd).catch(() => undefined));
+			if (refused) this.send({ type: "cancel", requestId: run.requestId });
+			else if (refused === undefined) skipped.push(run.requestId);
+			else if (run.type === "run" && run.deadline <= this.#otto.harnessNow()) skipped.push(run.requestId);
+			// Checked where another bridge ran, or none has said: it goes out once the bridge linked now has.
+			else if (run.type === "run" && run.action === "command" && (cwd === undefined || this.#runsCwd() !== cwd))
+				skipped.push(run.requestId);
 			// No socket took it (it closed during the handoff): its claim is retracted too, so it isn't counted as sent.
 			else if (!this.send(run) && run.type === "run") skipped.push(run.requestId);
 		}
@@ -248,15 +286,8 @@ export class BridgeLink implements FactoryReads, BridgeRuns, LaptopPort {
 			this.dropSessions();
 			this.#send({ type: "welcome", protocol: PROTOCOL_VERSION });
 			// The cancels of requests withdrawn lately go first (again after each welcome, so one a dropped socket lost isn't lost). Every request a parked call still waits on goes out again, under the same request ID: the bridge runs each
-			// once, and sends a result it kept again. Marked sent before it is handed over.
-			const handoff = this.#resend();
-			this.#handoffs.add(handoff);
-			try {
-				await handoff;
-			} finally {
-				this.#handoffs.delete(handoff);
-			}
-			return;
+			// once, and sends a result it kept again. Marked sent before it is handed over. A command waits for the bridge's `project`: it is checked against the hard limits there.
+			return this.#handOver(this.#runsCwd() === undefined ? "actions" : "all");
 		}
 		if (!peer.welcomed) return void this.#send({ type: "refused", reason: "not welcomed: say hello first" });
 		return this.#handle(message, peer);
@@ -315,7 +346,7 @@ export class BridgeLink implements FactoryReads, BridgeRuns, LaptopPort {
 				return;
 			case "project":
 				peer.reportProject(message.cwd);
-				return;
+				return this.#handOver("commands");
 			case "env_log":
 				this.#sessions.get(message.token)?.log(message.text);
 				return;

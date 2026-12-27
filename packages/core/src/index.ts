@@ -1,8 +1,10 @@
+export type { AuditOutcome, AuditRecord, AuditVerdict } from "./audit.ts";
 export { DEFAULT_DAILY_BUDGET_TOKENS, nextUtcMidnight, parseDailyBudget, utcDay } from "./budget.ts";
 export { Conversation, OttoHost, type OttoPrincipal } from "./conversation.ts";
 export { ottoExtension } from "./extension.ts";
 export { type FactoryReads, factoryExtension, NO_BRIDGE } from "./factory.ts";
 export { FactoryReach } from "./factory-reach.ts";
+export { createGate, type Gate, type GateOptions } from "./gate.ts";
 export {
 	DEFAULT_GITHUB_API_URL,
 	type GitHubClientOptions,

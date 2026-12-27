@@ -18,10 +18,10 @@ export type ScreenNeedsYou = {
 export type ScreenTool = { readonly name: string; readonly output: string };
 
 /**
- * What `/show` opened in place of the Conversation: the open Needs you items in full (one, by its ID, or all), from
- * `page` (each page the rows the Conversation would have).
+ * What shows in place of the Conversation, from `page` (each page the rows the Conversation would have): the open Needs
+ * you items in full (`/show`: one, by its ID, or all), or `reply`, Otto's reply to an `/audit` line.
  */
-export type ScreenShow = { readonly id?: string; readonly page: number };
+export type ScreenShow = { readonly page: number } & ({ readonly id?: string } | { readonly reply: string });
 
 /** What the owner is typing, and a note about the last say (why it failed). */
 export type ScreenState = { input: string; note?: string; failures?: readonly string[]; show?: ScreenShow };
@@ -281,10 +281,21 @@ export function screen(input: ScreenInput, options: ScreenOptions): string[] {
 	return [...header, "", ...section, ...shown, ...footer];
 }
 
+/** The open Needs you `id`, or all of them, in full. */
+function needsYouRows(id: string | undefined, open: readonly ScreenNeedsYou[], width: number): string[] {
+	const items = id === undefined ? open : open.filter((item) => item.id === id);
+	if (items.length === 0)
+		return wrap(id === undefined ? "No Needs you is open." : `Needs you ${id} isn't open.`, width);
+	return items.flatMap((item, i) => [
+		...(i === 0 ? [] : [""]),
+		...said("otto", needsYouText({ ...item, options: [...item.options] }), width),
+	]);
+}
+
 /**
- * What `/show` shows in the Conversation's rows: the open Needs you items it names (one, or all), each whole with its
- * decision, numbered options, Otto's reasoning and how to answer, a page of `room` rows at a time from the top. The
- * last row of each page says where it is and what Enter does. Undefined once past the last page: the Conversation
+ * What `show` shows in the Conversation's rows: the reply it holds, or the open Needs you items it names (one, or all),
+ * each whole with its decision, numbered options, Otto's reasoning and how to answer. It shows a page of `room` rows at
+ * a time from the top. The last row of each page says where it is and what Enter does. Undefined once past the last page: the Conversation
  * shows again.
  */
 function showing(
@@ -294,14 +305,7 @@ function showing(
 	room: number,
 	muted: (text: string) => string,
 ): string[] | undefined {
-	const items = show.id === undefined ? open : open.filter((item) => item.id === show.id);
-	const rows =
-		items.length === 0
-			? wrap(show.id === undefined ? "No Needs you is open." : `Needs you ${show.id} isn't open.`, width)
-			: items.flatMap((item, i) => [
-					...(i === 0 ? [] : [""]),
-					...said("otto", needsYouText({ ...item, options: [...item.options] }), width),
-				]);
+	const rows = "reply" in show ? said("otto", show.reply, width) : needsYouRows(show.id, open, width);
 	// A row of each page says where it is, when the pane has a row to spare for it.
 	const per = Math.max(1, room > 1 ? room - 1 : room);
 	const pages = Math.ceil(rows.length / per);

@@ -22,6 +22,8 @@ import { cli, config, freePort, sleep, start, wranglerBin } from "./processes.ts
 type Parked = { requestId: string; action: string; deadline: number; sent: boolean };
 type Debug = {
 	instance: string;
+	secondOpinions: number;
+	lastVerdict: { kind: string } | null;
 	bridges: number;
 	received: string[];
 	parked: Parked[];
@@ -375,6 +377,10 @@ describe("Otto's parked calls complete whatever happens to the link or the objec
 	});
 
 	it("wakes the hibernated object with the bridge's result, and completes the call", async () => {
+		const cancels = () => proxy.fromOtto.filter((frame) => frame.includes('"type":"cancel"'));
+		const cancelled = cancels();
+		// Of the calls withdrawn above.
+		expect(cancelled).not.toEqual([]);
 		await say(`run ${counted("hibernated", "sleep 25; echo hibernated finished")}`);
 		const request = await parked("the call parked while the command runs");
 		const before = await debug();
@@ -385,10 +391,17 @@ describe("Otto's parked calls complete whatever happens to the link or the objec
 		const after = await debug();
 		// A new instance on the same bridge socket: the object hibernated while the call was parked, and the result woke it.
 		expect(after.instance).not.toBe(before.instance);
+		// The call isn't judged again, and what was counted and decided outlives the instance.
+		expect(before.secondOpinions).toBeGreaterThan(0);
+		expect(after.secondOpinions).toBe(before.secondOpinions);
+		expect(before.lastVerdict).toMatchObject({ kind: "agreed" });
+		expect(after.lastVerdict).toEqual(before.lastVerdict);
 		expect(after.bridges).toBe(1);
 		const received = after.received.slice(before.received.length);
 		expect(received.some((frame) => frame.includes('"type":"hello"'))).toBe(false);
 		expect(received.some((frame) => frame.includes('"type":"result"'))).toBe(true);
+		// The new instance sent the bridge the withdrawn calls' cancels again, with no hello from it.
+		expect(cancels().slice(cancelled.length)).toContain(cancelled.at(-1));
 		expect(after.parked).toEqual([]);
 		expect(frames(proxy.fromOtto, "ack", request.requestId)[0]).toContain('"outcome":"delivered"');
 

@@ -111,7 +111,7 @@ What crosses to Otto is an allowlist of each answer's fields. Structured local p
 
 While `otto link` runs, Otto works in the directory you started it in, as if it were there: it reads files (`read`), lists them (`list_files`, which skips `.git`, `node_modules` and what git ignores), writes them (`write`), edits them (`edit`), and runs quick commands (`bash`). So start `otto link` in your project. On Otto's first call, the bridge starts a [pi-env](https://www.npmjs.com/package/@earendil-works/pi-env) daemon there, and the tools' calls cross the bridge's own link to it.
 
-- **They act as you.** Nothing confines them to the project: a path outside it, or a command, reaches whatever your user can. The daemon and its commands don't get `OTTO_FACTORY_TOKEN`, `OTTO_ACCESS_CLIENT_ID` or `OTTO_ACCESS_CLIENT_SECRET` in their environment.
+- **They act as you.** Nothing confines them to the project: a path outside it, or a command, reaches whatever your user can. Each write and command first passes the [Second opinion and the hard limits](#second-opinion-and-hard-limits). The daemon and its commands don't get `OTTO_FACTORY_TOKEN`, `OTTO_ACCESS_CLIENT_ID` or `OTTO_ACCESS_CLIENT_SECRET` in their environment.
 - **The bridge masks its own secrets, as best it can.** In what these tools send to Otto (file contents, file names, command output, error messages), each copy of the factory token and of the Access secret, as is or URL-encoded, becomes as many `*`; everything else passes byte for byte, so sizes and offsets hold. Three limits:
   - A secret in another encoding (base64, say) gets through, and so does one split across two reads of a file or two pieces of a command's output.
   - Editing a file that holds one of these secrets writes the mask back in its place, and the secret in that file is lost. The same goes for Otto writing out a file it read. Don't have Otto edit `~/.otto/credentials.json` or `~/.otto/factory-token`.
@@ -123,6 +123,36 @@ While `otto link` runs, Otto works in the directory you started it in, as if it 
 - **An Access login that ends during a call** doesn't cut it: the bridge's socket stays open until the calls in flight end, then closes, and the bridge logs in again. A call that comes meanwhile waits for the new link, as does anything else.
 - **With no bridge linked**, a call fails at once and says no factory bridge is connected.
 - **Platforms.** The bridge starts only the daemon for its own system, from its own npm package, and never sends one anywhere. The package holds all 8 daemons (Android, Linux, macOS and Windows, each on arm64 and x64), so `npm ci` installs them all. On any other system, `otto link` says why the laptop tools are unavailable and links all the same; each call then fails at once with that reason. The same happens when the path of the directory `otto link` runs in holds one of the bridge's secrets: Otto can't be told that path, so the tools don't run anywhere. A secret in the path of your home or temporary directory stops them too, and a `write` or `edit` whose file really lies under such a path (through a symbolic link, say) is refused: a masked path would name another place.
+
+### Second opinion and hard limits
+
+Before Otto writes or runs anything on your laptop, or acts on the factory, a second, different model judges the call: the tool, its arguments, Otto's reason for it, and what Otto was answering. This **Second opinion** covers `write`, `edit`, `bash`, `laptop_run`, and the factory actions `factory_reply`, `factory_retry` and `factory_start`. Reads don't get one, nor do changes to Otto's own Memory and Digest schedule.
+
+- **It agrees:** the call runs, and you aren't asked.
+- **It disagrees:** the call doesn't run. Otto sends you a Needs you with its own reason and the Second opinion's, and two options. `/answer <id> 1` ("go ahead") lets that exact call through once, when Otto makes it again. `/answer <id> 2` ("don't") doesn't, and neither does an answer in your own words: whatever Otto tries next gets a new Second opinion.
+- **There is none:** the model failed, took over 2 minutes or gave no clear verdict, its key is missing, or today's budget is spent. The call goes to you in the same way, with the reason. Second opinions count toward the daily budget.
+
+`OTTO_SECOND_OPINION_MODEL` selects its model, as `provider/model-id`, from either provider. It must differ from `OTTO_MODEL`. Unset, it is another model of the same provider, so you need no second key:
+
+| `OTTO_MODEL` | Default Second opinion |
+|---|---|
+| An Anthropic model | `anthropic/claude-opus-5-5` (`anthropic/claude-sonnet-5-5` when Otto itself is on Opus 5.5) |
+| An OpenAI model | `openai/gpt-6.2-astra` (`openai/gpt-6.2-sol` when Otto itself is on Astra) |
+
+Set it where you set `OTTO_MODEL` (see [The model](#the-model)): in `.dev.vars` locally, or in the `vars` of `packages/host-cloudflare/wrangler.jsonc`, then run setup again. For a model of the other provider, set that provider's key too: without it, every write goes to you.
+
+**Hard limits** come first, and neither the Second opinion nor your go-ahead overrides them. Otto refuses at once, saying why and asking no Second opinion:
+
+- a write to the factory's state database, anything under `.factory/db/`;
+- a write in the worktree of a ticket whose run is live, `.factory/worktrees/<ticket key>/`. Which runs are live is read from the factory at that moment; while it can't be read, every ticket's worktree is off limits.
+
+They guard against mistakes; they don't confine Otto:
+
+- For `bash` and `laptop_run`, Otto checks only the paths the command's text names. A command that gets there another way (a `cd` first, a script, a path built from a variable) isn't caught.
+- That also makes them strict: a command that only reads such a path is refused too.
+- Symbolic links aren't followed, for any tool: a link elsewhere that leads into one of these directories evades the limit.
+
+**The audit log** keeps every one of these calls for good, refused ones included: the tool, its arguments, Otto's reason, the verdict and its reasoning (or the hard limit), what happened next, and your answer when you were asked. Very long arguments and reasons are cut, and say so. `/audit` lists the newest 20, and `/audit <id>` (such as `/audit a12`) shows one in full. Otto answers both itself, without the model, past the daily budget too, in `otto say`, the TUI and the phone.
 
 ### The model
 
@@ -163,7 +193,7 @@ If there is no answer:
 
 - **The selected provider's key is missing.** The line goes unanswered, and `otto say`, the TUI and the phone show which secret to set and how: `Otto didn't answer: model_error: API key auth failed for provider openai: OPENAI_API_KEY isn't set. Set it with "npx wrangler secret put OPENAI_API_KEY -c packages/host-cloudflare/wrangler.jsonc", or locally in packages/host-cloudflare/.dev.vars`. Set it, then say the line again.
 - **The provider refuses the key.** The `model_error` gives the provider's own error, with the key shown as `[redacted]`. Put a working key the same way.
-- **`OTTO_MODEL` is wrong** (not `provider/model-id`, another provider, or a model Otto doesn't know). Otto then refuses every link, so `otto say` and the TUI say only that Otto can't be reached. Open Otto's address in a browser, `https://<your hostname>/` or `http://localhost:8787/`, to read why, such as `OTTO_MODEL: Otto has no provider "openrouter": use anthropic or openai, such as openai/gpt-6.2-sol; got "openrouter/x"`. Fix `OTTO_MODEL`, then restart `npm run dev`, or run setup again.
+- **`OTTO_MODEL` is wrong** (not `provider/model-id`, another provider, or a model Otto doesn't know). Otto then refuses every link, so `otto say` and the TUI say only that Otto can't be reached. Open Otto's address in a browser, `https://<your hostname>/` or `http://localhost:8787/`, to read why, such as `OTTO_MODEL: Otto has no provider "openrouter": use anthropic or openai, such as openai/gpt-6.2-sol; got "openrouter/x"`. Fix `OTTO_MODEL`, then restart `npm run dev`, or run setup again. A wrong `OTTO_SECOND_OPINION_MODEL`, or one that is the same as `OTTO_MODEL`, does the same, under its own name.
 
 `OTTO_ANTHROPIC_API_URL` and `OTTO_OPENAI_API_URL` point Otto at another API origin. They are only for the tests, which run Otto against fake providers. Don't set them on your Otto: its key would go to that origin.
 
