@@ -275,6 +275,22 @@ ol {
 	font-variant-ligatures: no-contextual;
 }
 
+/*
+ * A link Otto wrote, shown as its label. Without the font's swaps: a label isn't Markdown's marks (`#56`), and it is then
+ * drawn as wide as the browser measures it, which `src/fit.ts` counts on.
+ */
+.line .link {
+	color: var(--accent);
+	text-decoration: underline;
+	text-underline-offset: 0.15em;
+}
+
+/* So are the marks beside a link that the font would misread, cut off from their pair by it (`src/links.ts`). */
+.line .link,
+.line .plain {
+	font-variant-ligatures: no-contextual;
+}
+
 /* A running tool's output: as much as fits a few lines, scrolled to its end by the page. */
 .tool .output {
 	margin: 0.125rem 0 0;

@@ -1,7 +1,14 @@
 // What the phone shows, decided without a page: each line's parts (a judgment event's headline and a Snapshot label kept
 // with their line), and the lines the owner said from the phone until they are in the Conversation, or failed. Pure,
 // so Node's unit tests run it.
-import { JUDGMENT_HEADLINE, literal, type RunningTool, SNAPSHOT_LABEL } from "@otto/core/conversation";
+import {
+	JUDGMENT_HEADLINE,
+	literal,
+	NEEDS_YOU_HEADLINE,
+	type RunningTool,
+	SNAPSHOT_LABEL,
+} from "@otto/core/conversation";
+import { type BodyPart, linkParts } from "./links.ts";
 
 export type Line = { readonly id: string; readonly who: "owner" | "otto"; readonly text: string };
 
@@ -39,6 +46,15 @@ export function lineView(line: Line): LineView {
 		return { ...plain, heads: [{ kind: "label", text: first }], body: rows.slice(1).join("\n") };
 	}
 	return plain;
+}
+
+/**
+ * The parts of a line's body: its text and, in Otto's lines, its links. A Needs you quotes a model's words as data, so
+ * it is only text, as an owner's line is. `writing`: Otto is still writing the line.
+ */
+export function bodyParts({ who, body }: LineView, writing = false): readonly BodyPart[] {
+	const [first = ""] = body.split("\n", 1);
+	return who === "otto" && !NEEDS_YOU_HEADLINE.test(first) ? linkParts(body, writing) : [{ text: body }];
 }
 
 /**
