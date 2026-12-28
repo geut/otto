@@ -43,6 +43,7 @@ import { brokenLimit, HARD_LIMITS, HardLimitBroken, NotStarted, type Touches } f
 import type { ModelRef } from "./model.ts";
 import { NeedsYou, type NeedsYouValue, newNeedsYouId, raiseNeedsYou } from "./needs-you.ts";
 import { type BridgeRuns, Parked, type ParkedValue, releaseTask } from "./parked.ts";
+import { mapStrings } from "./remote.ts";
 
 export type GateOptions = {
 	/** The Second opinion's model. Without one, every gated call goes to the owner. */
@@ -55,11 +56,17 @@ export type GateOptions = {
 	readonly runs: BridgeRuns;
 	/** Whether today's budget leaves room for a Second opinion. */
 	mayAsk(): Promise<boolean>;
+	/**
+	 * A text without any credential Otto holds. A call's arguments and reason go through it first: what is judged, stored,
+	 * shown to the owner and run is the same call, with none in it.
+	 */
+	scrub(text: string): string;
 };
 
 /**
  * Gate `tool`: the same tool, with a required `why` argument beside its own, which it never sees. `touches` says what a
- * call would write to on the laptop, for the hard limits; a tool that writes elsewhere has none.
+ * call would write to on the laptop, for the hard limits; a tool that writes elsewhere has none. A tool whose call didn't
+ * run, or may not have, says so in its result's `details.outcome`, which its audit record then gets.
  */
 export type Gate = GateTool & {
 	/**
@@ -107,7 +114,7 @@ const GO_AHEAD = 1;
 const SECOND_OPINION_TIMEOUT_MS = 120_000;
 /** The most of the run's input the Second opinion is shown. */
 const INPUT_LIMIT = 8_000;
-/** The most of a call's arguments its Needs you shows. */
+/** The most of a call's arguments its Needs you shows. The whole of them is kept beside it, for the go-ahead. */
 const DECISION_ARGS_LIMIT = 1_000;
 
 const WHY = str({
@@ -286,7 +293,7 @@ type Api = Pick<
 	"taskId" | "conversationId" | "models" | "now" | "commit" | "conversation" | "snapshot" | "snapshotAsOf"
 >;
 
-export function createGate({ secondOpinion, project, factory, runs, mayAsk }: GateOptions): Gate {
+export function createGate({ secondOpinion, project, factory, runs, mayAsk, scrub }: GateOptions): Gate {
 	const release = releaseTask(runs);
 	/** Ask for a Second opinion. Throws only when the call is stopped meanwhile. */
 	const ask = async (
@@ -394,7 +401,9 @@ export function createGate({ secondOpinion, project, factory, runs, mayAsk }: Ga
 		}, context);
 		if (approved !== undefined) return approved;
 
-		const { verdict, usage } = await ask(tool, args, why, api, context);
+		const { verdict: said, usage } = await ask(tool, args, why, api, context);
+		// Its reasoning, or a provider's error, is as much the model's text as a call is.
+		const verdict = mapStrings(said, scrub) as AuditVerdict;
 		const conversation = await api.conversation(api.conversationId, context);
 		if (conversation === undefined) throw new Error("the Conversation is gone");
 		const view =
@@ -414,6 +423,7 @@ export function createGate({ secondOpinion, project, factory, runs, mayAsk }: Ga
 					reasoning: `Otto's reason: ${why}\n${view}`,
 					askedAt: api.now(),
 					audit: id,
+					call: { option: GO_AHEAD, tool: tool.name, args: JSON.stringify(args) },
 				});
 				const asked = await tx.doc(Asked);
 				asked.calls.push({ call, needsYou });
@@ -446,12 +456,11 @@ export function createGate({ secondOpinion, project, factory, runs, mayAsk }: Ga
 	const wrap: GateTool = (tool, touches) => {
 		type Execute = typeof tool.execute;
 		const split = (all: Parameters<Execute>[0]) => {
-			const { why, ...own } = all as { why: string };
+			const { why, ...own } = mapStrings(all, scrub) as { why: string };
 			return { why, own: own as Parameters<Execute>[0] };
 		};
 		const { properties, required = [] } = tool.parameters as { properties?: object; required?: string[] };
 		const cancel = tool.cancel?.bind(tool);
-		const parks = cancel !== undefined;
 		return {
 			...tool,
 			parameters: {
@@ -472,9 +481,9 @@ export function createGate({ secondOpinion, project, factory, runs, mayAsk }: Ga
 				try {
 					const result = await tool.execute(own, api, context);
 					if (result.kind === undefined) {
-						// A parked call says so itself when it didn't run, or may not have.
+						// A tool says so itself when its call didn't run, or when nothing says whether it did.
 						const { outcome } = (result.details ?? {}) as { outcome?: AuditOutcome };
-						await ended(parks && outcome !== undefined ? outcome : { kind: "ran", isError: result.isError === true });
+						await ended(outcome ?? { kind: "ran", isError: result.isError === true });
 					}
 					return result;
 				} catch (error) {

@@ -27,6 +27,19 @@ describe("the deploy config", () => {
 		expect(text).not.toMatch(/github_pat_[A-Za-z0-9]/);
 	});
 
+	it("keeps the GitHub App's key out of vars: it is a secret put from its file, named in a comment", () => {
+		expect(config.vars?.OTTO_GITHUB_APP_PRIVATE_KEY).toBeUndefined();
+		const text = readFileSync(new URL("../wrangler.jsonc", import.meta.url), "utf8");
+		expect(text).toContain(
+			"npx wrangler secret put OTTO_GITHUB_APP_PRIVATE_KEY -c packages/host-cloudflare/wrangler.jsonc < key.pem",
+		);
+		expect(text).not.toContain("PRIVATE KEY-----");
+		for (const name of ["OTTO_GITHUB_APP_ID", "OTTO_GITHUB_APP_INSTALLATION_ID", "OTTO_GITHUB_REPOS"]) {
+			expect(config.vars?.[name]).toBeUndefined();
+			expect(text).toContain(name);
+		}
+	});
+
 	it("keeps the Notion token out of vars: it is a secret, named in a comment", () => {
 		expect(config.vars?.OTTO_NOTION_TOKEN).toBeUndefined();
 		const text = readFileSync(new URL("../wrangler.jsonc", import.meta.url), "utf8");

@@ -29,6 +29,14 @@
 	// GitHub: the secret OTTO_GITHUB_TOKEN, a fine-grained read-only token (github_pat_...; see the README's GitHub
 	// section), put with `npx wrangler secret put OTTO_GITHUB_TOKEN -c packages/host-cloudflare/wrangler.jsonc`, or in
 	// `.dev.vars` for `wrangler dev`. Never a var here. OTTO_GITHUB_API_URL (default https://api.github.com) is for tests.
+	// Or GitHub as a GitHub App, limited to the approved repositories: OTTO_GITHUB_APP_ID, OTTO_GITHUB_APP_INSTALLATION_ID
+	// and OTTO_GITHUB_REPOS (owner/repo, separated by commas, all of one owner), and the secret
+	// OTTO_GITHUB_APP_PRIVATE_KEY, put from the .pem file the App's page downloads:
+	// `npx wrangler secret put OTTO_GITHUB_APP_PRIVATE_KEY -c packages/host-cloudflare/wrangler.jsonc < key.pem`. The key is
+	// never a var: delete the file once it is stored. Put the other three with `wrangler secret put` too: they aren't
+	// sensitive, but so they stay out of this file and survive `npm run setup`. With any of the App's three set,
+	// OTTO_GITHUB_TOKEN isn't used. The README's "A GitHub App" has every step, and how to rotate and revoke the key.
+	// With the token, set OTTO_GITHUB_REPOS alone (the same way) to let Otto search those repositories.
 	// Notion: the secret OTTO_NOTION_TOKEN, an internal integration's API token with only the Read content capability
 	// (see the README's Notion section), put with
 	// `npx wrangler secret put OTTO_NOTION_TOKEN -c packages/host-cloudflare/wrangler.jsonc`, or in `.dev.vars` for

@@ -92,8 +92,9 @@ describe("Otto reads a GitHub issue, with no bridge linked", () => {
 	 * Say `line` over a Chord link straight to the object, as the TUI does, and wait for Otto's answer to it. Each line
 	 * gets a count after it, so it never finds an earlier answer to the same words in the Conversation.
 	 */
-	const sayOverChord = async (line: string) => {
-		const text = `${line} (${++said})`;
+	const sayOverChord = (line: string) => sayOverChordExactly(`${line} (${++said})`);
+	/** The same, for a line said once, with no count. */
+	const sayOverChordExactly = async (text: string) => {
 		const client = createHost<OttoPrincipal>({ onError: (error) => console.error("chord client", error) });
 		await client.load([], BACKGROUND_CONTEXT);
 		const socket = new WebSocket(`ws://127.0.0.1:${port}/chord`);
@@ -292,7 +293,7 @@ describe("Otto reads a GitHub issue, with no bridge linked", () => {
 		]);
 	});
 
-	it('answers `otto say "can <ref> merge?"` with the pull request, its reviews and checks, GETting only its four routes', async () => {
+	it('answers `otto say "can <ref> merge?"` with the pull request, its reviews and checks, GETting only its five routes', async () => {
 		const sha = "0123456789abcdef0123456789abcdef01234567";
 		const pr = "/repos/geut/otto/pulls/24";
 		github.set(pr, {
@@ -326,6 +327,18 @@ describe("Otto reads a GitHub issue, with no bridge linked", () => {
 				{ user: { login: "tinchoz49" }, state: "APPROVED", submitted_at: "2026-12-11T09:00:00Z", body: "" },
 			],
 		});
+		github.set(`${pr}/comments?sort=created&direction=desc&per_page=10`, {
+			body: [
+				{
+					user: { login: "tinchoz49" },
+					path: "src/otto.ts",
+					line: null,
+					created_at: "2026-12-10T11:00:00Z",
+					body: `Close it. ${TOKEN}`,
+					html_url: "https://github.com/geut/otto/pull/24#discussion_r1",
+				},
+			],
+		});
 		github.set(`/repos/geut/otto/commits/${sha}/check-runs?per_page=100`, {
 			body: {
 				total_count: 2,
@@ -351,6 +364,9 @@ describe("Otto reads a GitHub issue, with no bridge linked", () => {
 		expect(stdout).toContain('"The object. [redacted]"');
 		expect(stdout).toContain("Each reviewer's latest state: tinchoz49 approved");
 		expect(stdout).toContain("- tinchoz49 approved at 2026-12-11T09:00:00Z (their latest)");
+		expect(stdout).toContain(
+			'- tinchoz49 on "src/otto.ts" at 2026-12-10T11:00:00Z: "Close it. [redacted]"; url: https://github.com/geut/otto/pull/24#discussion_r1',
+		);
 		expect(stdout).toContain('- "e2e": completed, failure');
 		expect(stdout).toContain("Checks on the head commit: failing (1 success, 1 failure; not all checks could be read)");
 		expect(stdout).toContain("Commit statuses: couldn't be read. forbidden:");
@@ -360,6 +376,7 @@ describe("Otto reads a GitHub issue, with no bridge linked", () => {
 			[
 				`GET ${pr}`,
 				`GET ${pr}/reviews?per_page=100&page=1`,
+				`GET ${pr}/comments?sort=created&direction=desc&per_page=10`,
 				`GET /repos/geut/otto/commits/${sha}/check-runs?per_page=100`,
 				`GET /repos/geut/otto/commits/${sha}/status?per_page=100`,
 			].sort(),
@@ -373,6 +390,44 @@ describe("Otto reads a GitHub issue, with no bridge linked", () => {
 		expect(text).toMatch(/not_found: GitHub has no such pull request/);
 		expect(text).toContain("github_issue");
 		expect(github.requests.map(({ method, path }) => `${method} ${path}`)).toEqual(["GET /repos/geut/otto/pulls/20"]);
+	});
+
+	it("with no approved repositories, says a search needs them and how to set them, and reaches no GitHub", async () => {
+		const { text } = await sayOverChordExactly("find flaky follower on github");
+		expect(text).toMatch(/no_approved_repos: .*npx wrangler secret put OTTO_GITHUB_REPOS/);
+		expect(github.requests).toEqual([]);
+	});
+
+	it("on a fresh install, with no token and no approved repositories, says how to set both, and reaches no GitHub", async () => {
+		await startHost({ OTTO_GITHUB_API_URL: github.url });
+		const { text } = await sayOverChordExactly("find a fresh install on github");
+		expect(text).toMatch(/no_approved_repos: .*npx wrangler secret put OTTO_GITHUB_REPOS/);
+		expect(text).toMatch(/no_credential: .*npx wrangler secret put OTTO_GITHUB_TOKEN/);
+		expect(github.requests).toEqual([]);
+	});
+
+	it("with OTTO_GITHUB_REPOS beside the token, searches those repositories only", async () => {
+		await startHost({
+			OTTO_GITHUB_TOKEN: TOKEN,
+			OTTO_GITHUB_API_URL: github.url,
+			OTTO_GITHUB_REPOS: "geut/otto,dpaez/notes",
+		});
+		const repository_url = `${github.url}/repos/geut/otto`;
+		github.set("/search/issues", {
+			body: { total_count: 1, items: [{ ...ISSUE, title: `Flaky ${TOKEN}`, repository_url }] },
+		});
+		const { text, conversation } = await sayOverChordExactly("find flaky on github");
+		expect(text).toContain('- geut/otto#20 (issue, open): "Flaky [redacted]"; author: dpaez');
+		expect(text).toContain("url: https://github.com/geut/otto/issues/20");
+		expect(github.requests).toHaveLength(1);
+		expect(github.requests[0]?.headers.authorization).toBe(`Bearer ${TOKEN}`);
+		expect(new URL(github.requests[0]?.path ?? "", github.url).searchParams.get("q")).toBe(
+			"(repo:geut/otto OR repo:dpaez/notes) (is:issue OR is:pr) (flaky)",
+		);
+		// The token reads any repository it can see, as before.
+		github.set("/repos/other/repo/issues/20", { body: { ...ISSUE, comments: 0 } });
+		expect((await sayOverChord("what does other/repo#20 say?")).text).toContain("Issue other/repo#20: ");
+		expect(`${text}${conversation}${shown()}`).not.toContain(TOKEN);
 	});
 
 	it("with no OTTO_GITHUB_TOKEN, says no credential is set and how to set one, and reaches no GitHub", async () => {

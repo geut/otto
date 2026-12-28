@@ -74,6 +74,7 @@ import { ottoExtension } from "./extension.ts";
 import { type FactoryReads, factoryExtension, NO_BRIDGE } from "./factory.ts";
 import { createGate, type Gate, gateNeedsYouOf } from "./gate.ts";
 import { type GitHubReads, githubExtension, NO_GITHUB } from "./github.ts";
+import { githubWritesExtension } from "./github-writes.ts";
 import {
 	DIGEST_RUN_ENTRY,
 	HELD_JUDGMENT_ENTRY,
@@ -153,6 +154,7 @@ import {
 	pushToOwner,
 	subscribe,
 } from "./push.ts";
+import { scrubbedModels } from "./scrubbed-models.ts";
 import { Reach, type ServeOptions, serveConversation } from "./serve.ts";
 import { labelled, type ReadSource, readSources, Snapshot, type SnapshotValue, withTicket } from "./snapshot.ts";
 import { generateVapidKeys } from "./webpush.ts";
@@ -210,8 +212,8 @@ export type OttoOptions = {
 	/** Where Otto's factory read tools read (the bridge's link, in a host). Without one, every read fails at once. */
 	readonly factory?: FactoryReads;
 	/**
-	 * Where Otto's GitHub read tools read (`githubClient`, on the host's `fetch`). Without one, every read answers that no
-	 * GitHub credential is set.
+	 * Where Otto's GitHub read tools read (`githubClient`, on the host's `fetch`), and its write tools write, which it has
+	 * only as a GitHub App. Without one, every read answers that no GitHub credential is set.
 	 */
 	readonly github?: GitHubReads;
 	/**
@@ -271,6 +273,8 @@ export class Otto {
 	readonly #memoryTopicSize: number;
 	readonly #push: PushPort | undefined;
 	readonly #factory: FactoryReads;
+	/** Takes a GitHub credential out of what the owner says, before any of it is kept. */
+	readonly #scrub: (text: string) => string;
 	/** When the next Digest is due, as last committed; null with no schedule. */
 	#digestDue: number | null = null;
 	/** The Digest being gathered and posted: a second alarm meanwhile waits for it. */
@@ -302,6 +306,7 @@ export class Otto {
 		this.#memoryTopicSize = options.memoryTopicSize ?? DEFAULT_MEMORY_TOPIC_SIZE;
 		this.#push = options.push;
 		this.#factory = options.factory ?? NO_BRIDGE;
+		this.#scrub = (text) => (options.github ?? NO_GITHUB).scrub(text);
 	}
 
 	/**
@@ -349,15 +354,18 @@ export class Otto {
 			factory: options.factory ?? NO_BRIDGE,
 			runs: options.runs ?? NO_RUNS,
 			mayAsk: () => budget.mayAsk(),
+			scrub: (text) => (options.github ?? NO_GITHUB).scrub(text),
 		});
 		registry.install(gate.extension);
+		// Only as a GitHub App: with a token, or with nothing set, Otto has no GitHub write tool to propose.
+		if (options.github?.writes !== undefined) registry.install(githubWritesExtension(options.github, gate));
 		registry.install(parkedExtension(options.runs ?? NO_RUNS, gate));
 		const laptop = laptopEnv(options.laptop ?? NO_LAPTOP, options.laptopIdleMs);
 		registry.install(laptopExtension(laptop, gate));
 		const harness = await Harness.open(
 			options.storage,
 			{
-				models: options.models,
+				models: options.github === undefined ? options.models : scrubbedModels(options.models, options.github),
 				registry,
 				env: laptop.env,
 				// What waits behind a run that fails (a judgment event Otto already acknowledged, say) runs next, as after an
@@ -452,7 +460,8 @@ export class Otto {
 	 * Say a line to Otto and wait for how it ends. `sayId` makes it idempotent: the same ID again, also after a restart,
 	 * finds the same line and its answer instead of saying it twice.
 	 */
-	async say({ sayId, text }: { sayId: SayId; text: string }): Promise<SayOutcome> {
+	async say({ sayId, text: said }: { sayId: SayId; text: string }): Promise<SayOutcome> {
+		const text = this.#scrub(said);
 		const command = ownerCommand(text);
 		if (command !== undefined) {
 			return { kind: "answer", text: await this.#ownerCommand(command, text, `say:${sayId}`) };
@@ -481,10 +490,10 @@ export class Otto {
 		// A read answered from the Snapshot labels the reply itself: the model may word it as it likes, but never as live.
 		// Its age is as of the answer, as the TUI shows it.
 		const at = messages[0]?.timestamp ?? Date.now();
-		const said = answer === "" ? "" : labelled(answer, await this.#readSources(first, last), at);
+		const labelledAnswer = answer === "" ? "" : labelled(answer, await this.#readSources(first, last), at);
 		// A run the gate ended has no last words: what it asks the owner is its answer.
 		const asked = messages.some((message) => message.stopReason === "toolUse") ? await this.#askedBy(last) : [];
-		return { kind: "answer", text: [said, ...asked].filter((part) => part !== "").join("\n") };
+		return { kind: "answer", text: [labelledAnswer, ...asked].filter((part) => part !== "").join("\n") };
 	}
 
 	/**
@@ -717,7 +726,8 @@ export class Otto {
 		});
 	}
 
-	async #sayOverChord(text: string, waitForAnswer: boolean, ctx: Context): Promise<void> {
+	async #sayOverChord(said: string, waitForAnswer: boolean, ctx: Context): Promise<void> {
+		const text = this.#scrub(said);
 		// Answered at once, in the Conversation: there is no answer to wait for.
 		const command = ownerCommand(text);
 		if (command !== undefined) {
@@ -1217,7 +1227,8 @@ export class Otto {
 	 * Resolves once the answer is stored: `already_answered` for one answered before, `not_found` for an unknown ID,
 	 * `invalid` for an empty answer or an option number out of range.
 	 */
-	async answer(id: string, answer: string): Promise<AnswerResult> {
+	async answer(id: string, said: string): Promise<AnswerResult> {
+		const answer = this.#scrub(said);
 		// An answer that delivers nothing (unknown, already answered, invalid) starts no work: the host's wake-up is left
 		// as it is, so an idle Otto stays idle.
 		const checked = await this.#root.commit(

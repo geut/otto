@@ -52,6 +52,16 @@ type Record = NeedsYouItem & {
 	checked?: boolean;
 	/** The audit record of the gated call it was raised for, which gets the answer too. */
 	audit?: string;
+	/** The gated call it was raised for, until it is answered. */
+	call?: GatedCall;
+};
+
+/** The exact call the answer `option` lets through. The decision shows its arguments cut when they are long. */
+export type GatedCall = {
+	option: number;
+	tool: string;
+	/** The whole of its arguments, as JSON. */
+	args: string;
 };
 
 export type NeedsYouValue = { items: Record[] };
@@ -99,8 +109,11 @@ export function needsYouOf(entry: EntryRecord): NeedsYouEntryData | undefined {
 /** Model and owner text, quoted on one line: a reader sees where it starts and ends, whatever it says. */
 const quoted = (text: string) => JSON.stringify(text);
 
-/** What the model is told when the owner answers: the decision context as data, the answer, and to carry on. */
-export function resumePrompt(data: NeedsYouResumeData): string {
+/**
+ * What the model is told when the owner answers: the decision context as data, the answer, and to carry on. When the
+ * answer lets the gated `call` through, the whole call too: only the same arguments pass the gate.
+ */
+export function resumePrompt(data: NeedsYouResumeData, call?: GatedCall): string {
 	const { answer } = data;
 	return [
 		`The owner answered Needs you ${data.id}.`,
@@ -112,6 +125,9 @@ export function resumePrompt(data: NeedsYouResumeData): string {
 		answer.option === undefined
 			? `The owner's answer, in their own words: ${quoted(answer.text)}`
 			: `The owner's answer: option ${answer.option}, ${quoted(answer.text)}`,
+		...(call === undefined || call.option !== answer.option
+			? []
+			: [`The call this lets through, once, with exactly these arguments: ${call.tool} ${call.args}`]),
 		"Carry on with the work you asked about, following the owner's choice. Say briefly what you do next.",
 	].join("\n");
 }
@@ -152,10 +168,11 @@ export const NeedsYouWaiter = defineTask<WaiterInput, WaiterState, null>({
 					// A follow-up: behind a running answer, it waits its turn; on an idle Conversation, it starts a run.
 					await conversation.admit(tx, {
 						type: "input",
-						content: resumePrompt(data),
+						content: resumePrompt(data, record.call),
 						requestId: needsYouRequestId(id),
 						entry: { kind: NEEDS_YOU_RESUME_ENTRY, data },
 					});
+					delete record.call;
 				}
 				return { status: "terminal", outcome: { status: "completed", result: null } };
 			}, context);
@@ -181,6 +198,8 @@ export type RaiseNeedsYou = Pick<NeedsYouItem, "id" | "decision" | "options" | "
 	askedAt: number;
 	/** The audit record (`audit.ts`) of the gated call it is raised for: the commit that records the answer notes it there. */
 	audit?: string;
+	/** That call, which the model gets whole when the answer lets it through. */
+	call?: GatedCall;
 };
 
 /**
@@ -219,6 +238,7 @@ export async function raiseNeedsYou(tx: Tx, conversation: Admitter, ask: RaiseNe
 		conversationId: conversation.id,
 		status: "open",
 		...(ask.audit === undefined ? {} : { audit: ask.audit }),
+		...(ask.call === undefined ? {} : { call: { ...ask.call } }),
 	};
 	doc.items.push(record);
 	return itemOf(record);

@@ -35,7 +35,7 @@ import {
 const NAMES = [
 	["read", "write", "edit", "bash", "list_files"],
 	["laptop_run", "factory_reply", "factory_retry", "factory_start"],
-	["factory_status", "factory_stats", "factory_ticket", "github_issue", "github_pull_request"],
+	["factory_status", "factory_stats", "factory_ticket", "github_issue", "github_pull_request", "github_search"],
 	["linear_issue", "linear_search", "notion_page", "notion_search", "memory_topic", "memory_remember"],
 ].flat();
 /** `<tool> <arguments as JSON>` makes the model call that tool. */
@@ -303,6 +303,7 @@ describe("the gate's Second opinion", () => {
 		await call("factory_ticket", { ticket: LIVE });
 		await call("github_issue", { ref: "geut/otto#1" });
 		await call("github_pull_request", { ref: "geut/otto#1" });
+		await call("github_search", { text: "x" });
 		await call("linear_issue", { issue: "OTT-1" });
 		await call("linear_search", { text: "x" });
 		await call("notion_page", { page: "0123456789abcdef0123456789abcdef" });

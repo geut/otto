@@ -13,6 +13,7 @@ export {
 	githubExtension,
 	NO_GITHUB,
 } from "./github.ts";
+export { githubWritesExtension } from "./github-writes.ts";
 export {
 	JUDGMENT_ENTRY,
 	judgmentHeadline,

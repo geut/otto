@@ -72,6 +72,16 @@ export type Env = SettingsEnv & {
 	 * var. Without it, or with another kind of token, only those tools fail.
 	 */
 	readonly OTTO_GITHUB_TOKEN?: string;
+	/**
+	 * Otto's GitHub App: its App ID, the ID of its installation, its private key (PEM, a secret, never a var), and the
+	 * approved repositories (`owner/repo`, separated by commas, all of one owner). With any of the first three set, Otto
+	 * reads GitHub as the App and doesn't use `OTTO_GITHUB_TOKEN`; without all four, only the GitHub tools fail. With the
+	 * token, the approved repositories alone may be set: Otto searches only those, and without them doesn't search.
+	 */
+	readonly OTTO_GITHUB_APP_ID?: string;
+	readonly OTTO_GITHUB_APP_INSTALLATION_ID?: string;
+	readonly OTTO_GITHUB_APP_PRIVATE_KEY?: string;
+	readonly OTTO_GITHUB_REPOS?: string;
 	/** The GitHub REST API's origin; default `https://api.github.com`. Tests point it at a fake on loopback. */
 	readonly OTTO_GITHUB_API_URL?: string;
 	/**
@@ -152,11 +162,17 @@ export class OttoObject extends DurableObject<Env> {
 				factory,
 				runs,
 				laptop,
-				// The object reads GitHub itself, so it reads while the laptop sleeps. A bad token or origin fails only the
-				// GitHub tools, each time one runs; the client checks them before any request.
+				// The object reads GitHub itself, so it reads while the laptop sleeps. A bad credential or origin
+				// fails only the GitHub tools, each time one runs; the client checks them before any request.
 				github: githubClient({
 					fetch: (input, init) => fetch(input, init),
 					token: env.OTTO_GITHUB_TOKEN,
+					app: {
+						appId: env.OTTO_GITHUB_APP_ID,
+						installationId: env.OTTO_GITHUB_APP_INSTALLATION_ID,
+						privateKey: env.OTTO_GITHUB_APP_PRIVATE_KEY,
+						repos: env.OTTO_GITHUB_REPOS,
+					},
 					apiUrl: env.OTTO_GITHUB_API_URL,
 				}),
 				// Notion too: a missing or refused token or a bad origin fails only the Notion tools.

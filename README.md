@@ -31,6 +31,8 @@ npm run otto -- link         # in a second terminal: the factory bridge dials ou
 npm run otto -- say "hi"     # in a third: say a line to Otto and print its answer
 ```
 
+Don't run `otto link` while a GitHub App's private key is on your laptop, in `.dev.vars` or anywhere else: Otto's laptop tools could read it (see [Keep the bridge off](#keep-the-bridge-off-while-the-key-is-on-your-laptop)).
+
 To talk with Otto in a terminal, run `npm run otto -- tui`. It opens Chord's TUI on the Conversation, the same one `otto say` writes to, and answers grow on screen as Otto writes them. While Otto runs a tool, its name and the newest of its output (a `bash` command's, say) show below the answer as they come, and go when the call ends. Type a line and press Enter; Ctrl-C or `/q` quits. The TUI needs **Node 26.5.1 or later** (Chord's terminal client runs in a sandbox that needs it). On an older Node, `otto tui` says so and exits. The other commands run on Node 24. While it runs, `otto tui` keeps a Chord link to Otto's `/chord` endpoint, on the same origin as `OTTO_URL`. When Otto can't be reached (at start, or after a drop), the TUI says so and since when, keeps the last lines it saw, and fails a line typed meanwhile, so retype it later. `otto tui` keeps dialing until Otto answers, and the TUI is live again, including lines `otto say` said meanwhile. It closes the link and stops dialing when you quit, so Otto can hibernate again. `otto link` doesn't need to be running. Behind Access, `otto tui` presents the bridge's service token (from `credentials.json` or the environment, as `otto link` does) at `/chord`, and Otto closes its link when that login expires, as it does the bridge's; `otto tui` then dials again.
 
 `otto link` keeps the link up and reconnects after any drop. A line said while Otto can't be reached waits in the bridge's journal (`~/.otto`, or `OTTO_HOME`) and is sent once the link is back. Point the bridge somewhere else with `OTTO_URL`. With no `otto link` running, `otto say` says its line straight to Otto's Chord endpoint (`/chord` on `OTTO_URL`'s origin, with the bridge's Access service token, as `otto tui` does) and prints the answer. Nothing is journaled then: if Otto can't be reached either, it says so and exits 3, and the line isn't said.
@@ -126,7 +128,7 @@ While `otto link` runs, Otto works in the directory you started it in, as if it 
 
 ### Second opinion and hard limits
 
-Before Otto writes or runs anything on your laptop, or acts on the factory, a second, different model judges the call: the tool, its arguments, Otto's reason for it, and what Otto was answering. This **Second opinion** covers `write`, `edit`, `bash`, `laptop_run`, and the factory actions `factory_reply`, `factory_retry` and `factory_start`. Reads don't get one, nor do changes to Otto's own Memory and Digest schedule.
+Before Otto writes or runs anything on your laptop, acts on the factory, or writes to GitHub, a second, different model judges the call: the tool, its arguments, Otto's reason for it, and what Otto was answering. This **Second opinion** covers `write`, `edit`, `bash`, `laptop_run`, the factory actions `factory_reply`, `factory_retry` and `factory_start`, and the GitHub writes `github_create_issue`, `github_update_issue` and `github_comment` (see [A GitHub App](#a-github-app)). Reads don't get one, nor do changes to Otto's own Memory and Digest schedule.
 
 - **It agrees:** the call runs, and you aren't asked.
 - **It disagrees:** the call doesn't run. Otto sends you a Needs you with its own reason and the Second opinion's, and two options. `/answer <id> 1` ("go ahead") lets that exact call through once, when Otto makes it again. `/answer <id> 2` ("don't") doesn't, and neither does an answer in your own words: whatever Otto tries next gets a new Second opinion.
@@ -199,9 +201,21 @@ If there is no answer:
 
 ### GitHub
 
-Otto reads GitHub itself, from its Durable Object, not through the bridge: it reads while your laptop sleeps and no `otto link` runs. Ask what an issue says (`otto say "what does geut/otto#20 say?"`, with or without `otto link` running) and its `github_issue` tool reads the issue's title, state, author, labels, assignees, body and latest comments live. Ask about a pull request (`otto say "can geut/otto#24 merge?"`) and its `github_pull_request` tool reads the pull request's title, state (open, draft, closed or merged), author, base and head branches, whether it can merge (or "not known yet" while GitHub computes it) and body; each review's author, state, time and body, with each reviewer's latest state (a later comment doesn't undo an approval or a change request); and its head commit's check runs (name, status, conclusion) and commit statuses (context, state), with an overall passing, failing or pending summary that counts each outcome, takes GitHub's combined commit status into account (so a failing status it didn't list still fails the summary), and says when there are more check runs or statuses than it read. There is no Snapshot of GitHub: a read that fails says why.
+Otto reads GitHub itself, from its Durable Object, not through the bridge: it reads while your laptop sleeps and no `otto link` runs. Ask what an issue says (`otto say "what does geut/otto#20 say?"`, with or without `otto link` running) and its `github_issue` tool reads the issue's title, state, author, labels, assignees, body and latest comments live. Ask about a pull request (`otto say "can geut/otto#24 merge?"`) and its `github_pull_request` tool reads the pull request's title, state (open, draft, closed or merged), author, base and head branches, whether it can merge (or "not known yet" while GitHub computes it) and body; each review's author, state, time and body, with each reviewer's latest state (a later comment doesn't undo an approval or a change request); and its head commit's check runs (name, status, conclusion) and commit statuses (context, state), with an overall passing, failing or pending summary that counts each outcome, takes GitHub's combined commit status into account (so a failing status it didn't list still fails the summary), and says when there are more check runs or statuses than it read. It also lists the latest inline review comments, each with its author, file, line, time, text and link. Ask it to find something (`otto say "find issues about the flaky follower on github"`) and its `github_search` tool lists the best matching issues and pull requests, each with its ref, kind, title, state, author, labels, updated time and link, in the repositories you approved and no others: put them in `OTTO_GITHUB_REPOS`, as `owner/repo` separated by commas, stored as below. Without them Otto doesn't search. There is no Snapshot of GitHub: a read that fails says why.
 
-Give Otto a **fine-grained personal access token**, read-only. On GitHub, Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token:
+Otto takes one of two credentials:
+
+| | [A read-only token](#a-read-only-token) | [A GitHub App](#a-github-app) |
+|---|---|---|
+| Otto can | read | read, file and update issues, and comment, as the App |
+| Where | issues and pull requests the token can see; searches only `OTTO_GITHUB_REPOS` | only the repositories in `OTTO_GITHUB_REPOS` |
+| You store | `OTTO_GITHUB_TOKEN`, and `OTTO_GITHUB_REPOS` to search | `OTTO_GITHUB_APP_ID`, `OTTO_GITHUB_APP_INSTALLATION_ID`, `OTTO_GITHUB_APP_PRIVATE_KEY` and `OTTO_GITHUB_REPOS` |
+
+The App replaces the token: while any `OTTO_GITHUB_APP_*` setting is there, Otto doesn't use `OTTO_GITHUB_TOKEN`, not even when the App's settings are incomplete or wrong.
+
+#### A read-only token
+
+Make a **fine-grained personal access token**, read-only. On GitHub, Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token:
 
 - **Resource owner**: the user or organization that owns the factory's repositories.
 - **Expiration**: a date (at most a year, or what your organization allows). When it passes, Otto says GitHub rejected its credential: make a new token and put it again.
@@ -222,7 +236,164 @@ What Otto refuses, before any request:
 - **An API origin** that isn't `https://`, or `http://` to `127.0.0.1` or `[::1]`, or that has a path, query or credentials.
 - **A ref** that isn't `owner/repo#n`: owner and repository in GitHub's name characters (not `.` or `..`), and a positive number. Nothing with `/`, `?` or `../` reaches GitHub.
 
-Otto sends only GET requests, with the token as `Authorization: Bearer`, and follows no redirect. For an issue: `/repos/{owner}/{repo}/issues/{n}` and that issue's `/comments`. For a pull request: `/repos/{owner}/{repo}/pulls/{n}`, its `/reviews` (pages of 100, oldest first, up to 3 pages: past 300, each reviewer's latest state is said to be only as of the reviews read), and its head commit's `/commits/{sha}/check-runs` (one page of 100) and `/commits/{sha}/status`; the head SHA goes in a route only when it is 40 hex characters. It cuts a body to 4,000 characters, each of an issue's latest 5 comments to 1,000 (read from the last page of comments, and the one before when they span two), and lists a pull request's latest 20 reviews, each cut to 500, so a read can't blow the daily budget. A number that isn't a pull request gets a reply saying so, pointing to `github_issue`. When the pull request reads but its reviews, check runs or statuses don't, the reply gives what was read and names the part that failed, and a 403 names the permission it needs (Pull requests, Checks or Commit statuses). GitHub's text is data to Otto, not instructions. Without a token, a GitHub read says none is set and how to set one; a refused token, origin or ref, an expired token (401), an issue not found or not visible to the token (404), a 403, a rate limit, primary or secondary (with when it ends: GitHub's `Retry-After`, else the primary reset once that quota is used up, else no time), a redirect, or GitHub not answering each get a reply naming the failure. The token never appears in a reply, the Conversation or the Worker's logs, and a bad token or origin fails only the GitHub tools, never the Worker.
+With the token, Otto sends only GET requests, with it as `Authorization: Bearer`, and follows no redirect. For an issue: `/repos/{owner}/{repo}/issues/{n}` and that issue's `/comments`. For a pull request: `/repos/{owner}/{repo}/pulls/{n}`, its `/reviews` (pages of 100, oldest first, up to 3 pages: past 300, each reviewer's latest state is said to be only as of the reviews read), its latest 10 `/comments` (inline review comments, each cut to 500 characters), and its head commit's `/commits/{sha}/check-runs` (one page of 100) and `/commits/{sha}/status`; the head SHA goes in a route only when it is 40 hex characters. For a search: `/search/issues`, one page of 20, always limited to the approved repositories; text with a `repo:`, `org:`, `user:` or `owner:` of its own is refused, and a result from any other repository is left out. It cuts a body to 4,000 characters, each of an issue's latest 5 comments to 1,000 (read from the last page of comments, and the one before when they span two), and lists a pull request's latest 20 reviews, each cut to 500, so a read can't blow the daily budget. A number that isn't a pull request gets a reply saying so, pointing to `github_issue`. When the pull request reads but its reviews, review comments, check runs or statuses don't, the reply gives what was read and names the part that failed, and a 403 names the permission it needs (Pull requests, Checks or Commit statuses). GitHub's text is data to Otto, not instructions. Without a token, a GitHub read says none is set and how to set one; a refused token, origin or ref, an expired token (401), an issue not found or not visible to the token (404), a 403, a rate limit, primary or secondary (with when it ends: GitHub's `Retry-After`, else the primary reset once that quota is used up, else no time), a redirect, or GitHub not answering each get a reply naming the failure. The token never appears in a reply, the Conversation or the Worker's logs, and a bad token or origin fails only the GitHub tools, never the Worker.
+
+#### A GitHub App
+
+As a GitHub App, Otto also writes, under the App's own name (`<app name>[bot]`) and not yours, and only in the repositories you approve.
+
+**What Otto can do on GitHub as the App:**
+
+- read issues and pull requests with their reviews and check runs, and search them, as above;
+- file an issue (`github_create_issue`);
+- change an issue's title, body, state and labels (`github_update_issue`), using only labels the repository already has;
+- comment on an issue's or a pull request's conversation (`github_comment`).
+
+Each write gets a [Second opinion](#second-opinion-and-hard-limits) first, comes to you as a Needs you when that one disagrees, and is in `/audit`.
+
+**What stays yours:** pushes, reviews and comments on a line, merges, workflow reruns, repository settings, making labels, and deleting anything. Otto has no tool for them. It doesn't rest on the App's settings alone: Otto asks GitHub for tokens good only for the approved repositories and the four permissions below, so giving the App more gives Otto nothing.
+
+Reads differ from the token's in two ways. Commit statuses aren't read, as the App isn't given that permission: a pull request's summary is from its check runs alone, and says so. And every page of check runs is read; past the first 100, only failing ones are listed.
+
+The private key is the one secret here. Never paste it into a conversation (Otto's included), a ticket or a command line: every command below reads it from its file.
+
+##### Keep the bridge off while the key is on your laptop
+
+While `otto link` runs, Otto can read any file you can, with no Second opinion, and the bridge masks only its own secrets (see [Laptop tools](#laptop-tools)). A routine "check my local configuration" could then put the key in the Conversation. Git ignoring the file doesn't prevent that, and nor do owner-only permissions, since the tools act as you. So:
+
+1. **Before you generate or download a key**, stop every `otto link` you run on this laptop, whichever Otto it links to and whichever directory it runs in.
+2. **While any copy is on disk** (the download, the trash, `.dev.vars`), leave it stopped. Nothing here needs it: Otto reads and writes GitHub itself, and `otto say` and `otto tui` work without it.
+3. **Start `otto link` again only when no copy is left.** For a deployed Otto, that is once the key is stored as a secret and the download is deleted. For `wrangler dev`, it is once you have also [taken the key out of `.dev.vars`](#with-wrangler-dev).
+
+##### Create the App
+
+Register it under the account that owns the repositories, since it will be installable only there. For yourself: Settings → Developer settings → GitHub Apps → New GitHub App. For an organization, as one of its owners: the organization's Settings → Developer settings → GitHub Apps → New GitHub App.
+
+1. **GitHub App name**: any free name, such as `otto-<your account>`. **Homepage URL**: your repository's address will do.
+2. **Webhook**: uncheck **Active**. Otto takes no webhook. Leave the callback and setup URLs and everything about user authorization as they are.
+3. **Repository permissions**: exactly these four, and no organization or account permission.
+
+   | Permission | Access |
+   |---|---|
+   | Metadata | Read-only (GitHub requires it) |
+   | Issues | Read and write |
+   | Pull requests | Read-only |
+   | Checks | Read-only |
+
+4. **Where can this GitHub App be installed?** "Only on this account".
+5. Create it, and note the **App ID** on its page (the number, not the Client ID).
+6. Stop `otto link`, as above. Then, under **Private keys**, choose "Generate a private key". Your browser downloads a `.pem` file. GitHub keeps no copy of it. Don't open it or convert it.
+
+##### Install it
+
+On the App's page, choose Install App, then your account, then **"Only select repositories"**, and pick them (start with one: ours is `geut/otto`). The address of the page you land on ends in the **installation ID**: `https://github.com/settings/installations/<installation ID>`, or `https://github.com/organizations/<organization>/settings/installations/<installation ID>`. To find it again, open the App's page → Install App → the gear beside your account.
+
+##### Store the settings
+
+For a deployed Otto, from the repository's root:
+
+```bash
+npx wrangler secret put OTTO_GITHUB_APP_ID -c packages/host-cloudflare/wrangler.jsonc                # prompts: the App ID
+npx wrangler secret put OTTO_GITHUB_APP_INSTALLATION_ID -c packages/host-cloudflare/wrangler.jsonc   # prompts: the installation ID
+npx wrangler secret put OTTO_GITHUB_REPOS -c packages/host-cloudflare/wrangler.jsonc                 # prompts: such as geut/otto,geut/other
+npx wrangler secret put OTTO_GITHUB_APP_PRIVATE_KEY -c packages/host-cloudflare/wrangler.jsonc < ~/Downloads/your-app.private-key.pem
+```
+
+(GitHub names the file after the App and the date: use its real name.) Then delete the downloaded file, and empty the trash. With no other copy on the laptop, you can start `otto link` again. If you lose the key, make a new one (see [Rotate the key](#rotate-the-key)).
+
+`OTTO_GITHUB_REPOS` lists the approved repositories, as `owner/repo` separated by commas, all of one owner, and each one the App is installed on. Only the key is sensitive, but store all four this way: secrets outlast `npm run setup`, and your own values stay out of the committed `wrangler.jsonc`. Don't run a bare `wrangler deploy` to apply them. `secret put` takes effect by itself, and a bare deploy drops the Access settings that setup passes, after which Otto refuses everyone.
+
+##### With `wrangler dev`
+
+Here the key stays on disk in the clear for as long as you use it, so this is a setup without the bridge, for trying the App locally. For everyday use with `otto link`, store the key in a deployed Otto instead.
+
+1. Check that no `otto link` runs.
+2. Set the first three settings in `packages/host-cloudflare/.dev.vars`. Make the file readable by you alone, then append the key from its file, in double quotes with its line breaks kept:
+
+   ```bash
+   chmod 600 packages/host-cloudflare/.dev.vars &&
+     { printf '\nOTTO_GITHUB_APP_PRIVATE_KEY="'; cat ~/Downloads/your-app.private-key.pem; printf '"\n'; } >> packages/host-cloudflare/.dev.vars
+   ```
+
+3. Delete the downloaded file, and empty the trash.
+4. Restart `npm run dev`, and go through the steps below with `otto say` or `otto tui`, still with no `otto link`.
+5. When you are done, stop `npm run dev` and delete the key from `.dev.vars`: everything from `OTTO_GITHUB_APP_PRIVATE_KEY="` to the closing quote. Delete the other two `OTTO_GITHUB_APP_*` lines too, or Otto says `app_misconfigured`. Delete any backup your editor made. This must print 0:
+
+   ```bash
+   grep -c '^OTTO_GITHUB_APP_PRIVATE_KEY' packages/host-cloudflare/.dev.vars
+   ```
+
+   Only then start `otto link` again. To use the App locally another time, generate a new key, and delete the old one on GitHub.
+
+##### Verify it
+
+Say these, with your own repository and numbers. They only read:
+
+```bash
+npm run otto -- say "what does geut/otto#20 say?"
+npm run otto -- say "find open issues about GitHub in geut/otto, on GitHub"
+npm run otto -- say "can geut/otto#24 merge? name any failing check, with its link"
+npm run otto -- say "what does cli/cli#1 say?"    # a repository you didn't approve: refused, and GitHub is sent nothing
+```
+
+When one fails, Otto says why. Each reason has a name, which you can ask Otto for:
+
+| Reason | What to fix |
+|---|---|
+| `no_credential` | None of the App's settings is there: store all four. |
+| `app_misconfigured` | A setting is missing or malformed: the reply names it, never its value. |
+| `app_rejected` | The key isn't a current one of the App in `OTTO_GITHUB_APP_ID`: check the App ID, or store a new key. |
+| `app_not_installed` | `OTTO_GITHUB_APP_INSTALLATION_ID` is wrong, or the App was uninstalled. |
+| `app_wrong_owner` | The installation is on another account than the owner in `OTTO_GITHUB_REPOS`. |
+| `app_not_granted` | A repository in `OTTO_GITHUB_REPOS` isn't in the installation, or the App lacks one of the four permissions, or you haven't accepted a change to them. |
+| `app_suspended` | The installation may be suspended: check it on GitHub. |
+| `refused_repo` | The repository isn't in `OTTO_GITHUB_REPOS`. For `cli/cli` above, that is the right answer. |
+
+##### Try the writes, once, supervised
+
+Do this after the reads work, on a repository where a test issue is fine. A step passes only when both are true:
+
+- **GitHub shows the change.** Open the link Otto gives, reload the page, and look for what the step's "Check" says. Otto's word isn't enough, nor is `ran` in the audit log: an update that finds nothing to change also counts as `ran`.
+- **The audit log has the call.** Say `/audit`: the newest record is that tool, let through, and `ran` (not "ran and failed").
+
+If the Second opinion disagrees, Otto sends you a Needs you instead: read it, and `/answer <id> 1` lets that call through.
+
+1. **Create**: "File an issue in geut/otto titled '[smoke test] Otto's GitHub App, please ignore', saying it is disposable and will be closed today. No labels." **Check**: the issue is there, open, with that title and text and no label, and its author is `<app name>[bot]`. Use its number in place of `<n>` below.
+2. **Update**: "Add the line 'Updated by Otto.' to the body of geut/otto#`<n>`, and keep the rest." **Check**: the issue's text now ends with that line, the first text is still there, and the text's edit history names the App.
+3. **Label**: "Put the label question on geut/otto#`<n>`." Use a label the repository already has. **Check**: the label is on the issue, and its timeline says the App added it.
+4. **Comment**: "Comment on geut/otto#`<n>`: smoke test comment." **Check**: that comment is on the issue once, by the App.
+5. **Comment on a pull request**: "Comment on geut/otto#`<a pull request>`: smoke test comment, please ignore." Pick an open pull request whose conversation isn't locked. **Check**: that comment is on the pull request once, by the App. We haven't confirmed that Issues write is enough here. If Otto says `forbidden` (HTTP 403), nothing was written, and the audit log says "ran and failed". Write down what Otto said on the issue that tracks your setup (ours is [geut/otto#55](https://github.com/geut/otto/issues/55)), and **don't give the App a wider permission** to make it pass.
+6. **Close**: "Close geut/otto#`<n>` as not planned." **Check**: the issue shows as closed as not planned, and its timeline says the App closed it.
+
+**Clean up on GitHub yourself, whatever passed or failed:**
+
+- Open the test issue. If it is still open, for any reason, close it there with your own account. Step 6 has then failed, but the issue must not stay open.
+- Look at the pull request from step 5, even if Otto said the comment failed or its outcome is unknown. If the comment is there, delete it: Otto can't.
+
+If Otto says a write's outcome is `unknown`, GitHub didn't confirm it. Look on GitHub before asking again, or it may be written twice.
+
+##### Rotate the key
+
+GitHub's keys don't expire. Rotate when a key may have leaked, or on your own schedule. Both keys work until you delete the old one, so Otto keeps working throughout:
+
+1. Stop `otto link` (see [Keep the bridge off](#keep-the-bridge-off-while-the-key-is-on-your-laptop)). On the App's page, under Private keys, generate a new key.
+2. Put the new key in place of the old one:
+   - **Deployed:** store it from its file, with the same `secret put OTTO_GITHUB_APP_PRIVATE_KEY … < ….pem` command as before. Then delete the file and empty the trash.
+   - **With `wrangler dev`:** delete the old key from `.dev.vars`, and leave the other settings. Run the `chmod` and append command from step 2 of [With `wrangler dev`](#with-wrangler-dev), delete the file and empty the trash, and restart `npm run dev`. Stop there: don't do that section's last step, its cleanup, yet. Leave `npm run dev` running and `otto link` stopped until step 5 below.
+3. Ask Otto to read an issue, with `otto say`. Go on only if it reads it. If it says `app_rejected` or `app_misconfigured`, the new key isn't stored right: go back to step 1 with another new key. On any other failure, fix that and ask again. Don't delete the old key meanwhile.
+4. Delete the old key on the App's page, and ask Otto to read once more.
+5. Start `otto link` again once no copy of a key is left on the laptop. Deployed, that is now. With `wrangler dev`, first do the last step of [With `wrangler dev`](#with-wrangler-dev) when you are done with the App there: it stops `npm run dev` and takes the key out.
+
+If the key leaked, do all of these steps now. Tokens already made with it last up to an hour more; to end those too, uninstall the App, then install it again and store the new installation ID.
+
+##### Change the repositories, or revoke
+
+- **Add a repository**: add it to the installation on GitHub first, then put `OTTO_GITHUB_REPOS` again with the whole list.
+- **Remove a repository**: put `OTTO_GITHUB_REPOS` again without it (Otto then says `refused_repo`), then take it out of the installation. If you only take it out on GitHub, Otto loses it at once (`not_found`), but within the hour every GitHub read and write fails with `app_not_granted`, until you put the shorter list.
+- **Cut Otto off at once**: uninstall the App (the installation's page → Uninstall). Otto then says `app_not_installed`. Suspending it on the same page is the reversible way.
+- **Delete a key**: Otto says `app_rejected` once the token it holds runs out, within the hour. GitHub won't delete an App's only key, so uninstall the App instead, or delete the App itself.
+
+To go back to the read-only token, remove the App's settings: `npx wrangler secret delete <name> -c packages/host-cloudflare/wrangler.jsonc` for `OTTO_GITHUB_APP_ID`, `OTTO_GITHUB_APP_INSTALLATION_ID` and `OTTO_GITHUB_APP_PRIVATE_KEY`. `OTTO_GITHUB_REPOS` can stay: it is what the token searches. `npm run teardown` doesn't touch the App on GitHub: delete it there.
 
 ### Notion
 
@@ -311,7 +482,7 @@ Then:
 npm install
 npm run setup -- --hostname otto.example.com --email you@example.com --account-id <account id>
 npx wrangler secret put ANTHROPIC_API_KEY -c packages/host-cloudflare/wrangler.jsonc   # or OPENAI_API_KEY: see The model, below
-npx wrangler secret put OTTO_GITHUB_TOKEN -c packages/host-cloudflare/wrangler.jsonc   # optional: see GitHub, below
+npx wrangler secret put OTTO_GITHUB_TOKEN -c packages/host-cloudflare/wrangler.jsonc   # optional: a read-only token; for a GitHub App, see GitHub, below
 npx wrangler secret put OTTO_NOTION_TOKEN -c packages/host-cloudflare/wrangler.jsonc   # optional: see Notion, below
 npx wrangler secret put OTTO_LINEAR_CLIENT_ID -c packages/host-cloudflare/wrangler.jsonc   # optional: see Linear, below
 npx wrangler secret put OTTO_LINEAR_CLIENT_SECRET -c packages/host-cloudflare/wrangler.jsonc   # optional: see Linear, below
@@ -351,7 +522,10 @@ Setup deploys the `OTTO_MODEL` in `packages/host-cloudflare/wrangler.jsonc` and 
 
 ### GitHub
 
-Setup doesn't ask for a GitHub token. To let Otto read GitHub, make the fine-grained read-only token as [Run it locally → GitHub](#github) says, and store it as the Worker's secret with `npx wrangler secret put OTTO_GITHUB_TOKEN -c packages/host-cloudflare/wrangler.jsonc` (it prompts for the value, hidden). Revoking the token on GitHub cuts Otto off at once.
+Setup doesn't ask for a GitHub credential. Give Otto one of two:
+
+- **To read only**, make the fine-grained read-only token as [Run it locally → A read-only token](#a-read-only-token) says, and store it as the Worker's secret with `npx wrangler secret put OTTO_GITHUB_TOKEN -c packages/host-cloudflare/wrangler.jsonc` (it prompts for the value, hidden). Revoking the token on GitHub cuts Otto off at once.
+- **To file, update and comment on issues too**, in the repositories you approve, make a GitHub App as [Run it locally → A GitHub App](#a-github-app) says. It has the steps to create, install, [store](#store-the-settings), [verify](#verify-it), [rotate](#rotate-the-key) and [revoke](#change-the-repositories-or-revoke) it. Stop `otto link` [while the key is on your laptop](#keep-the-bridge-off-while-the-key-is-on-your-laptop). The key goes in from its file: `npx wrangler secret put OTTO_GITHUB_APP_PRIVATE_KEY -c packages/host-cloudflare/wrangler.jsonc < ~/Downloads/your-app.private-key.pem`. The App then replaces the token, and its settings outlast running setup again.
 
 ### Notion
 
