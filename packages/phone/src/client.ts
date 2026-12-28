@@ -7,7 +7,15 @@ import { createHost, type Host, isChordError, type Link } from "@earendil-works/
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import type { NativeWatchable, Watchable } from "@earendil-works/chord/watch";
 import { Character, DEFAULT_NAME } from "@otto/core/character";
-import { Conversation, type OttoPrincipal, type RunningTool } from "@otto/core/conversation";
+import {
+	type AnswerOutcome,
+	Conversation,
+	type NeedsYouAsked,
+	type NeedsYouOpen,
+	type OpenGatedCall,
+	type OttoPrincipal,
+	type RunningTool,
+} from "@otto/core/conversation";
 import { FactoryReach } from "@otto/core/factory-reach";
 import { Push } from "@otto/core/push";
 import type { Session } from "./session.ts";
@@ -20,6 +28,13 @@ import type { Line } from "./view.ts";
  */
 export type Reach = "connecting" | "up" | "down" | "logged_out";
 
+/** One open Needs you: `call` is the whole gated call its option 1 lets through, when it was raised for one. */
+export type OpenNeedsYou = Readonly<NeedsYouOpen> & {
+	readonly call?: { readonly tool: string; readonly args: string };
+	/** When Otto asked it (ms since the epoch, Otto's clock). */
+	readonly askedAt: number;
+};
+
 export type PhoneState = {
 	/** Otto's name (Otto's `Character`), as Otto last said; "Otto" until it said one. */
 	readonly name: string;
@@ -31,8 +46,8 @@ export type PhoneState = {
 	readonly answer: string;
 	/** The tools Otto is running, with their output so far; empty when none runs. */
 	readonly runningTools: readonly RunningTool[];
-	/** The IDs of the open Needs you items, oldest first, as Otto last said; undefined until Otto said them. */
-	readonly needsYou?: readonly string[];
+	/** The open Needs you items, oldest first, as Otto last said; undefined until Otto said them, their gated calls and when they were asked. */
+	readonly needsYou?: readonly OpenNeedsYou[];
 	/**
 	 * Whether Otto reaches the factory, and when Otto's Snapshot was taken (Otto's `FactoryReach`), as Otto last said;
 	 * undefined until Otto said it. Live only while `reach` is `up`.
@@ -95,6 +110,20 @@ export class SayFailure extends Error {
 	}
 }
 
+/**
+ * An answer to a Needs you with no outcome from Otto: it never left the phone (`not_sent`), or it went out and Otto may
+ * have recorded it (`unconfirmed`).
+ */
+export class AnswerFailure extends Error {
+	readonly outcome: "not_sent" | "unconfirmed";
+
+	constructor(outcome: "not_sent" | "unconfirmed", message: string) {
+		super(message);
+		this.name = "AnswerFailure";
+		this.outcome = outcome;
+	}
+}
+
 /** The phone's copy of Otto's Conversation, and how to say a line to Otto. */
 export class PhoneLink {
 	readonly #options: PhoneLinkOptions;
@@ -116,6 +145,8 @@ export class PhoneLink {
 	/** Counts drops, so a session check that a newer drop or link overtook is ignored. */
 	#drops = 0;
 	#stopped = false;
+	/** The request ID of each answer sent and not confirmed, by its Needs you and answer: sent again, it keeps its ID. */
+	readonly #answers = new Map<string, string>();
 
 	constructor(options: PhoneLinkOptions) {
 		this.#options = options;
@@ -160,7 +191,35 @@ export class PhoneLink {
 		this.#follow(conversation.entries, (entries) => this.#set({ entries }));
 		this.#follow(conversation.answering, (answering) => this.#set({ answering }));
 		this.#follow(conversation.answer, (answer) => this.#set({ answer }));
-		this.#follow(conversation.needsYou, (items) => this.#set({ needsYou: items.map((item) => item.id) }));
+		let calls: readonly OpenGatedCall[] | undefined;
+		let asked: readonly NeedsYouAsked[] | undefined;
+		let items: readonly NeedsYouOpen[] | undefined;
+		const itemsKnown = () => {
+			if (calls === undefined || asked === undefined || items === undefined) return;
+			const byId = new Map(calls.map(({ needsYou, tool, args }) => [needsYou, { tool, args }]));
+			const askedAt = new Map(asked.map(({ needsYou, at }) => [needsYou, at]));
+			// The members of one change may come one after the other: they are taken together.
+			if (!items.every(({ id }) => askedAt.has(id))) return;
+			this.#set({
+				needsYou: items.map((each) => {
+					const item = { ...each, askedAt: askedAt.get(each.id) as number };
+					const call = byId.get(item.id);
+					return call === undefined ? item : { ...item, call };
+				}),
+			});
+		};
+		this.#follow(conversation.gatedCalls, (value) => {
+			calls = value;
+			itemsKnown();
+		});
+		this.#follow(conversation.needsYouAsked, (value) => {
+			asked = value;
+			itemsKnown();
+		});
+		this.#follow(conversation.needsYou, (value) => {
+			items = value;
+			itemsKnown();
+		});
 		this.#follow(conversation.runningTools, (runningTools) => this.#set({ runningTools }));
 		// Held beside the Conversation, on the same link: live whenever the Conversation is.
 		const factory = holdFactoryReach(host);
@@ -251,14 +310,37 @@ export class PhoneLink {
 			if ((error as { code?: unknown } | null)?.code === "unanswered") {
 				throw new SayFailure("unanswered", error instanceof Error ? error.message : String(error));
 			}
-			throw new SayFailure(
-				"unconfirmed",
-				isChordError(error, "unavailable") || this.#state.reach !== "up"
-					? "the link to Otto dropped before Otto confirmed it"
-					: error instanceof Error
-						? error.message
-						: String(error),
-			);
+			throw new SayFailure("unconfirmed", this.#unconfirmed(error));
+		}
+	}
+
+	/** Why Otto didn't confirm a call that went out and failed with `error`. */
+	#unconfirmed(error: unknown): string {
+		if (isChordError(error, "unavailable") || this.#state.reach !== "up") {
+			return "the link to Otto dropped before Otto confirmed it";
+		}
+		return error instanceof Error ? error.message : String(error);
+	}
+
+	/**
+	 * Answers the Needs you `id` with an option's number (1-based) or the owner's own words, and resolves to what Otto
+	 * says it came to. Rejects with an `AnswerFailure` when Otto didn't say. The same answer again after that goes under
+	 * the same request ID, so Otto gives its first outcome and never records it twice.
+	 */
+	async answer(id: string, answer: string): Promise<AnswerOutcome> {
+		const conversation = this.#conversation;
+		if (this.#stopped || conversation === undefined || this.#state.reach !== "up") {
+			throw new AnswerFailure("not_sent", "Otto can't be reached");
+		}
+		const key = JSON.stringify([id, answer]);
+		const requestId = this.#answers.get(key) ?? crypto.randomUUID();
+		this.#answers.set(key, requestId);
+		try {
+			const outcome = await conversation.answerNeedsYou({ needsYou: id, answer, requestId }, context);
+			this.#answers.delete(key);
+			return outcome;
+		} catch (error) {
+			throw new AnswerFailure("unconfirmed", this.#unconfirmed(error));
 		}
 	}
 

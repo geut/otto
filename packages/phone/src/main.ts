@@ -3,15 +3,18 @@
 // HTML; a link Otto writes is an `<a>` made here, its label text too.
 import { type WebSocketLike, webSocketLink } from "@earendil-works/chord";
 import { needsYouUrl } from "@otto/core/conversation";
+import { Answers, type Choice, type Controls, controlsOf, lineControls } from "./answers.ts";
 import { BANNER_TICK_MS, factoryText } from "./banner.ts";
-import { chordUrl, PhoneLink, type PhoneState, SayFailure } from "./client.ts";
+import { AnswerFailure, chordUrl, type OpenNeedsYou, PhoneLink, type PhoneState, SayFailure } from "./client.ts";
+import { controlsIn, drawControls, reveal } from "./controls.ts";
 import { deepLinkAction, deepLinkOf, deepLinkText, withoutDeepLink } from "./deeplink.ts";
 import { fitBodies, keepSource } from "./fit.ts";
 import { linkInForeground, reachText } from "./foreground.ts";
 import { drawnParts } from "./links.ts";
 import { isIos, type NotificationState, notificationState, notificationText } from "./notify.ts";
+import { pickerEntries, pickerText, type Suggestion, step, suggestionsFor } from "./picker.ts";
 import { checkSession, START_URL } from "./session.ts";
-import { bodyParts, type LineView, lineView, Outbox, type Said, toolViews } from "./view.ts";
+import { bodyParts, type LineView, lineView, Outbox, type Said, toolViews, visible } from "./view.ts";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const heading = document.querySelector("h1") as HTMLElement;
@@ -30,8 +33,22 @@ const notifications = $<HTMLElement>("notifications");
 const notificationsText = $<HTMLParagraphElement>("notifications-text");
 const notificationsOn = $<HTMLButtonElement>("notifications-on");
 const opened = $<HTMLParagraphElement>("opened");
+const openedControls = $<HTMLElement>("opened-controls");
+const answered = $<HTMLParagraphElement>("answered");
+const suggestions = $<HTMLElement>("suggestions");
+const suggested = $<HTMLParagraphElement>("suggested");
+const answerOne = $<HTMLButtonElement>("answer-one");
+const answerCount = $<HTMLElement>("answer-count");
+const picker = $<HTMLDialogElement>("picker");
+const pickerSays = $<HTMLParagraphElement>("picker-text");
+const pickerList = $<HTMLUListElement>("picker-list");
+const pickerItem = $<HTMLElement>("picker-item");
+const pickerBack = $<HTMLButtonElement>("picker-back");
+const pickerClose = $<HTMLButtonElement>("picker-close");
+const pickerAnswered = $<HTMLParagraphElement>("picker-answered");
 
 const said = new Outbox();
+const answers = new Answers();
 
 const element = <K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text?: string) => {
 	const node = document.createElement(tag);
@@ -195,10 +212,12 @@ for (const event of ["wheel", "touchstart", "keydown"] as const) {
 }
 input.addEventListener("focus", unpin);
 
-/** Scrolls the pinned line's top, where the decision is, to the top of the view: a long Needs you may be taller. */
+const lineOf = (id: string) => log.querySelector<HTMLLIElement>(`[data-id="${CSS.escape(id)}"]`);
+
+/** Scrolls to the pinned line, with an answer button in view. */
 function toMarked(): void {
-	if (pinned === undefined) return;
-	log.querySelector<HTMLLIElement>(`[data-id="${CSS.escape(pinned)}"]`)?.scrollIntoView({ block: "start" });
+	const item = pinned === undefined ? null : lineOf(pinned);
+	if (item !== null) reveal(conversation, item);
 }
 
 function mark(item: HTMLLIElement): void {
@@ -218,18 +237,192 @@ function openAt(state: PhoneState): void {
 	opened.hidden = opened.textContent === "";
 	if (action.kind !== "line") {
 		toEnd();
+		if (action.kind !== "older") return;
+		landed = id;
+		drawLanded(state);
+		const controls = controlsIn(openedControls);
+		if (controls === null) return;
+		reveal(openedControls, controls);
+		controls.focus({ preventScroll: true });
 		return;
 	}
 	marked = action.lineId;
 	pinned = marked;
-	const item = log.querySelector<HTMLLIElement>(`[data-id="${CSS.escape(marked)}"]`);
+	const item = lineOf(marked);
 	if (item === null) return;
 	mark(item);
 	toMarked();
+	controlsIn(item)?.focus({ preventScroll: true });
+}
+
+/** The Needs you the app opened at whose line is older than the lines shown: its controls show under the header. */
+let landed: string | undefined;
+
+function drawLanded(state: PhoneState): Controls | undefined {
+	const { needsYou: open } = state;
+	const controls = landed === undefined ? undefined : controlsOf(landed, { open }, answers.of(landed));
+	drawControls(openedControls, controls, { up: state.reach === "up", reasoning: true, send: answerNeedsYou });
+	openedControls.hidden = controls === undefined;
+	return controls;
+}
+
+/** What the page said about the Needs you it opened at goes, unless its controls there can still answer it. */
+function dismissOpened(): void {
+	if (openedControls.querySelector("button") !== null) return;
+	opened.hidden = true;
+	landed = undefined;
+	drawLanded(phone.state);
+}
+
+/** What was last said of each Needs you's answer, and the decision it is about, kept once it is no longer open. */
+const told = new Map<string, { readonly status: string; readonly decision: string }>();
+
+/** Tells a screen reader what changed since the last render; what a Needs you shows when first drawn is no change. */
+function announce(shown: readonly Controls[]): void {
+	const news: string[] = [];
+	for (const controls of shown) {
+		const last = told.get(controls.id);
+		const decision = "item" in controls ? controls.item.decision : (last?.decision ?? controls.id);
+		if (last?.status === controls.status) continue;
+		told.set(controls.id, { status: controls.status, decision });
+		if (last !== undefined && controls.status !== "") news.push(visible(`${controls.status} Needs you: ${decision}`));
+	}
+	// Behind the open picker, a screen reader hears nothing of the page.
+	if (news.length > 0) (picker.open ? pickerAnswered : answered).textContent = news.join("\n");
+}
+
+/** The Needs you picked in the open picker, whose controls it shows; undefined while it shows the list. */
+let picked: string | undefined;
+
+/** The picker's entries drawn, by their Needs you: kept as the list changes, so the keyboard's focus is too. */
+const pickerNodes = new Map<string, HTMLLIElement>();
+
+function pickerNode(id: string): HTMLLIElement {
+	const known = pickerNodes.get(id);
+	if (known !== undefined) return known;
+	const button = element("button", "entry");
+	button.type = "button";
+	button.append(element("span", "decision"), element("span", "about"));
+	button.addEventListener("click", () => {
+		picked = id;
+		render();
+		picker.scrollTop = 0;
+		controlsIn(pickerItem)?.focus({ preventScroll: true });
+	});
+	const node = element("li", "");
+	node.append(button);
+	pickerNodes.set(id, node);
+	return node;
+}
+
+const entryButtons = () => [...pickerList.querySelectorAll("button")];
+
+/** Draws the composer's "Answer" button and, while it is open, the picker; gives the controls the picker shows. */
+function drawPicker(state: PhoneState): Controls | undefined {
+	const { needsYou: open } = state;
+	const up = state.reach === "up";
+	const entries = open === undefined ? undefined : pickerEntries(open, answers, Date.now());
+	const count = entries?.length ?? 0;
+	const hadFocus = document.activeElement === answerOne;
+	answerCount.textContent = `(${count})`;
+	answerOne.hidden = count === 0;
+	if (hadFocus && answerOne.hidden) input.focus();
+	if (!picker.open) return undefined;
+
+	const controls = picked === undefined ? undefined : controlsOf(picked, { open }, answers.of(picked));
+	const listed = picked === undefined;
+	const text = listed ? pickerText(entries, up) : up ? "" : "Otto can't be reached now, so it can't take an answer.";
+	if (pickerSays.textContent !== text) pickerSays.textContent = text;
+
+	const focused = entryButtons().indexOf(document.activeElement as HTMLButtonElement);
+	const nodes = (entries ?? []).map((entry) => {
+		const node = pickerNode(entry.id);
+		for (const part of ["decision", "about"] as const) {
+			const shown = node.querySelector(`.${part}`) as HTMLElement;
+			if (shown.textContent !== entry[part]) shown.textContent = entry[part];
+		}
+		return node;
+	});
+	place(pickerList, nodes);
+	pickerList.hidden = !listed;
+	// The entry with the focus was answered elsewhere: the focus goes to the one now in its place.
+	if (listed && focused >= 0 && !pickerList.contains(document.activeElement)) {
+		const left = entryButtons();
+		(left[Math.min(focused, left.length - 1)] ?? pickerClose).focus();
+	}
+
+	drawControls(pickerItem, controls, { up, reasoning: true, send: answerNeedsYou });
+	pickerItem.hidden = listed;
+	pickerBack.hidden = listed;
+	return controls;
+}
+
+/** While the picker is open, its ages are worded again as the banner's is. */
+let pickerTick: ReturnType<typeof setInterval> | undefined;
+
+function openPicker(): void {
+	if (picker.open) return;
+	pickerAnswered.textContent = "";
+	picker.showModal();
+	render();
+	// From the top, even when the first entry is taller than the picker.
+	(entryButtons()[0] ?? pickerClose).focus({ preventScroll: true });
+	pickerTick = setInterval(() => drawPicker(phone.state), BANNER_TICK_MS);
+}
+answerOne.addEventListener("click", openPicker);
+pickerClose.addEventListener("click", () => picker.close());
+pickerBack.addEventListener("click", () => {
+	const from = picked;
+	picked = undefined;
+	render();
+	const entry = from === undefined ? undefined : pickerNodes.get(from)?.querySelector("button");
+	(entry?.isConnected ? entry : (entryButtons()[0] ?? pickerClose)).focus();
+});
+// Escape closes it too, as the browser does for any modal dialog.
+picker.addEventListener("close", () => {
+	clearInterval(pickerTick);
+	picked = undefined;
+	drawControls(pickerItem, undefined, { up: false, send: answerNeedsYou });
+	pickerNodes.clear();
+	pickerList.replaceChildren();
+	input.focus();
+	// The browser may have given it the focus already, but left the caret in what the picker showed: typing would go nowhere.
+	input.setSelectionRange(input.selectionStart, input.selectionEnd);
+});
+pickerList.addEventListener("keydown", (event) => {
+	if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+	const buttons = entryButtons();
+	const at = buttons.indexOf(document.activeElement as HTMLButtonElement);
+	if (at < 0) return;
+	event.preventDefault();
+	buttons[step(at, event.key === "ArrowDown" ? 1 : -1, buttons.length)]?.focus();
+});
+
+/** Sends the owner's `choice` for `item`, unless an answer to it is on its way or settled. */
+async function answerNeedsYou(item: OpenNeedsYou, choice: Choice): Promise<void> {
+	if (!answers.begin(item, choice)) return;
+	render();
+	try {
+		answers.settled(item.id, await phone.answer(item.id, choice.answer));
+	} catch (error) {
+		const outcome = error instanceof AnswerFailure ? error.outcome : "unconfirmed";
+		answers.failed(item.id, outcome, error instanceof Error ? error.message : String(error));
+	}
+	render();
+}
+
+/** Makes `nodes` the children of `list`, moving none that is in its place already: a moved node loses the focus. */
+function place(list: HTMLElement, nodes: readonly HTMLElement[]): void {
+	const kept = new Set<Element>(nodes);
+	for (const child of [...list.children]) if (!kept.has(child)) child.remove();
+	for (const [i, node] of nodes.entries()) {
+		if (list.children[i] !== node) list.insertBefore(node, list.children[i] ?? null);
+	}
 }
 
 function render(state: PhoneState = phone.state): void {
-	const follow = atEnd();
+	// Not while the owner writes an answer in a line: it stays where they write.
+	const follow = atEnd() && !(document.activeElement instanceof HTMLInputElement);
 	said.sync(state.entries);
 	showName(state.name);
 	// Lines are kept by id: a line already drawn is drawn again only if it changed.
@@ -238,20 +431,28 @@ function render(state: PhoneState = phone.state): void {
 	const drawn: HTMLLIElement[] = [];
 	for (const entry of state.entries) {
 		next.set(entry.id, entry.text);
-		const old =
-			rendered.get(entry.id) === entry.text
-				? log.querySelector<HTMLLIElement>(`[data-id="${CSS.escape(entry.id)}"]`)
-				: null;
+		const old = rendered.get(entry.id) === entry.text ? lineOf(entry.id) : null;
 		const node = old ?? lineNode(lineView(entry), state.name);
 		if (old === null) drawn.push(node);
 		nodes.push(node);
 	}
-	// Only when a line changed: taking a line out and back, as Otto's answer grows, would lose a tap or the focus on its link.
-	if (nodes.length !== log.children.length || nodes.some((node, i) => node !== log.children[i])) {
-		log.replaceChildren(...nodes);
-	}
+	place(log, nodes);
 	for (const node of drawn) fitBodies(ottoBodies(node));
 	rendered = next;
+
+	answers.saw(state.entries);
+	const known = { open: state.needsYou };
+	const shown: Controls[] = [];
+	for (const [i, entry] of state.entries.entries()) {
+		const controls = lineControls(entry, known, answers);
+		drawControls(nodes[i] as HTMLLIElement, controls, { up: state.reach === "up", send: answerNeedsYou });
+		if (controls !== undefined) shown.push(controls);
+	}
+	const older = drawLanded(state);
+	if (older !== undefined) shown.push(older);
+	const inPicker = drawPicker(state);
+	if (inPicker !== undefined) shown.push(inPicker);
+	announce(shown);
 
 	const writing = state.answering && state.answer !== "";
 	answer.replaceChildren(
@@ -462,21 +663,28 @@ async function say(text: string): Promise<void> {
 // A deep link not used yet goes through the login with the app, in its URL.
 login.addEventListener("click", () => location.assign(opening === undefined ? START_URL : needsYouUrl(opening)));
 // What the page said about the Needs you it opened at goes once read: a tap on it, or the owner's next line.
-opened.addEventListener("click", () => {
-	opened.hidden = true;
-});
+opened.addEventListener("click", dismissOpened);
 
 form.addEventListener("submit", (event) => {
 	event.preventDefault();
 	const text = input.value.trim();
 	if (text === "") return;
 	input.value = "";
-	opened.hidden = true;
-	fit();
+	typed();
+	// Alone, it names no Needs you: the picker does.
+	if (text === "/answer") {
+		openPicker();
+		return;
+	}
+	dismissOpened();
 	void say(text);
 });
 // Enter sends on a keyboard with Shift for a new line; a phone's return key adds a line, and the button sends.
 input.addEventListener("keydown", (event) => {
+	if (offered.length > 0 && !event.isComposing && !event.shiftKey && suggestionKey(event.key)) {
+		event.preventDefault();
+		return;
+	}
 	if (event.key === "Enter" && !event.shiftKey && !event.isComposing && matchMedia("(pointer: fine)").matches) {
 		event.preventDefault();
 		form.requestSubmit();
@@ -488,7 +696,71 @@ function fit(): void {
 	input.style.height = "auto";
 	input.style.height = `${Math.min(input.scrollHeight, 160)}px`;
 }
-input.addEventListener("input", fit);
+
+/** The commands suggested now, and which of them Enter takes. */
+let offered: readonly Suggestion[] = [];
+let active = 0;
+
+function offer(next: readonly Suggestion[]): void {
+	offered = next;
+	active = 0;
+	suggestions.replaceChildren(
+		...offered.map((suggestion, i) => {
+			const option = element("div", "");
+			option.id = `suggestion-${i}`;
+			option.setAttribute("role", "option");
+			option.append(
+				element("span", "command", suggestion.command),
+				" ",
+				element("span", "description", suggestion.description),
+			);
+			// The composer keeps the focus, and a phone its keyboard.
+			option.addEventListener("mousedown", (event) => event.preventDefault());
+			option.addEventListener("click", () => take(suggestion));
+			return option;
+		}),
+	);
+	suggestions.hidden = offered.length === 0;
+	const count = offered.length === 1 ? "1 command" : `${offered.length} commands`;
+	const says = offered.length === 0 ? "" : `${count} suggested. Arrow keys choose, Enter takes one.`;
+	if (suggested.textContent !== says) suggested.textContent = says;
+	activate(0);
+}
+
+function activate(at: number): void {
+	active = at;
+	for (const [i, option] of [...suggestions.children].entries()) {
+		option.setAttribute("aria-selected", String(i === active));
+	}
+	if (offered.length === 0) input.removeAttribute("aria-activedescendant");
+	else input.setAttribute("aria-activedescendant", `suggestion-${active}`);
+}
+
+/** A key typed while commands are suggested; whether it was for them. */
+function suggestionKey(key: string): boolean {
+	const chosen = offered[active];
+	if (key === "ArrowDown" || key === "ArrowUp") activate(step(active, key === "ArrowDown" ? 1 : -1, offered.length));
+	else if (key === "Escape") offer([]);
+	else if (key === "Enter" && chosen !== undefined) take(chosen);
+	else return false;
+	return true;
+}
+
+/** `/answer` opens the picker; any other command is said to Otto as if typed. */
+function take({ command }: Suggestion): void {
+	input.value = command;
+	form.requestSubmit();
+}
+
+/** The composer's text changed. */
+function typed(): void {
+	fit();
+	offer(suggestionsFor(input.value));
+}
+input.addEventListener("input", typed);
+// The suggestions' keys are the composer's: they go when the focus does, and come back with it.
+input.addEventListener("blur", () => offer([]));
+input.addEventListener("focus", () => offer(suggestionsFor(input.value)));
 
 // The app's shell follows the visual viewport: where the browser shrinks only that for the on-screen keyboard (and may
 // scroll the page under it, as iOS does), the shell shrinks and moves with it, so the composer stays above the keyboard.

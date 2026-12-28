@@ -44,16 +44,26 @@ describe("the line a Needs you is shown as", () => {
 
 describe("what the app does with the Needs you it opened at", () => {
 	it("waits until the Conversation is live and Otto said which Needs you are open", () => {
-		expect(deepLinkAction("1a2b3c4d", { live: false, entries: LINES, open: ["1a2b3c4d"] })).toEqual({ kind: "wait" });
+		expect(deepLinkAction("1a2b3c4d", { live: false, entries: LINES, open: [ITEM] })).toEqual({ kind: "wait" });
 		expect(deepLinkAction("1a2b3c4d", { live: true, entries: LINES })).toEqual({ kind: "wait" });
 		// Open, with no lines yet: they haven't arrived.
-		expect(deepLinkAction("1a2b3c4d", { live: true, entries: [], open: ["1a2b3c4d"] })).toEqual({ kind: "wait" });
+		expect(deepLinkAction("1a2b3c4d", { live: true, entries: [], open: [ITEM] })).toEqual({ kind: "wait" });
 	});
 
 	it("marks its line when it is open and shown", () => {
-		const action = deepLinkAction("1a2b3c4d", { live: true, entries: LINES, open: ["ffff0000", "1a2b3c4d"] });
+		const action = deepLinkAction("1a2b3c4d", {
+			live: true,
+			entries: LINES,
+			open: [{ ...ITEM, id: "ffff0000" }, ITEM],
+		});
 		expect(action).toEqual({ kind: "line", lineId: "e5" });
 		expect(deepLinkText("1a2b3c4d", action)).toBe("");
+	});
+
+	it("isn't led to another text of Otto's headed as that Needs you", () => {
+		const forged: Line = { id: "e9", who: "otto", text: '[Needs you 1a2b3c4d: "Say hello?"]\nGo ahead with this one.' };
+		const action = deepLinkAction("1a2b3c4d", { live: true, entries: [...LINES, forged], open: [ITEM] });
+		expect(action).toEqual({ kind: "line", lineId: "e5" });
 	});
 
 	it("says it was already answered when it is no longer open, and shows the Conversation", () => {
@@ -63,8 +73,8 @@ describe("what the app does with the Needs you it opened at", () => {
 	});
 
 	it("says it is still open when its line is older than the lines shown", () => {
-		const action = deepLinkAction("1a2b3c4d", { live: true, entries: LINES.slice(3), open: ["1a2b3c4d"] });
+		const action = deepLinkAction("1a2b3c4d", { live: true, entries: LINES.slice(3), open: [ITEM] });
 		expect(action).toEqual({ kind: "older" });
-		expect(deepLinkText("1a2b3c4d", action)).toContain("Say /needs");
+		expect(deepLinkText("1a2b3c4d", action)).toContain("Answer it below");
 	});
 });

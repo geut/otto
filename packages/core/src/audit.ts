@@ -29,7 +29,12 @@ export type AuditVerdict =
 			needsYou: string;
 			/** The record of the call that was sent to the owner as that Needs you. */
 			asked?: string;
-	  };
+	  }
+	/**
+	 * The owner was already asked about this same call, as the Needs you `needsYou`, so it wasn't sent to them again:
+	 * it was still open, or had this answer, which stands for that call.
+	 */
+	| { kind: "already_asked"; needsYou: string; answer?: { option?: number; text: string } };
 
 /** What happened next. */
 export type AuditOutcome =
@@ -235,6 +240,10 @@ function verdictText(verdict: AuditVerdict): string {
 			return "refused by a hard limit";
 		case "owner_approved":
 			return `owner said go ahead (Needs you ${verdict.needsYou})`;
+		case "already_asked":
+			return verdict.answer === undefined
+				? `already waiting on Needs you ${verdict.needsYou}`
+				: `owner already answered (Needs you ${verdict.needsYou})`;
 		default: {
 			const _exhaustive: never = verdict;
 			return _exhaustive;
@@ -288,6 +297,8 @@ function verdictLines(verdict: AuditVerdict): string[] {
 			return [...lines, `Hard limit: ${quoted(verdict.limit)}`];
 		case "owner_approved":
 			return verdict.asked === undefined ? lines : [...lines, `First sent to the owner in: ${verdict.asked}`];
+		case "already_asked":
+			return verdict.answer === undefined ? lines : [...lines, `Owner's answer: ${answerText(verdict.answer)}`];
 		default:
 			return lines;
 	}

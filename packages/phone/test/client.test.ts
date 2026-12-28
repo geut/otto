@@ -2,10 +2,11 @@ import { type Link, memoryLinkPair } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { MemoryStorage } from "@earendil-works/pi-durable";
 import { Otto } from "@otto/core";
+import { readNeedsYouAnswered } from "@otto/core/conversation";
 import { toSayId } from "@otto/core/protocol";
 import { ECHO_MODEL, echoModels, testSubscriber } from "@otto/core/testing";
 import { afterEach, describe, expect, it } from "vitest";
-import { chordUrl, PhoneLink, type PhoneState, SayFailure } from "../src/client.ts";
+import { AnswerFailure, chordUrl, PhoneLink, type PhoneState, SayFailure } from "../src/client.ts";
 import type { Session } from "../src/session.ts";
 
 const cleanup: Array<() => Promise<void>> = [];
@@ -32,6 +33,8 @@ async function linked(options: Parameters<typeof echoModels>[0] = {}) {
 	/** Each dial, unless set: Otto's end refuses the link (as an object that can't be reached). */
 	let reachable = true;
 	const clock = { now: 1_000 };
+	/** While on, what Otto sends never reaches the phone. */
+	const deaf = { on: false };
 	/** What a session check answers, and how many were asked. */
 	const access = { session: "valid" as Session | "stalled", checks: 0 };
 	/** A phone for this Otto, as the owner; linked unless `link` is false. */
@@ -62,7 +65,12 @@ async function linked(options: Parameters<typeof echoModels>[0] = {}) {
 					);
 				}
 				near = client;
-				return client;
+				return {
+					send: (message) => client.send(message),
+					onMessage: (listener) => client.onMessage((message) => (deaf.on ? undefined : listener(message))),
+					close: () => client.close(),
+					onClose: (listener) => client.onClose(listener),
+				};
 			},
 			onChange,
 			session: () => {
@@ -91,6 +99,7 @@ async function linked(options: Parameters<typeof echoModels>[0] = {}) {
 		open,
 		dials: () => dials,
 		clock,
+		deaf,
 		fars,
 		access,
 		unreachable: (value: boolean) => {
@@ -117,7 +126,7 @@ describe("the phone's link to Otto", () => {
 		expect(texts(phone.state)).toEqual(["owner: from the desk", 'otto: heard "from the desk" (line 1)']);
 	});
 
-	it("follows the open Needs you items' IDs, so a deep link knows whether its Needs you is still open", async () => {
+	it("follows the open Needs you items, so a deep link knows whether its Needs you is still open", async () => {
 		const { otto, phone } = await linked({
 			toolCalls: [
 				{
@@ -132,7 +141,15 @@ describe("the phone's link to Otto", () => {
 		await otto.say({ sayId: toSayId("s1"), text: "unsure PR 7" });
 		const [item] = await otto.needsYou();
 		await until(() => phone.state.needsYou?.length === 1);
-		expect(phone.state.needsYou).toEqual([item?.id]);
+		expect(phone.state.needsYou).toEqual([
+			{
+				id: item?.id,
+				decision: "Merge PR 7?",
+				options: ["Merge", "Wait"],
+				reasoning: "Green.",
+				askedAt: item?.askedAt,
+			},
+		]);
 		await otto.answer(item?.id ?? "", "1");
 		await until(() => phone.state.needsYou?.length === 0);
 	});
@@ -215,6 +232,73 @@ describe("the phone's link to Otto", () => {
 		const again = await open();
 		await until(() => texts(again.state).some((line) => line.startsWith('otto: heard "queued behind it"')));
 		expect(texts(again.state).filter((line) => line === "owner: queued behind it")).toHaveLength(1);
+	});
+});
+
+describe("the owner's answer to a Needs you from the phone", () => {
+	const ASK = {
+		toolCalls: [
+			{
+				line: /^unsure/,
+				tool: "ask_owner",
+				args: (line: string) => ({ decision: `${line}?`, options: ["Merge", "Wait"], reasoning: "Green." }),
+			},
+		],
+	};
+	const raised = async (session: Awaited<ReturnType<typeof linked>>, line: string) => {
+		const before = session.phone.state.needsYou?.length ?? 0;
+		await session.otto.say({ sayId: toSayId(line.replaceAll(" ", "-")), text: line });
+		await until(() => session.phone.state.needsYou?.length === before + 1);
+		return session.phone.state.needsYou?.at(-1)?.id ?? "";
+	};
+
+	it("answers that Needs you only, resolving to what Otto recorded", async () => {
+		const session = await linked(ASK);
+		const { phone } = session;
+		const one = await raised(session, "unsure PR 1");
+		const two = await raised(session, "unsure PR 2");
+		expect(await phone.answer(one, "2")).toEqual({ result: "answered", option: 2, text: "Wait" });
+		await until(() => phone.state.needsYou?.length === 1);
+		expect(phone.state.needsYou?.[0]?.id).toBe(two);
+		expect(await phone.answer(one, "1")).toEqual({ result: "already_answered" });
+		expect(await phone.answer(two, "9")).toEqual({ result: "invalid" });
+		expect(await phone.answer(two, "ask me on Monday")).toEqual({ result: "answered", text: "ask me on Monday" });
+		// Otto's reply in the Conversation says the same, as the page reads it after a reload.
+		const replies = () => phone.state.entries.flatMap(({ text }) => readNeedsYouAnswered(text) ?? []);
+		await until(() => replies().length === 2);
+		expect(replies()).toEqual([
+			{ id: one, answer: { option: 2, text: "Wait" } },
+			{ id: two, answer: { text: "ask me on Monday" } },
+		]);
+	});
+
+	it("doesn't know an answer was taken when the link drops first; sent again, it gets the first outcome, once", async () => {
+		const session = await linked(ASK);
+		const { otto, phone, drop, deaf } = session;
+		const id = await raised(session, "unsure PR 3");
+		deaf.on = true;
+		const failed = phone.answer(id, "1").catch((error: unknown) => error);
+		const deadline = Date.now() + 5_000;
+		while ((await otto.needsYou()).length > 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10));
+		drop();
+		deaf.on = false;
+		expect(await failed).toBeInstanceOf(AnswerFailure);
+		expect(await failed).toMatchObject({ outcome: "unconfirmed" });
+		await until(() => phone.state.reach === "up");
+		// Otto recorded it: under another request ID this would be `already_answered`.
+		expect(await phone.answer(id, "1")).toEqual({ result: "answered", option: 1, text: "Merge" });
+		expect(await phone.answer(id, "1")).toEqual({ result: "already_answered" });
+		await until(() => texts(phone.state).some((line) => line.startsWith(`otto: Answered Needs you ${id}`)));
+		expect(texts(phone.state).filter((line) => line.startsWith(`otto: Answered Needs you ${id}`))).toHaveLength(1);
+	});
+
+	it("isn't sent when Otto can't be reached", async () => {
+		const session = await linked(ASK);
+		const id = await raised(session, "unsure PR 4");
+		session.phone.unlink();
+		await until(() => session.phone.state.reach === "down");
+		await expect(session.phone.answer(id, "1")).rejects.toMatchObject({ outcome: "not_sent" });
+		expect(await session.otto.needsYou()).toHaveLength(1);
 	});
 });
 

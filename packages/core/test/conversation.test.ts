@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdtempSync, realpathSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -29,6 +29,7 @@ import {
 	OttoHost,
 	type OttoPrincipal,
 	type RunningTool,
+	runningToolsState,
 } from "../src/conversation.ts";
 import type { FactoryReads } from "../src/factory.ts";
 import type { LaptopPort } from "../src/laptop.ts";
@@ -85,6 +86,7 @@ const ConversationV1 = remote("otto.conversation", {
 	},
 });
 const ConversationV2 = evolve(ConversationV1, (e) => e.addState("needsYou", needsYouState));
+const ConversationV3 = evolve(ConversationV2, (e) => e.addState("runningTools", runningToolsState));
 
 /** Otto serving its Conversation, and a Chord client linked to it that holds the Conversation. */
 async function linked(options: Parameters<typeof echoModels>[0] = {}, factory?: FactoryReads, laptop?: LaptopPort) {
@@ -101,20 +103,25 @@ async function linked(options: Parameters<typeof echoModels>[0] = {}, factory?: 
 	cleanup.push(() => otto.close());
 	const server = await otto.serveConversation({ onError: (error) => errors.push(error) });
 	cleanup.push(() => server.close(context));
-	const client: Host<OttoPrincipal> = createHost<OttoPrincipal>({ onError: (error) => errors.push(error) });
-	await client.load([], context);
-	cleanup.push(() => client.close(context));
-	const [near, far] = memoryLinkPair();
-	server.accept(far, { principal: { kind: "owner" } }, context);
-	client.connect(near, { principal: { kind: "otto" } }, context);
-	const conversation = await client.get(Conversation, {}, context);
-	cleanup.push(async () => conversation.release());
-	return { otto, conversation, errors, client };
+	/** Another client, on a link of its own. */
+	const connect = async () => {
+		const client: Host<OttoPrincipal> = createHost<OttoPrincipal>({ onError: (error) => errors.push(error) });
+		await client.load([], context);
+		cleanup.push(() => client.close(context));
+		const [near, far] = memoryLinkPair();
+		server.accept(far, { principal: { kind: "owner" } }, context);
+		client.connect(near, { principal: { kind: "otto" } }, context);
+		const conversation = await client.get(Conversation, {}, context);
+		cleanup.push(async () => conversation.release());
+		return { client, conversation };
+	};
+	return { otto, errors, connect, ...(await connect()) };
 }
 
+const tempProject = () => realpathSync(mkdtempSync(join(tmpdir(), "otto-conversation-")));
+
 /** A laptop whose sessions are this machine's own pi-env daemon, in a temp directory. */
-function localLaptop(): LaptopPort {
-	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "otto-conversation-")));
+function localLaptop(cwd = tempProject()): LaptopPort {
 	return {
 		project: () => cwd,
 		openSession: async (token, events) => {
@@ -502,5 +509,187 @@ describe("ask over Chord", () => {
 			kind: "answer",
 			text: 'heard "hello" (line 2)',
 		});
+	});
+});
+
+describe("a Needs you answered over Chord", () => {
+	/** `write <path>: <content>` makes the model call `write`; the Second opinion disagrees when it holds "[disagree]". */
+	const WRITE: ScriptedToolCall = {
+		line: /^write /,
+		tool: "write",
+		args: (line) => {
+			const [, path = "", content = ""] = /^write (\S+): (.*)$/s.exec(line) ?? [];
+			return { path, content };
+		},
+	};
+	const setup = async () => {
+		const cwd = tempProject();
+		const calls = { count: 0 };
+		const held = await linked({ toolCalls: [WRITE, ASK], calls }, undefined, localLaptop(cwd));
+		const { conversation, otto } = held;
+		const say = (text: string) => conversation.say({ text, waitForAnswer: true }, context);
+		/** Says `line`, which raises a Needs you, and resolves to its ID. */
+		const raise = async (line: string) => {
+			const known = conversation.needsYou.value.map((item) => item.id);
+			await otto.say({ sayId: toSayId(crypto.randomUUID()), text: line });
+			const isNew = (item: { id: string }) => !known.includes(item.id);
+			return (await until(() => conversation.needsYou.value.find(isNew), Boolean))?.id ?? "";
+		};
+		const carriesOn = (id: string) =>
+			until(
+				() => texts(conversation).filter((line) => line.startsWith(`otto: Carrying on with Needs you ${id}`)),
+				(lines) => lines.length > 0,
+			);
+		const file = (path: string) => (existsSync(join(cwd, path)) ? readFileSync(join(cwd, path), "utf8") : undefined);
+		return { ...held, calls, say, raise, carriesOn, file };
+	};
+	const answer = (
+		conversation: Reference<typeof Conversation>,
+		needsYou: string,
+		words: string,
+		requestId: string = crypto.randomUUID(),
+	) => conversation.answerNeedsYou({ needsYou, answer: words, requestId }, context);
+
+	it("shows each open gated call with its whole arguments, and none for an ordinary Needs you", async () => {
+		const { conversation, otto, raise, carriesOn } = await setup();
+		expect(conversation.gatedCalls.value).toEqual([]);
+		const content = `${"long ".repeat(400)}[disagree]`;
+		const gated = await raise(`write a.txt: ${content}`);
+		await raise("unsure PR 7");
+		expect(conversation.needsYou.value).toHaveLength(2);
+		expect(conversation.needsYou.value[0]?.decision).not.toContain("[disagree]");
+		expect(conversation.gatedCalls.value).toEqual([
+			{ needsYou: gated, tool: "write", args: JSON.stringify({ path: "a.txt", content }) },
+		]);
+		// When each was asked, oldest first.
+		const items = await otto.needsYou();
+		expect(items).toHaveLength(2);
+		expect(conversation.needsYouAsked.value).toEqual(items.map(({ id, askedAt }) => ({ needsYou: id, at: askedAt })));
+		await answer(conversation, gated, "2");
+		await carriesOn(gated);
+		expect(conversation.gatedCalls.value).toEqual([]);
+	});
+
+	it("lets exactly the gated call through, once, with option 1", async () => {
+		const { conversation, raise, carriesOn, say, file } = await setup();
+		const id = await raise("write a.txt: [disagree]");
+		expect(await answer(conversation, id, "1")).toEqual({ result: "answered", option: 1, text: "go ahead" });
+		await carriesOn(id);
+		// Another call isn't covered; the same one is, once.
+		const other = await raise("write b.txt: [disagree]");
+		expect(other).not.toBe(id);
+		expect(file("b.txt")).toBeUndefined();
+		await say("write a.txt: [disagree]");
+		expect(file("a.txt")).toBe("[disagree]");
+		// Used: made again, it neither runs nor goes to the owner.
+		await say("write a.txt: [disagree]");
+		await until(
+			() => texts(conversation),
+			(lines) => lines.at(-1)?.includes("That let it through once, and it was used.") === true,
+		);
+		expect(conversation.needsYou.value.map((item) => item.id)).toEqual([other]);
+	});
+
+	it.each([
+		["2", { result: "answered", option: 2, text: "don't" }],
+		["go ahead, but later", { result: "answered", text: "go ahead, but later" }],
+	])("doesn't let the call through with the answer %j", async (words, outcome) => {
+		const { conversation, raise, carriesOn, say, file } = await setup();
+		const id = await raise("write a.txt: [disagree]");
+		expect(await answer(conversation, id, words)).toEqual(outcome);
+		await carriesOn(id);
+		// The answer stands: the same call isn't asked about again.
+		await say("write a.txt: [disagree]");
+		await until(
+			() => texts(conversation),
+			(lines) => lines.at(-1)?.includes(`the owner already answered Needs you ${id} about this same call`) === true,
+		);
+		expect(conversation.needsYou.value).toEqual([]);
+		expect(file("a.txt")).toBeUndefined();
+	});
+
+	it("answers one of two, in the Conversation as a typed /answer, and leaves the other open", async () => {
+		const { conversation, raise, carriesOn, say } = await setup();
+		const seven = await raise("unsure PR 7");
+		const eight = await raise("unsure PR 8");
+		expect(await answer(conversation, seven, " 2 ")).toEqual({ result: "answered", option: 2, text: "Wait on PR 7" });
+		await carriesOn(seven);
+		expect(conversation.needsYou.value.map((item) => item.id)).toEqual([eight]);
+		await say(`/answer ${eight} 2`);
+		await carriesOn(eight);
+		/** The owner's line and Otto's reply for the answer to `id`, its ID and PR left out. */
+		const told = (id: string, pr: string) => {
+			const lines = texts(conversation);
+			const at = lines.indexOf(`owner: /answer ${id} 2`);
+			return lines.slice(at, at + 2).map((line) => line.replaceAll(id, "<id>").replaceAll(pr, "<pr>"));
+		};
+		expect(told(seven, "PR 7")).toEqual([
+			"owner: /answer <id> 2",
+			'otto: Answered Needs you <id> with option 2, "Wait on <pr>". Otto carries on with it.',
+		]);
+		expect(told(eight, "PR 8")).toEqual(told(seven, "PR 7"));
+	});
+
+	it("resolves the same request again, on another link too, to the first outcome, and resumes once", async () => {
+		const { conversation, raise, carriesOn, calls, connect } = await setup();
+		const id = await raise("unsure PR 7");
+		const first = { result: "answered", option: 1, text: "Merge PR 7" };
+		// Sent twice at once, as by a client that gave up waiting.
+		expect(await Promise.all([answer(conversation, id, "1", "tap-1"), answer(conversation, id, "1", "tap-1")])).toEqual(
+			[first, first],
+		);
+		await carriesOn(id);
+		const before = calls.count;
+		const again = (await connect()).conversation;
+		expect(await answer(again, id, "1", "tap-1")).toEqual(first);
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		expect(calls.count).toBe(before);
+		expect(await carriesOn(id)).toHaveLength(1);
+		expect(texts(conversation).filter((line) => line === `owner: /answer ${id} 1`)).toHaveLength(1);
+		// A request ID names one answer to one Needs you: used for another, it is a new answer.
+		const eight = await raise("unsure PR 8");
+		expect(await answer(conversation, eight, "2", "tap-1")).toEqual({
+			result: "answered",
+			option: 2,
+			text: "Wait on PR 8",
+		});
+	});
+
+	it("says when an answer changes nothing, and resumes nothing", async () => {
+		const { conversation, raise, carriesOn, calls } = await setup();
+		const id = await raise("unsure PR 7");
+		const before = calls.count;
+		expect(await answer(conversation, "nope", "1")).toEqual({ result: "not_found" });
+		for (const words of ["3", "0", "-1", "  "]) {
+			expect(await answer(conversation, id, words)).toEqual({ result: "invalid" });
+		}
+		expect(conversation.needsYou.value.map((item) => item.id)).toEqual([id]);
+		expect(calls.count).toBe(before);
+		await answer(conversation, id, "1");
+		await carriesOn(id);
+		const after = calls.count;
+		expect(await answer(conversation, id, "2")).toEqual({ result: "already_answered" });
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		expect(calls.count).toBe(after);
+		expect(await carriesOn(id)).toEqual([`otto: Carrying on with Needs you ${id}: option 1, "Merge PR 7"`]);
+	});
+
+	it("isn't seen by a client built before it (version 3), which answers by typing", async () => {
+		const { client, raise, carriesOn } = await setup();
+		const old = await client.get(ConversationV3, {}, context);
+		cleanup.push(async () => old.release());
+		const id = await raise("write a.txt: [disagree]");
+		await until(
+			() => old.needsYou.value.map((item) => item.id),
+			(ids) => ids[0] === id,
+		);
+		expect(old.runningTools.value).toEqual([]);
+		expect("gatedCalls" in old || "answerNeedsYou" in old).toBe(false);
+		await old.say({ text: `/answer ${id} 2`, waitForAnswer: true }, context);
+		await carriesOn(id);
+		await until(
+			() => old.needsYou.value,
+			(items) => items.length === 0,
+		);
 	});
 });
