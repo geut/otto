@@ -1,17 +1,20 @@
 // Otto's host for the end-to-end tests: the real object and Worker, with a scripted model (when OTTO_MODEL is
 // `faux/...`, the default here; any other gets the real models), a debug route, and a test-only route for the owner. The
 // scripted model calls `factory_status` for a line about what's running, `factory_ticket` for "why is
-// <ticket> paused?", `factory_stats` for "how is the factory doing?", `github_issue` for "what does <owner/repo#n> say?", `github_pull_request` for "can <owner/repo#n> merge?", `notion_page` for "what does notion page <url or id> say?", `notion_search` for "find <words> in notion",
+// <ticket> paused?", `factory_stats` for "how is the factory doing?", `github_issue` for "what does <owner/repo#n> say?", `github_pull_request` for "can <owner/repo#n> merge?", `github_search` for "find <words> on github", `notion_page` for "what does notion page <url or id> say?", `notion_search` for "find <words> in notion",
 // `notion_database` for "what's in notion database <url or id>?", `linear_issue` for "what does linear <ticket> say?",
 // `linear_search` for "find <words> in linear", `linear_project_search` for "find project <words> in linear",
 // `linear_project` for "how is linear project <url or id>?", and `ask_owner` for "unsure <topic>". The parked
 // tools: `factory_reply` for "reply to <ticket>: <answer>", `factory_retry` for "retry <ticket>", `factory_start` for
 // "start <owner/repo#n>", and `laptop_run` for "run <command>" ("run within <n> min: <command>" sets its deadline).
+// GitHub's write tools: `github_create_issue` for "file <owner/repo> [<label>,...]: <title> / <body>",
+// `github_update_issue` for "update <owner/repo#n>: <arguments as JSON>", and `github_comment` for
+// "comment on <owner/repo#n>: <body>".
 // The laptop tools: `read` for "read <path>", `list_files` for "list <path>", `write` for "write <path>: <content>",
 // `edit` for "edit <path>: <old> => <new>", and `bash` for "bash <command>" ("bash for <n> s: <command>" sets its timeout).
 // With the scripted model the Second opinion is scripted too, whatever OTTO_SECOND_OPINION_MODEL says: it agrees with a
-// write unless its arguments hold "[disagree]" (see SECOND_OPINION_MODEL). When the owner answers such a `write`'s Needs
-// you with "go ahead", the scripted model makes that same write again.
+// write unless its arguments hold "[disagree]" (see SECOND_OPINION_MODEL). When the owner answers the Needs you of such a
+// `write` or GitHub write with "go ahead", the scripted model makes that same call again.
 // Memory recall and writes use the shared scripted memoryToolCalls.
 import type { Models, MutableModels, TranscriptContext } from "@earendil-works/pi-ai";
 import type { JsonObject } from "@earendil-works/pi-durable";
@@ -56,9 +59,21 @@ const stateWrite = { tool: "write", args: { path: ".factory/db/state.sqlite", co
 const EDIT_LINE = /^edit (\S+): (.+) => (.+)$/s;
 const WRITE_LINE = /^write (\S+): (.+)$/s;
 const BASH_LINE = /^bash (?:for (\d+) s: )?(.+)$/s;
-/** What Otto is told once the owner says go ahead with a `write` the gate sent them, with its decision. */
-const GO_AHEAD_LINE =
-	/^The owner answered Needs you \S+\.\n.*^Decision: ("Let Otto run write with [^\n]*")$.*^The owner's answer: option 1, /ms;
+/** What Otto is told once the owner says go ahead with a call of `tool` the gate sent them, with the whole call. */
+const goAheadLine = (tool: string) =>
+	new RegExp(
+		`^The owner answered Needs you \\S+\\.\\n.*^The call this lets through, once, with exactly these arguments: ${tool} ([^\\n]*)$`,
+		"ms",
+	);
+/** The same call again. */
+const goAheadCall = (tool: string) => ({
+	line: goAheadLine(tool),
+	tool,
+	args: (line: string): JsonObject => JSON.parse(goAheadLine(tool).exec(line)?.[1] ?? "{}"),
+});
+const FILE_LINE = /^file (\S+)(?: \[([^\]]+)\])?: (.+?) \/ (.+)$/s;
+const UPDATE_LINE = /^update (\S+#\d+): (\{.+\})$/s;
+const COMMENT_LINE = /^comment on (\S+#\d+): (.+)$/s;
 const RUN_LINE = /^run (?:within (\d+) min: )?(.+)$/s;
 
 export class TestOtto extends OttoObject {
@@ -146,6 +161,11 @@ export class TestOtto extends OttoObject {
 					args: (line) => ({ ref: line.split(" ")[1] ?? "" }),
 				},
 				{
+					line: /^find (.+) on github$/,
+					tool: "github_search",
+					args: (line) => ({ text: /^find (.+) on github$/.exec(line)?.[1] ?? "" }),
+				},
+				{
 					line: /^what does notion page \S+ say\?/,
 					tool: "notion_page",
 					args: (line) => ({ page: line.split(" ")[4] ?? "" }),
@@ -213,12 +233,29 @@ export class TestOtto extends OttoObject {
 						return { path, content };
 					},
 				},
+				...["write", "github_create_issue", "github_update_issue", "github_comment"].map(goAheadCall),
 				{
-					line: GO_AHEAD_LINE,
-					tool: "write",
+					line: FILE_LINE,
+					tool: "github_create_issue",
+					args: (line): JsonObject => {
+						const [, repo = "", labels, title = "", body = ""] = FILE_LINE.exec(line) ?? [];
+						return { repo, title, body, ...(labels === undefined ? {} : { labels: labels.split(",") }) };
+					},
+				},
+				{
+					line: UPDATE_LINE,
+					tool: "github_update_issue",
+					args: (line): JsonObject => {
+						const [, ref = "", changes = "{}"] = UPDATE_LINE.exec(line) ?? [];
+						return { ref, ...JSON.parse(changes) };
+					},
+				},
+				{
+					line: COMMENT_LINE,
+					tool: "github_comment",
 					args: (line) => {
-						const decision = JSON.parse(GO_AHEAD_LINE.exec(line)?.[1] ?? '""') as string;
-						return JSON.parse(decision.slice("Let Otto run write with ".length, -"?".length));
+						const [, ref = "", body = ""] = COMMENT_LINE.exec(line) ?? [];
+						return { ref, body };
 					},
 				},
 				{
@@ -283,7 +320,9 @@ export class TestOtto extends OttoObject {
 	 */
 	override async webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer): Promise<void> {
 		const frame = typeof raw === "string" ? raw : new TextDecoder().decode(raw);
-		this.ctx.storage.sql.exec("INSERT INTO test_received (frame) VALUES (?)", frame);
+		// Not a key said to Otto: a test looks for it in all that Otto stored, and this log isn't Otto's.
+		const kept = frame.includes("PRIVATE KEY") ? "[a frame with a private key]" : frame;
+		this.ctx.storage.sql.exec("INSERT INTO test_received (frame) VALUES (?)", kept);
 		return super.webSocketMessage(ws, raw);
 	}
 

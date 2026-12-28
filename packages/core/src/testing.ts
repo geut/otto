@@ -45,6 +45,8 @@ export type EchoModelOptions = {
 	readonly requests?: TranscriptContext[];
 	/** Every request the scripted Second opinion gets, in order; `calls` and `requests` don't hold them. */
 	readonly secondOpinions?: TranscriptContext[];
+	/** What it says when it disagrees, or fails, instead of its usual words. */
+	readonly opinionWords?: string;
 	/** How long the scripted Second opinion takes, or a function of its prompt saying so; it answers at once by default. */
 	readonly secondOpinionMs?: number | ((prompt: string) => number);
 	/**
@@ -96,7 +98,7 @@ const textOf = (content: unknown) =>
 		: ((content as Part[] | undefined) ?? []).map((part) => part.text ?? "").join("");
 
 /** The scripted Second opinion's answer to a call (see `SECOND_OPINION_MODEL`). */
-function secondOpinion(context: TranscriptContext) {
+function secondOpinion(context: TranscriptContext, words: string | undefined) {
 	const asked = textOf(context.messages.findLast((message) => message.role === "user")?.content);
 	// Not the line Otto answers, which may quote an earlier call.
 	const call = asked
@@ -104,13 +106,13 @@ function secondOpinion(context: TranscriptContext) {
 		.filter((line) => /^(?:Arguments|Otto's reason): /.test(line))
 		.join("\n");
 	if (call.includes("[fail]")) {
-		return fauxAssistantMessage("", { stopReason: "error", errorMessage: "scripted failure" });
+		return fauxAssistantMessage("", { stopReason: "error", errorMessage: words ?? "scripted failure" });
 	}
 	if (call.includes("[mumble]")) return fauxAssistantMessage("Hard to say.");
 	return fauxAssistantMessage(
 		JSON.stringify(
 			call.includes("[disagree]")
-				? { verdict: "disagree", reasoning: "That goes too far." }
+				? { verdict: "disagree", reasoning: words ?? "That goes too far." }
 				: { verdict: "agree", reasoning: "It does what was asked." },
 		),
 	);
@@ -154,7 +156,7 @@ export function echoModels(options: EchoModelOptions = {}): Models {
 					? secondOpinionMs(textOf(context.messages.findLast((message) => message.role === "user")?.content))
 					: secondOpinionMs;
 			if (ms) await new Promise((resolve) => setTimeout(resolve, ms));
-			return secondOpinion(context);
+			return secondOpinion(context, options.opinionWords);
 		}
 		if (options.calls) options.calls.count += 1;
 		options.requests?.push(context);

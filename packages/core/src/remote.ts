@@ -40,13 +40,15 @@ export function scrub(text: string, secret: string): string {
  * token would leave a part the scrub on the tool's output can't recognize.
  */
 export function scrubDeep(value: unknown, secret: string): unknown {
-	if (secret === "") return value;
-	if (typeof value === "string") return scrub(value, secret);
-	if (Array.isArray(value)) return value.map((item) => scrubDeep(item, secret));
+	return secret === "" ? value : mapStrings(value, (text) => scrub(text, secret));
+}
+
+/** `value` with `map` applied to every string in it, keys included. */
+export function mapStrings(value: unknown, map: (text: string) => string): unknown {
+	if (typeof value === "string") return map(value);
+	if (Array.isArray(value)) return value.map((item) => mapStrings(item, map));
 	if (typeof value === "object" && value !== null) {
-		return Object.fromEntries(
-			Object.entries(value).map(([key, item]) => [scrub(key, secret), scrubDeep(item, secret)]),
-		);
+		return Object.fromEntries(Object.entries(value).map(([key, item]) => [map(key), mapStrings(item, map)]));
 	}
 	return value;
 }

@@ -10,6 +10,17 @@ ANTHROPIC_API_KEY=sk-ant-...
 # OTTO_SECOND_OPINION_MODEL=openai/gpt-6.2-astra
 # Otto's GitHub reads: a fine-grained, read-only personal access token (see the README's GitHub section).
 # OTTO_GITHUB_TOKEN=github_pat_...
+# With the token, Otto searches only the repositories in OTTO_GITHUB_REPOS (below), and none without it.
+# Or reads and issue writes as a GitHub App, only in the approved repositories, all of one owner (all four settings;
+# OTTO_GITHUB_TOKEN isn't used then). The key is the .pem file the App's page downloads, in double quotes, its line breaks
+# kept: the README's "A GitHub App" has the command that appends it from the file, so you never paste it.
+# Never run `otto link` while the key is in here: Otto's laptop tools could read it. Keep .dev.vars at mode 600.
+# OTTO_GITHUB_APP_ID=123456
+# OTTO_GITHUB_APP_INSTALLATION_ID=12345678
+# OTTO_GITHUB_REPOS=owner/repo,owner/other-repo
+# OTTO_GITHUB_APP_PRIVATE_KEY="-----BEGIN RSA PRIVATE KEY-----
+# ...
+# -----END RSA PRIVATE KEY-----"
 # Otto's Notion reads: an internal integration's API token, Read content only (see the README's Notion section).
 # OTTO_NOTION_TOKEN=ntn_...
 # Otto's Linear reads: an OAuth app's client ID and secret, client credentials on (see the README's Linear section).

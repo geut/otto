@@ -270,6 +270,7 @@ const DIGEST_RUN_TOOLS: ReadonlySet<string> = new Set([
 	"factory_ticket",
 	"github_issue",
 	"github_pull_request",
+	"github_search",
 	"notion_page",
 	"notion_search",
 	"notion_database",

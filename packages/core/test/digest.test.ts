@@ -961,6 +961,24 @@ describe("the Digest's proposal", () => {
 		expect(await say(otto, "forget it")).toMatch(/^memory_forget answered/);
 	});
 
+	it("may search GitHub", async () => {
+		const requests: TranscriptContext[] = [];
+		const { otto, clock } = await openOtto({
+			factory: fakeReads(BUSY),
+			models: echoModels({
+				requests,
+				toolCalls: [{ line: PROMPT, tool: "github_search", args: { text: "flaky" }, next: [propose(FIRST)] }],
+			}),
+		});
+		const { posted } = await hold(otto);
+		await say(otto, SCHEDULE);
+		clock.now = TUESDAY_NINE;
+		await otto.digestIfDue();
+		await posted(1);
+		// The tool itself answered, with no credential here; a call the run may not make "did nothing".
+		expect(results(requests)[0]?.text).toContain("no_credential: ");
+	});
+
 	it("can't act: its run's calls to the factory, the laptop or the owner are refused, and send nothing", async () => {
 		const requests: TranscriptContext[] = [];
 		const sent: unknown[] = [];
