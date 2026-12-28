@@ -431,6 +431,21 @@ describe("the phone's word from Otto on the factory", () => {
 	});
 });
 
+describe("Otto's name on the phone", () => {
+	it('is "Otto" until the owner names it, then follows a rename live, and again after a redial', async () => {
+		const { otto, phone, drop } = await linked();
+		expect(phone.state.name).toBe("Otto");
+		await phone.say("/character name Ada");
+		await until(() => phone.state.name === "Ada");
+		drop();
+		await until(() => phone.state.reach === "down");
+		// The last name known, while Otto can't be reached.
+		expect(phone.state.name).toBe("Ada");
+		await otto.say({ sayId: toSayId("s1"), text: "/character name Grace" });
+		await until(() => phone.state.reach === "up" && phone.state.name === "Grace");
+	});
+});
+
 describe("Otto's Chord URL", () => {
 	it("is /chord on the page's own host, over wss: for an https page", () => {
 		expect(chordUrl({ protocol: "https:", host: "otto.example.com" })).toBe("wss://otto.example.com/chord");

@@ -46,6 +46,8 @@ import {
 	totalTokens,
 	utcDay,
 } from "./budget.ts";
+import { applyCharacter, type CharacterCommand, CharacterDoc, characterCommand, nameIn } from "./character.ts";
+import { DEFAULT_NAME } from "./character-contract.ts";
 import { needsYouText, type OttoPrincipal } from "./conversation.ts";
 import {
 	applyDigest,
@@ -161,18 +163,19 @@ import { generateVapidKeys } from "./webpush.ts";
 
 const context = BACKGROUND_CONTEXT;
 
-/** The confirmation push the `Push` contract's `test` sends. */
-const TEST_PUSH: PushMessage = {
-	title: "Otto",
+/** The confirmation push the `Push` contract's `test` sends, titled with Otto's name. */
+const confirmationPush = (name: string): PushMessage => ({
+	title: name,
 	body: "Notifications are on: Otto will tell you here when it needs you.",
 	url: "/",
 	tag: "otto-test",
-};
+});
 
 /** A line Otto answers itself, without the model. */
 type OwnerCommand =
 	| { kind: "audit"; command: AuditCommand }
 	| { kind: "budget"; command: BudgetCommand }
+	| { kind: "character"; command: CharacterCommand }
 	| { kind: "digest"; command: DigestCommand }
 	| { kind: "memory"; command: MemoryCommand }
 	| { kind: "needs"; command: NeedsYouCommand };
@@ -182,6 +185,8 @@ function ownerCommand(text: string): OwnerCommand | undefined {
 	if (audit !== undefined) return { kind: "audit", command: audit };
 	const budget = budgetCommand(text);
 	if (budget !== undefined) return { kind: "budget", command: budget };
+	const character = characterCommand(text);
+	if (character !== undefined) return { kind: "character", command: character };
 	const digest = digestCommand(text);
 	if (digest !== undefined) return { kind: "digest", command: digest };
 	const memory = memoryCommand(text);
@@ -644,7 +649,8 @@ export class Otto {
 	/**
 	 * A Chord host serving Otto's Conversation (`Conversation` in `./conversation.ts`): the host accepts Chord links. Its
 	 * says go to the same root Conversation as `say`, behind a running answer. The same host serves `FactoryReach`
-	 * (`./factory-reach.ts`): whether the factory can be reached (`setFactoryReachable`) and when the Snapshot was taken.
+	 * (`./factory-reach.ts`): whether the factory can be reached (`setFactoryReachable`) and when the Snapshot was taken;
+	 * and `Character` (`./character-contract.ts`): Otto's name.
 	 */
 	async serveConversation(options: Pick<ServeOptions, "onError">): Promise<Host<OttoPrincipal>> {
 		// The Snapshot document exists from here on (its initial value, with no part yet), so it can be followed.
@@ -668,7 +674,8 @@ export class Otto {
 				},
 				keepsPush: (endpoint) => this.keepsPush(endpoint),
 				testPush: async () => {
-					await this.push(TEST_PUSH);
+					const character = await this.#harness.snapshot(CharacterDoc, context);
+					await this.push(confirmationPush(character?.name ?? DEFAULT_NAME));
 				},
 			},
 			context,
@@ -922,6 +929,7 @@ export class Otto {
 					snapshot,
 					explanations,
 					snapshotNow: this.#harnessNow(),
+					name: await nameIn(tx),
 				});
 				let data: DigestEntryData = { text: digest.text };
 				if (digest.push !== undefined) {
@@ -1059,7 +1067,7 @@ export class Otto {
 	}
 
 	/**
-	 * Answer an owner command (`/audit`, `/budget`, `/digest`, `/memory`, `/needs`, `/answer`) without the model: the line and
+	 * Answer an owner command (`/audit`, `/budget`, `/character`, `/digest`, `/memory`, `/needs`, `/answer`) without the model: the line and
 	 * Otto's reply go in the Conversation as one entry (an owner line and Otto's), in the commit that reads or changes what it is about. A
 	 * `requestId` seen before finds the reply given then instead. Only an `/answer` starts work: the answer it takes is
 	 * delivered to the Needs you's waiter after the reply is stored, with the host's wake-up armed first.
@@ -1091,7 +1099,9 @@ export class Otto {
 										? await this.#needsYouReply(tx, command.command)
 										: command.kind === "digest"
 											? await applyDigest(tx, command.command, this.#now())
-											: (read ?? ""),
+											: command.kind === "character"
+												? await applyCharacter(tx, command.command)
+												: (read ?? ""),
 							};
 				await this.#root.admit(tx, {
 					type: "write",

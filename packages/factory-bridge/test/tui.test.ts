@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	createHost,
+	defineFacet,
 	evolve,
 	type Link,
 	memoryLinkPair,
@@ -14,8 +15,17 @@ import {
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { MemoryStorage } from "@earendil-works/pi-durable";
 import { Otto, toSayId } from "@otto/core";
-import { conversationMethods, conversationState, needsYouState } from "@otto/core/conversation";
+import {
+	Conversation,
+	conversationMethods,
+	conversationState,
+	needsYouState,
+	OttoHost,
+	type OttoPrincipal,
+	runningToolsState,
+} from "@otto/core/conversation";
 import { ECHO_MODEL, echoModels, type ScriptedToolCall } from "@otto/core/testing";
+import stringWidth from "string-width";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocketServer, type WebSocket as WsSocket } from "ws";
 import { ensureTuiNode } from "../src/tui/node.ts";
@@ -46,6 +56,40 @@ async function until<T>(read: () => T, check: (value: T) => boolean, ms = 10_000
 		if (Date.now() > deadline) throw new Error(`timed out; last value ${JSON.stringify(value)}`);
 		await new Promise((resolve) => setTimeout(resolve, 10));
 	}
+}
+
+/** An object deployed before the name: it serves the Conversation alone. */
+async function olderOtto() {
+	const said: string[] = [];
+	const facet = defineFacet<OttoPrincipal>((host) => {
+		host.serve(
+			Conversation,
+			(_params, _principal, self) => {
+				const at = self.writable(0);
+				return {
+					entries: self.derive([at], () => [{ id: "1", who: "otto" as const, text: "from an older Otto" }]),
+					answering: self.derive([at], () => false),
+					answer: self.derive([at], () => ""),
+					needsYou: self.derive([at], () => []),
+					runningTools: self.derive([at], () => []),
+					say: async ({ text }) => {
+						said.push(text);
+						return null;
+					},
+					ask: async () => ({ kind: "answer" as const, text: "" }),
+				};
+			},
+			{ accepts: { 1: {}, 2: {} } },
+		);
+	});
+	const old = createHost<OttoPrincipal>({
+		address: OttoHost(),
+		principal: { kind: "otto" },
+		onError: () => {},
+	});
+	await old.load([{ name: "otto.conversation", facet }], context);
+	cleanup.push(() => old.close(context));
+	return { old, said };
 }
 
 /** Otto serving its Conversation in this process, and a dial that links to it over memory, counting open links. */
@@ -305,7 +349,8 @@ describe("otto tui's served side", () => {
 			methods: conversationMethods,
 		});
 		const ViewV2 = evolve(ViewV1, (e) => e.addState("needsYou", needsYouState));
-		for (const [i, contract] of [ViewV1, ViewV2].entries()) {
+		const ViewV3 = evolve(ViewV2, (e) => e.addState("runningTools", runningToolsState));
+		for (const [i, contract] of [ViewV1, ViewV2, ViewV3].entries()) {
 			const view = await tuiClient(server.url, server.ownerTokenFile, contract as unknown as typeof OttoView);
 			await until(
 				() => view.reach.value.state,
@@ -316,8 +361,117 @@ describe("otto tui's served side", () => {
 				() => view.entries.value.map((line) => line.text),
 				(texts) => texts.includes(`heard "from view ${i + 1}" (line ${i + 1})`),
 			);
-			expect("runningTools" in view).toBe(false);
+			expect("runningTools" in view).toBe(contract === ViewV3);
+			expect("name" in view).toBe(false);
 		}
+	});
+
+	it("shows the name the owner gives Otto, live, and keeps it while Otto can't be reached", async () => {
+		const { dial, reachable } = await ottoInMemory({});
+		const dataDir = mkdtempSync(join(tmpdir(), "otto-tui-"));
+		cleanup.push(() => rmSync(dataDir, { recursive: true, force: true }));
+		const server = await serveTui({ dataDir, dial, retryMinMs: 20, retryMaxMs: 100, onError: () => {} });
+		cleanup.push(() => server.close());
+		const view = await tuiClient(server.url, server.ownerTokenFile);
+		await until(
+			() => view.reach.value.state,
+			(state) => state === "up",
+		);
+		expect(view.name.value).toBe("Otto");
+		await view.say({ text: "/character name Ada", waitForAnswer: true }, context);
+		await until(
+			() => view.name.value,
+			(name) => name === "Ada",
+		);
+		reachable.stop();
+		await until(
+			() => view.reach.value.state,
+			(state) => state === "down",
+		);
+		expect(view.name.value).toBe("Ada");
+	});
+
+	it('works with an object that doesn\'t serve the name yet, showing "Otto"', async () => {
+		const { old, said } = await olderOtto();
+		let dials = 0;
+		const dial = () => {
+			dials++;
+			const [link, far] = memoryLinkPair();
+			old.accept(far, { principal: { kind: "owner" } }, context);
+			return { link, closed: new Promise<void>(() => {}), close: () => link.close() };
+		};
+		const dataDir = mkdtempSync(join(tmpdir(), "otto-tui-"));
+		cleanup.push(() => rmSync(dataDir, { recursive: true, force: true }));
+		const errors: string[] = [];
+		const server = await serveTui({ dataDir, dial, onError: (error) => errors.push(error) });
+		cleanup.push(() => server.close());
+		const view = await tuiClient(server.url, server.ownerTokenFile);
+		await until(
+			() => view.entries.value.length,
+			(n) => n === 1,
+		);
+		await view.say({ text: "hi" }, context);
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		expect(said).toEqual(["hi"]);
+		expect(view.reach.value.state).toBe("up");
+		expect(view.name.value).toBe("Otto");
+		expect(dials).toBe(1);
+		expect(errors).toEqual([]);
+	});
+
+	it('says "Otto" again once relinked to an object that doesn\'t serve the name, and the name once one does', async () => {
+		const { dial: dialNew, reachable } = await ottoInMemory({});
+		const { old } = await olderOtto();
+		const olds = new Set<() => void>();
+		let to: "new" | "old" = "new";
+		const dial = () => {
+			if (to === "new") return dialNew();
+			const [link, far] = memoryLinkPair();
+			old.accept(far, { principal: { kind: "owner" } }, context);
+			let end!: () => void;
+			const closed = new Promise<void>((resolve) => (end = resolve));
+			const close = () => {
+				link.close();
+				end();
+			};
+			olds.add(close);
+			return { link, closed, close };
+		};
+		const dataDir = mkdtempSync(join(tmpdir(), "otto-tui-"));
+		cleanup.push(() => rmSync(dataDir, { recursive: true, force: true }));
+		const server = await serveTui({ dataDir, dial, retryMinMs: 20, retryMaxMs: 100, onError: () => {} });
+		cleanup.push(() => server.close());
+		const view = await tuiClient(server.url, server.ownerTokenFile);
+		const reaches = (state: string) =>
+			until(
+				() => view.reach.value.state,
+				(seen) => seen === state,
+			);
+		const named = (name: string) =>
+			until(
+				() => view.name.value,
+				(seen) => seen === name,
+			);
+		await reaches("up");
+		await view.say({ text: "/character name Ada", waitForAnswer: true }, context);
+		await named("Ada");
+
+		// Out of reach: the last name stays.
+		reachable.stop();
+		await reaches("down");
+		expect(view.name.value).toBe("Ada");
+
+		// Rolled back: live again, without the name.
+		to = "old";
+		await reaches("up");
+		await named("Otto");
+
+		// Deployed again: the same name as before the rollback.
+		reachable.start();
+		to = "new";
+		for (const close of olds) close();
+		await named("Ada");
+		expect(view.reach.value.state).toBe("up");
 	});
 
 	it("leaves nothing listening when linking to Otto throws", async () => {
@@ -789,6 +943,43 @@ describe("the TUI's screen", () => {
 			"otto heard",
 			"> typing",
 		]);
+	});
+
+	it("names Otto as the owner did in the header and on its lines, the owner's lines aligned with them", () => {
+		const entries = [
+			{ id: "1", who: "owner", text: "hi" },
+			{ id: "2", who: "otto", text: "hello\nthere" },
+		] as const;
+		const named = (name: string, columns = 80) =>
+			screen({ ...base, entries, answering: true, answer: "well", name }, { columns, rows: 20 });
+		expect(named("Ada")).toEqual(["Ada · answering…", "", "you  hi", "Ada  hello", "     there", "Ada  well", "> "]);
+		expect(named("Jarvis").slice(0, 5)).toEqual([
+			"Jarvis · answering…",
+			"",
+			"you    hi",
+			"Jarvis hello",
+			"       there",
+		]);
+		// Wide characters take two columns each.
+		expect(named("アダ様").slice(2, 4)).toEqual(["you    hi", "アダ様 hello"]);
+	});
+
+	it("cuts a long name to fit its label, and the pane, and shows it literally", () => {
+		const entries = [{ id: "1", who: "otto", text: "hello" }] as const;
+		const name = "The Honourable Ada Lovelace, Esq";
+		expect(screen({ ...base, entries, name }, { columns: 80, rows: 20 })).toEqual([
+			name,
+			"",
+			"The Honoura… hello",
+			"> ",
+		]);
+		const narrow = screen({ ...base, entries, name, reach: { state: "down", since: 0 } }, { columns: 20, rows: 20 });
+		expect(narrow[0]).toBe("The Honourable Ada …");
+		expect(narrow).toContain("The … hello");
+		expect(narrow.join("").replaceAll(" ", "")).toContain("Ottocan'tbereached");
+		for (const row of narrow) expect(stringWidth(row)).toBeLessThanOrEqual(20);
+		const escaped = screen({ ...base, entries, name: "A\x1b[2J" }, { columns: 80, rows: 20 }).join("\n");
+		expect(escaped).not.toContain("\x1b");
 	});
 
 	it("shows the tool Otto is running below the answer, with its output as literal text, only while Otto answers", () => {

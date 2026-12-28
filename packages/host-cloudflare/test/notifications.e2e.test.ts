@@ -434,6 +434,91 @@ describe("the owner turns notifications on from the phone", () => {
 		}
 	});
 
+	it("shows the name the owner gives Otto, without a reload: the header, its lines, its answering note, its pushes", async () => {
+		const keys = await testSubscriber();
+		const { context, page } = await turnedOn(["named-phone"], keys);
+		const say = async (text: string) => {
+			await page.getByLabel("Say to Otto").fill(text);
+			await page.getByRole("button", { name: "Send" }).click();
+		};
+		const labels = () => page.locator("#log .line.otto > .who").allTextContents();
+		const renamed = async (name: string) => {
+			await say(`/character name ${name}`);
+			await eventually(async () => (await page.locator("h1").textContent()) === name);
+			// Every line of Otto's, the ones already drawn included.
+			await eventually(async () => {
+				const seen = await labels();
+				return seen.length > 0 && seen.every((label) => label === name);
+			});
+		};
+		try {
+			expect(await page.locator("h1").textContent()).toBe("Otto");
+			await say("before the rename");
+			await eventually(async () => (await labels()).length > 0);
+			expect(new Set(await labels())).toEqual(new Set(["Otto"]));
+			await page.evaluate(() => {
+				(window as unknown as { loaded: boolean }).loaded = true;
+				// The note shows only until the answer's first words: keep every one shown.
+				const answer = document.getElementById("answer") as HTMLElement;
+				const notes: string[] = [];
+				const clipped: string[] = [];
+				Object.assign(window, { notes, clipped });
+				new MutationObserver(() => {
+					const note = answer.querySelector(".note");
+					if (!note?.textContent) return;
+					notes.push(note.textContent);
+					if (note.scrollWidth > note.clientWidth) clipped.push(note.textContent);
+				}).observe(answer, { childList: true, subtree: true });
+			});
+			await renamed("<b>Ada</b>");
+			await renamed("Ada");
+			await say("unsure PR 21");
+			await eventually(async () =>
+				((await page.locator("#log").textContent()) ?? "").includes('"What to do about PR 21?"]'),
+			);
+			expect(new Set(await labels())).toEqual(new Set(["Ada"]));
+			const notes = await page.evaluate(() => (window as unknown as { notes: string[] }).notes);
+			expect(notes).toContain("Ada is answering…");
+			expect(notes).not.toContain("Otto is answering…");
+			expect(await page.evaluate(() => (window as unknown as { loaded?: boolean }).loaded)).toBe(true);
+			const titles = async () =>
+				Promise.all(
+					pushService.requests
+						.filter((request) => request.path === "/named-phone")
+						.map(
+							async (request) =>
+								(JSON.parse(new TextDecoder().decode(await decryptPush(request.body, keys))) as { title: string })
+									.title,
+						),
+				);
+			await eventually(async () => (await titles()).includes("Ada needs you"));
+
+			// The longest name, unspaced and wider than this 360 px page: it wraps, in the labels and in the note.
+			const long = "W".repeat(32);
+			await renamed(long);
+			await say("with a long name");
+			await eventually(async () =>
+				((await page.locator("#log").textContent()) ?? "").includes('heard "with a long name"'),
+			);
+			const seen = await page.evaluate(() => ({
+				notes: (window as unknown as { notes: string[] }).notes,
+				clipped: (window as unknown as { clipped: string[] }).clipped,
+				labels: [...document.querySelectorAll("h1, #log .line.otto > .who")].map((node) => ({
+					text: node.textContent,
+					over: node.scrollWidth - node.clientWidth,
+				})),
+			}));
+			expect(seen.notes).toContain(`${long} is answering…`);
+			expect(seen.clipped).toEqual([]);
+			expect(seen.labels.length).toBeGreaterThan(1);
+			for (const label of seen.labels) expect(label).toEqual({ text: long, over: 0 });
+		} finally {
+			// The other tests share this Otto.
+			await renamed("Otto").catch(() => {});
+			await context.close();
+		}
+	});
+
 	it("opens a Needs you taller than the screen, and older than the newest lines, at its decision", async () => {
 		// A short screen: the test worker's model writes at 10 tokens a second, so the Needs you stays short too.
 		const context = await browser.newContext({ viewport: { width: 320, height: 400 } });

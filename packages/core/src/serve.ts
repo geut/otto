@@ -13,6 +13,8 @@ import {
 	type Conversation as Transcript,
 } from "@earendil-works/pi-durable";
 import { budgetNoticeOf, ownerCommandOf } from "./budget.ts";
+import { CharacterDoc, type CharacterValue } from "./character.ts";
+import { Character } from "./character-contract.ts";
 import {
 	Conversation,
 	type NeedsYouOpen,
@@ -229,10 +231,11 @@ const ACCEPTS = { accepts: { 1: {}, 2: {} } } as const;
 /** A Chord host at Otto's address serving its Conversation. The host takes Chord links with `accept`. */
 export async function serveConversation(options: ServeOptions, context: Context): Promise<Host<OttoPrincipal>> {
 	const { harness, say } = options;
-	// Both exist from here on, so the served lines and `needsYou` always have a document to follow.
+	// All exist from here on, so the served lines, `needsYou` and the name always have a document to follow.
 	await harness.commit(async (tx) => {
 		await tx.doc(NeedsYou);
 		await tx.doc(Digest);
+		await tx.doc(CharacterDoc);
 	}, context);
 	const facet = defineFacet<OttoPrincipal>((host) => {
 		host.serve(
@@ -347,6 +350,15 @@ export async function serveConversation(options: ServeOptions, context: Context)
 			};
 		});
 	});
+	// Otto's name, followed as the owner's `/character name` commits.
+	const character = defineFacet<OttoPrincipal>((host) => {
+		host.serve(Character, (_params, _principal, self) => {
+			const doc = self.follow<Readonly<CharacterValue>>((observer, ctx) =>
+				harness.observeDoc(CharacterDoc, observer as Observer<Readonly<CharacterValue>>, ctx),
+			);
+			return { name: self.derive([doc], ([value]) => value.name) };
+		});
+	});
 	const host = createHost<OttoPrincipal>({
 		address: OttoHost(),
 		principal: { kind: "otto" },
@@ -357,6 +369,7 @@ export async function serveConversation(options: ServeOptions, context: Context)
 			{ name: "otto.conversation", facet },
 			{ name: "otto.factory_reach", facet: reach },
 			{ name: "otto.push", facet: push },
+			{ name: "otto.character", facet: character },
 		],
 		context,
 	);

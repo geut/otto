@@ -4,6 +4,7 @@
 import { ChordError, type FollowObserver, type Host, isChordError, type Link } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import type { NativeWatchable, Watchable } from "@earendil-works/chord/watch";
+import { Character, DEFAULT_NAME } from "@otto/core/character";
 import { Conversation } from "@otto/core/conversation";
 import type { BridgePrincipal, Reach } from "./v1.ts";
 import type { OttoSide, ViewState } from "./v1-server.ts";
@@ -25,6 +26,8 @@ export type OttoLinkOptions = {
 
 const unreachable = (message: string) => new ChordError({ code: "unavailable", message });
 
+const holdCharacter = (host: Host<BridgePrincipal>) => host.hold(Character, {}, context);
+
 /** The bridge's link to Otto while the TUI runs: `start` links, `close` stops for good. */
 export class OttoLink implements OttoSide {
 	readonly #options: Required<Omit<OttoLinkOptions, "onReach" | "onError">> &
@@ -33,6 +36,7 @@ export class OttoLink implements OttoSide {
 	#state: ViewState;
 	#host: Host<BridgePrincipal> | undefined;
 	#conversation: ReturnType<Host<BridgePrincipal>["hold"]> | undefined;
+	#character: ReturnType<typeof holdCharacter> | undefined;
 	#dialed: Dialed | undefined;
 	#retry: ReturnType<typeof setTimeout> | undefined;
 	#attempt = 0;
@@ -48,6 +52,7 @@ export class OttoLink implements OttoSide {
 			needsYou: [],
 			runningTools: [],
 			reach: { state: "connecting", since: this.#options.now() },
+			name: DEFAULT_NAME,
 		};
 	}
 
@@ -77,6 +82,16 @@ export class OttoLink implements OttoSide {
 		this.#follow(conversation.answer, (answer) => this.#set({ answer }));
 		this.#follow(conversation.needsYou, (needsYou) => this.#set({ needsYou }));
 		this.#follow(conversation.runningTools, (runningTools) => this.#set({ runningTools }));
+		// Held apart from the Conversation: with an object that doesn't serve it the name is the default, and all else works.
+		const character = holdCharacter(host);
+		this.#character = character;
+		this.#follow(character.name, (name) => this.#set({ name }));
+		this.#follow(character.state, (state) => {
+			// `waiting`: the object linked now doesn't serve the name (one rolled back, say). A drop is `loading` instead, and
+			// keeps the last name. Live again with that same name, its member may tell no change: read it.
+			if (state.kind === "failed" && state.cause.kind === "waiting") this.#set({ name: DEFAULT_NAME });
+			else if (state.kind === "live") this.#set({ name: character.name.value });
+		});
 		this.#connect(this.#options.dial());
 	}
 
@@ -119,6 +134,7 @@ export class OttoLink implements OttoSide {
 				await Promise.race([dialed.closed, new Promise((resolve) => setTimeout(resolve, 2_000))]);
 			}
 			this.#conversation?.release();
+			this.#character?.release();
 			this.#observers.clear();
 		})();
 		return this.#closing;

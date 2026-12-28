@@ -16,10 +16,11 @@ export default defineFacet((host) => {
 				needsYou: self.derive([view], ([v]) => v.needsYou),
 				runningTools: self.derive([view], ([v]) => v.runningTools),
 				reach: self.derive([view], ([v]) => v.reach),
+				name: self.derive([view], ([v]) => v.name),
 				say: ({ text, waitForAnswer }, ctx) => otto.say(text, waitForAnswer ?? false, ctx),
 			};
-			// A TUI bundle built before `needsYou` or `runningTools` still binds: an added member needs no mapping.
+			// A TUI bundle built before `needsYou`, `runningTools` or `name` still binds: an added member needs no mapping.
 		},
-		{ accepts: { 1: {}, 2: {} } },
+		{ accepts: { 1: {}, 2: {}, 3: {} } },
 	);
 });

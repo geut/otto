@@ -96,7 +96,10 @@ header {
 
 h1 {
 	margin: 0;
+	/* Otto's name, which may be one long word. */
+	min-width: 0;
 	font-size: 1.125rem;
+	overflow-wrap: anywhere;
 }
 
 #status {
@@ -240,6 +243,8 @@ ol {
 	color: var(--muted);
 	font-size: 0.75rem;
 	font-weight: 600;
+	/* Otto's name, which may be one long word. */
+	overflow-wrap: anywhere;
 }
 
 .line p {
@@ -342,6 +347,8 @@ ol {
 	margin: 0 0 0.75rem;
 	color: var(--muted);
 	font-size: 0.875rem;
+	/* It starts with Otto's name. */
+	overflow-wrap: anywhere;
 }
 
 #composer {

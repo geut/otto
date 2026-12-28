@@ -668,6 +668,14 @@ describe("the Digest when it is due", () => {
 		});
 		// Once it is sent, nothing keeps the host armed.
 		await vi.waitFor(() => expect(wakes.at(-1)?.active).toBe(false));
+
+		// Renamed, the next one is titled with the new name.
+		await say(otto, "/character name Ada");
+		clock.now += 24 * HOUR;
+		await otto.digestIfDue();
+		await vi.waitFor(() => expect(bodies).toHaveLength(2));
+		const next = JSON.parse(new TextDecoder().decode(await decryptPush(bodies[1] as Uint8Array, subscriber)));
+		expect(next).toMatchObject({ title: "Ada's Digest", tag: "digest:2026-12-24T08:00:00.000Z" });
 	});
 });
 
@@ -725,6 +733,25 @@ describe("the Digest's proposal", () => {
 		}
 		return (await posted(2)).map(endOf);
 	};
+
+	it("is asked for at the lowest initiative too: the Dial's text leaves it to the Digest", async () => {
+		const requests: TranscriptContext[] = [];
+		const { otto, clock } = await openOtto({
+			factory: fakeReads(BUSY),
+			models: scripted([propose(SECOND)], { requests }),
+		});
+		const { posted } = await hold(otto);
+		await say(otto, SCHEDULE);
+		await say(otto, "/character initiative 0");
+		clock.now = TUESDAY_NINE;
+		await otto.digestIfDue();
+		expect(endOf((await posted(1))[0])).toBe(`Otto's proposal: ${SECOND}`);
+		expect(prompts(requests)[0]).toContain("needs its one proposal");
+		const system = JSON.stringify(requests[0]?.messages.filter((message) => message.role === "system"));
+		expect(system).toContain(
+			"no suggestion or next step it doesn't ask for. A Digest's proposal is asked for: make it.",
+		);
+	});
 
 	it("ends with the first one recorded, grounded in the stats and the Memory; a second is refused", async () => {
 		const requests: TranscriptContext[] = [];
@@ -1222,6 +1249,7 @@ describe("the Digest's text", () => {
 		snapshot: { status: null, stats: null, tickets: [] },
 		explanations: [],
 		snapshotNow: TUESDAY_NINE,
+		name: "Otto",
 		...fields,
 	});
 
