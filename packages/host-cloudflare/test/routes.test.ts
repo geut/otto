@@ -24,6 +24,14 @@ describe("the Worker's route decision, after Access let the caller through", () 
 		expect(route(at("/sw.js", "GET"), "bridge")).toMatchObject({ to: "refuse", status: 403 });
 	});
 
+	it("serves the font of Otto's lines at its exact path, as an app file: the owner's only", () => {
+		expect(route(at("/GeistMarkdown.woff2"), "owner")).toEqual({ to: "app" });
+		expect(route(at("/GeistMarkdown.woff2"), "bridge")).toMatchObject({ to: "refuse", status: 403 });
+		for (const path of ["/geistmarkdown.woff2", "/GeistMarkdown.ttf", "/OFL.txt"]) {
+			expect(route(at(path), "owner"), path).toMatchObject({ to: "refuse", status: 404 });
+		}
+	});
+
 	it("never serves the app's files to the bridge's token", () => {
 		for (const path of APP) expect(route(at(path, "GET"), "bridge"), path).toMatchObject({ to: "refuse", status: 403 });
 	});
@@ -95,6 +103,21 @@ describe("the app's responses", () => {
 		expect(contentSecurityPolicy(new URL("http://127.0.0.1:8787/"))).toContain(
 			"connect-src 'self' ws://127.0.0.1:8787",
 		);
+	});
+
+	it("allow exactly the page's own sources, fonts included, and nothing looser", () => {
+		expect(contentSecurityPolicy(new URL("https://otto.example.com/")).split("; ")).toEqual([
+			"default-src 'none'",
+			"script-src 'self'",
+			"style-src 'self'",
+			"img-src 'self'",
+			"font-src 'self'",
+			"manifest-src 'self'",
+			"connect-src 'self' wss://otto.example.com",
+			"base-uri 'none'",
+			"form-action 'none'",
+			"frame-ancestors 'none'",
+		]);
 	});
 
 	it("let only the service worker show `data:` images: its notifications' icon, carried in the worker", () => {
