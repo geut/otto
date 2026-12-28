@@ -5,6 +5,7 @@ import { needsYouUrl } from "@otto/core/conversation";
 import { BANNER_TICK_MS, factoryText } from "./banner.ts";
 import { chordUrl, PhoneLink, type PhoneState, SayFailure } from "./client.ts";
 import { deepLinkAction, deepLinkOf, deepLinkText, withoutDeepLink } from "./deeplink.ts";
+import { fitBodies } from "./fit.ts";
 import { linkInForeground, reachText } from "./foreground.ts";
 import { isIos, type NotificationState, notificationState, notificationText } from "./notify.ts";
 import { checkSession, START_URL } from "./session.ts";
@@ -125,6 +126,20 @@ function renderTools(state: PhoneState): void {
 	}
 }
 
+/** The bodies of Otto's lines in `within`, which the Markdown font draws. */
+const ottoBodies = (within: ParentNode) => within.querySelectorAll<HTMLElement>(".line.otto > .text");
+/** Fits every line again, keeping the Conversation at its end: the page's width changed, or the font loaded. */
+function refit(): void {
+	const follow = atEnd();
+	fitBodies(ottoBodies(log));
+	fitBodies(ottoBodies(answer), true);
+	if (pinned !== undefined) toMarked();
+	else if (follow) toEnd();
+}
+window.addEventListener("resize", refit);
+// Asked for here, not awaited as a `loadingdone` event: WebKit doesn't always send one. Without the font, nothing to fit.
+document.fonts.load('1rem "Geist Markdown"').then(refit, () => {});
+
 let rendered = new Map<string, string>();
 
 // The app opened at a Needs you (`/?needs-you=<id>`, a notification's tap, also through Access's login and back): once
@@ -185,15 +200,19 @@ function render(state: PhoneState = phone.state): void {
 	// Lines are kept by id: a line already drawn is drawn again only if it changed.
 	const next = new Map<string, string>();
 	const nodes: HTMLLIElement[] = [];
+	const drawn: HTMLLIElement[] = [];
 	for (const entry of state.entries) {
 		next.set(entry.id, entry.text);
 		const old =
 			rendered.get(entry.id) === entry.text
 				? log.querySelector<HTMLLIElement>(`[data-id="${CSS.escape(entry.id)}"]`)
 				: null;
-		nodes.push(old ?? lineNode(lineView(entry)));
+		const node = old ?? lineNode(lineView(entry));
+		if (old === null) drawn.push(node);
+		nodes.push(node);
 	}
 	log.replaceChildren(...nodes);
+	for (const node of drawn) fitBodies(ottoBodies(node));
 	rendered = next;
 
 	const writing = state.answering && state.answer !== "";
@@ -201,6 +220,7 @@ function render(state: PhoneState = phone.state): void {
 	answer.hidden = !state.answering;
 	answer.setAttribute("aria-busy", String(state.answering));
 	if (state.answering && !writing) answer.replaceChildren(element("p", "note", "Otto is answering…"));
+	fitBodies(ottoBodies(answer), true);
 
 	renderTools(state);
 
