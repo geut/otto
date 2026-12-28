@@ -1,6 +1,7 @@
 // What the TUI draws, as lines: Otto's Conversation (its newest lines that fit), the answer streaming in, the
 // output of the tools Otto is running, the open Needs you items, and the prompt. Pure, so it is tested without a terminal.
 
+import { DEFAULT_NAME } from "@otto/core/character";
 import { JUDGMENT_HEADLINE, literal, NEEDS_YOU_HEADLINE, needsYouText, SNAPSHOT_LABEL } from "@otto/core/conversation";
 import stringWidth from "string-width";
 
@@ -38,6 +39,8 @@ export type ScreenInput = ScreenState & {
 	readonly needsYou?: readonly ScreenNeedsYou[];
 	/** The tools Otto is running, with their output so far (none by default). */
 	readonly runningTools?: readonly ScreenTool[];
+	/** Otto's name, in the header and on its lines ("Otto" by default). */
+	readonly name?: string;
 };
 
 export type ScreenOptions = {
@@ -56,8 +59,21 @@ const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 /** The most rows the open Needs you items take under their title (the last one counts those left out). */
 const NEEDS_YOU_ROWS = 3;
 
-const LABEL = { owner: "you  ", otto: "otto " } as const;
-const INDENT = "     ";
+/** The least and the most columns a said line's label takes, without the space after it. */
+const LABEL_MIN = 4;
+const LABEL_MAX = 12;
+
+/** Who said a line, as its first row starts, and the indent of the rows under it: all as wide. */
+type Labels = { readonly owner: string; readonly otto: string; readonly indent: string };
+
+/** The labels for Otto's `name`: a long name is cut to `LABEL_MAX` columns, or to a quarter of a narrow pane. */
+function labelsFor(name: string, width: number): Labels {
+	const most = Math.max(LABEL_MIN, Math.min(LABEL_MAX, Math.floor(width / 4)));
+	const otto = cut(name === DEFAULT_NAME ? "otto" : name, most);
+	const columns = Math.max(LABEL_MIN, stringWidth(otto)) + 1;
+	const pad = (text: string) => text + " ".repeat(columns - stringWidth(text));
+	return { owner: pad("you"), otto: pad(otto), indent: pad("") };
+}
 
 /** Wrap at grapheme boundaries without exceeding the terminal's display width. */
 function wrap(text: string, width: number): string[] {
@@ -80,6 +96,15 @@ function wrap(text: string, width: number): string[] {
 	return out;
 }
 
+/** User text on one row: its line breaks show as `^J`. */
+const row = (text: string) => literal(text).replaceAll("\n", "^J");
+
+/** One row, cut with `…` when wider than `width`. */
+function cut(text: string, width: number): string {
+	const rows = wrap(row(text), width);
+	return rows.length > 1 ? `${wrap(rows[0] ?? "", width - 1)[0] ?? ""}…` : (rows[0] ?? "");
+}
+
 function tail(text: string, width: number): string {
 	const parts = Array.from(graphemes.segment(text), ({ segment }) => segment);
 	let start = parts.length;
@@ -94,8 +119,9 @@ function tail(text: string, width: number): string {
 }
 
 /** One said line: its label on the first row, the rest indented under it. */
-function said(who: ScreenLine["who"], text: string, width: number): string[] {
-	return wrap(text, Math.max(1, width - LABEL[who].length)).map((row, i) => (i === 0 ? LABEL[who] : INDENT) + row);
+function said(who: ScreenLine["who"], text: string, width: number, labels: Labels): string[] {
+	const rows = wrap(text, Math.max(1, width - labels.indent.length));
+	return rows.map((row, i) => (i === 0 ? labels[who] : labels.indent) + row);
 }
 
 /** A labelled line's block: its rows, how many of them its label takes, and its label compacted, for a short pane. */
@@ -118,13 +144,13 @@ function compactLabel(label: string): string {
  * after a judgment event's headline): what isn't live and how old it is, which stays in view with any of the line's
  * text. A headline before the label stays with it, whole or compacted.
  */
-function block(line: ScreenLine, width: number): Block {
-	const rows = said(line.who, line.text, width);
+function block(line: ScreenLine, width: number, labels: Labels): Block {
+	const rows = said(line.who, line.text, width, labels);
 	if (line.who !== "otto") return { rows, label: 0 };
 	const [first = "", second = ""] = line.text.split("\n", 2);
 	// A Needs you keeps its headline (its ID and decision) in view with any of its options.
 	if (NEEDS_YOU_HEADLINE.test(first)) {
-		const head = said("otto", first, width);
+		const head = said("otto", first, width, labels);
 		return { rows, label: Math.min(head.length, rows.length - 1), compact: head.slice(0, 1) };
 	}
 	const headed = JUDGMENT_HEADLINE.test(first) && SNAPSHOT_LABEL.test(second);
@@ -133,8 +159,8 @@ function block(line: ScreenLine, width: number): Block {
 	const head = headed ? `${first}\n${label}` : label;
 	return {
 		rows,
-		label: Math.min(said("otto", head, width).length, rows.length - 1),
-		compact: said("otto", headed ? `${first}\n${compactLabel(label)}` : compactLabel(label), width),
+		label: Math.min(said("otto", head, width, labels).length, rows.length - 1),
+		compact: said("otto", headed ? `${first}\n${compactLabel(label)}` : compactLabel(label), width, labels),
 	};
 }
 
@@ -171,13 +197,19 @@ function newest(blocks: readonly Block[], room: number): string[] {
  * The running tools in at most `room` rows: each one's name, then the newest rows of its output that fit its share. With
  * fewer rows than tools, the first tools' names.
  */
-function running(tools: readonly ScreenTool[], width: number, room: number, muted: (text: string) => string): string[] {
+function running(
+	tools: readonly ScreenTool[],
+	width: number,
+	room: number,
+	indent: string,
+	muted: (text: string) => string,
+): string[] {
 	const out: string[] = [];
-	const inner = Math.max(1, width - INDENT.length);
+	const inner = Math.max(1, width - indent.length);
 	for (const [i, { name, output }] of tools.entries()) {
 		const share = Math.max(1, Math.floor((room - out.length) / (tools.length - i)));
 		if (out.length >= room) break;
-		out.push(INDENT + muted(wrap(`running ${name}`.replaceAll("\n", " "), inner)[0] ?? ""));
+		out.push(indent + muted(wrap(`running ${name}`.replaceAll("\n", " "), inner)[0] ?? ""));
 		if (share === 1 || output === "") continue;
 		// Only the last lines can show: the rest of a long output isn't laid out on each draw.
 		const lines = output
@@ -187,7 +219,7 @@ function running(tools: readonly ScreenTool[], width: number, room: number, mute
 		out.push(
 			...wrap(lines.join("\n"), inner)
 				.slice(1 - share)
-				.map((row) => INDENT + row),
+				.map((row) => indent + row),
 		);
 	}
 	return out;
@@ -210,27 +242,24 @@ export function screen(input: ScreenInput, options: ScreenOptions): string[] {
 					? "answering…"
 					: "";
 	// The header wraps to the width rather than running off it, so the outage and its time always show in full.
-	const [first = "", ...more] = wrap(`Otto${status === "" ? "" : ` · ${status}`}`, width);
-	const header = [accent("Otto") + muted(first.slice(4)), ...more.map((row) => muted(row))];
+	const name = input.name ?? DEFAULT_NAME;
+	const labels = labelsFor(name, width);
+	const title = cut(name, width);
+	const [first = "", ...more] = wrap(`${title}${status === "" ? "" : ` · ${status}`}`, width);
+	const header = [accent(title) + muted(first.slice(title.length)), ...more.map((row) => muted(row))];
 
-	const blocks = input.entries.map((line) => block(line, width));
+	const blocks = input.entries.map((line) => block(line, width, labels));
 	if (input.answering && reach === "up") {
-		blocks.push(block({ id: "answer", who: "otto", text: input.answer === "" ? "…" : input.answer }, width));
+		blocks.push(block({ id: "answer", who: "otto", text: input.answer === "" ? "…" : input.answer }, width, labels));
 	}
 	if (input.live && reach === "up" && blocks.length === 0)
 		blocks.push({ rows: [muted("Say something to Otto.")], label: 0 });
 
-	// User-supplied line breaks in notices and the prompt show as `^J`.
-	const row = (text: string) => literal(text).replaceAll("\n", "^J");
 	// Within the width too, so no row wraps on its own and pushes the header off the top: the note wraps, and the prompt
 	// shows the end of what is being typed.
 	const typed = row(input.input);
 	const prompt = `> ${tail(typed, width - 2)}`;
-	// One row, cut with `…` when wider than the pane.
-	const short = (text: string) => {
-		const rows = wrap(row(text), width);
-		return rows.length > 1 ? `${wrap(rows[0] ?? "", width - 1)[0] ?? ""}…` : (rows[0] ?? "");
-	};
+	const short = (text: string) => cut(text, width);
 	// The open Needs you items stay in view under the header, whatever the Conversation shows: a row saying how many and
 	// how to answer, then one row per item (its ID and decision, cut with `…`), at most `NEEDS_YOU_ROWS`; items that
 	// don't fit are counted on a last row. The section takes at most half the rows between the header and the prompt,
@@ -242,8 +271,8 @@ export function screen(input: ScreenInput, options: ScreenOptions): string[] {
 	if (open.length > 0 && sectionRoom > 0) {
 		// The last known items, while the view isn't live: as the entries, not what Otto has now.
 		const stale = !input.live || reach !== "up" ? " (not live)" : "";
-		const title = `Needs you · ${open.length} open${stale} · /show [id] · /answer <id> <n>`;
-		section.push(accent(short(title)));
+		const heading = `Needs you · ${open.length} open${stale} · /show [id] · /answer <id> <n>`;
+		section.push(accent(short(heading)));
 		const rows = sectionRoom - 1;
 		const shown = open.length > rows ? Math.max(0, rows - 1) : open.length;
 		for (const item of open.slice(0, shown)) section.push(short(`  ${item.id} ${JSON.stringify(item.decision)}`));
@@ -273,22 +302,27 @@ export function screen(input: ScreenInput, options: ScreenOptions): string[] {
 		// fewer: a long output doesn't push what the owner asked, or Otto's words, out of view.
 		const tools = input.answering && reach === "up" ? (input.runningTools ?? []) : [];
 		const said = blocks.reduce((rows, { rows: more }) => rows + more.length, 0);
-		const toolRows = running(tools, width, Math.max(Math.floor(room / 2), room - said), muted);
+		const toolRows = running(tools, width, Math.max(Math.floor(room / 2), room - said), labels.indent, muted);
 		return [...newest(blocks, room - toolRows.length), ...toolRows];
 	};
 	const shown =
-		(input.show === undefined ? undefined : showing(input.show, open, width, room, muted)) ?? conversation();
+		(input.show === undefined ? undefined : showing(input.show, open, width, room, labels, muted)) ?? conversation();
 	return [...header, "", ...section, ...shown, ...footer];
 }
 
 /** The open Needs you `id`, or all of them, in full. */
-function needsYouRows(id: string | undefined, open: readonly ScreenNeedsYou[], width: number): string[] {
+function needsYouRows(
+	id: string | undefined,
+	open: readonly ScreenNeedsYou[],
+	width: number,
+	labels: Labels,
+): string[] {
 	const items = id === undefined ? open : open.filter((item) => item.id === id);
 	if (items.length === 0)
 		return wrap(id === undefined ? "No Needs you is open." : `Needs you ${id} isn't open.`, width);
 	return items.flatMap((item, i) => [
 		...(i === 0 ? [] : [""]),
-		...said("otto", needsYouText({ ...item, options: [...item.options] }), width),
+		...said("otto", needsYouText({ ...item, options: [...item.options] }), width, labels),
 	]);
 }
 
@@ -303,9 +337,10 @@ function showing(
 	open: readonly ScreenNeedsYou[],
 	width: number,
 	room: number,
+	labels: Labels,
 	muted: (text: string) => string,
 ): string[] | undefined {
-	const rows = "reply" in show ? said("otto", show.reply, width) : needsYouRows(show.id, open, width);
+	const rows = "reply" in show ? said("otto", show.reply, width, labels) : needsYouRows(show.id, open, width, labels);
 	// A row of each page says where it is, when the pane has a row to spare for it.
 	const per = Math.max(1, room > 1 ? room - 1 : room);
 	const pages = Math.ceil(rows.length / per);

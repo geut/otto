@@ -20,6 +20,7 @@ void startTerminalRuntime<v1.BridgePrincipal>({
 		const reach = scope.watch(view.reach);
 		const needsYou = scope.watch(view.needsYou);
 		const runningTools = scope.watch(view.runningTools);
+		const name = scope.watch(view.name);
 		const prompt = createPrompt(
 			(text) => view.say({ text, waitForAnswer: true }, BACKGROUND_CONTEXT),
 			() => draw(),
@@ -36,6 +37,7 @@ void startTerminalRuntime<v1.BridgePrincipal>({
 					needsYou: needsYou() ?? [],
 					runningTools: runningTools() ?? [],
 					reach: reach(),
+					name: name(),
 					...prompt.state,
 				},
 				{

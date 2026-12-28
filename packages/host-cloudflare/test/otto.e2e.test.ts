@@ -10,6 +10,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { Conversation, type OttoPrincipal } from "@otto/core/conversation";
 import { type BridgePrincipal, OttoView } from "@otto/factory-bridge/v1";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFailed } from "vitest";
+import { screen } from "../../factory-bridge/src/tui/screen.ts";
 import { cli, config, freePort, idleAlarm, root, sleep, start, wranglerBin } from "./processes.ts";
 
 /** `wrangler dev` with the test Worker on `port`, persisting to `state`; `extra` adds arguments (such as `--var`). */
@@ -62,6 +63,7 @@ describe("Otto in its Durable Object, through the factory bridge", () => {
 			bridges: number;
 			bridgeIds: string[];
 			chords: number;
+			lastModelRequest: { sections: Record<string, string>; message: string | null };
 		};
 	/** A Chord client on the object's `/chord` endpoint, as the TUI's bridge or the phone links, holding the Conversation. */
 	const chordClient = async () => {
@@ -410,4 +412,82 @@ describe("Otto in its Durable Object, through the factory bridge", () => {
 		await sleep(1_000);
 		expect((await debug()).chords).toBe(0);
 	}, 120_000);
+
+	it("shows and changes its Character with `/character`, and tells the model from the next line on", async () => {
+		const say = async (text: string) => (await otto("say", text)).stdout;
+		const sections = async () => {
+			expect(await say("how are you?")).toMatch(/^heard "how are you\?"/);
+			return (await debug()).lastModelRequest.sections;
+		};
+		expect(await say("/character")).toBe(
+			"Name: Otto\nDescription: none\nHumor: 50 (band 40–59)\nHonesty: 50 (band 40–59)\nInitiative: 50 (band 40–59)\n",
+		);
+		const before = await sections();
+		expect(before.otto).toContain("You are Otto,");
+		expect(before.character).toContain("Humor: moderate.");
+
+		expect(await say("/character humor 90")).toBe("Dial set. Humor: 90 (band 80–100)\n");
+		await say("/character name Ada");
+		await say("/character description Dry, like a ship's engineer.");
+		expect(await say("/character humor 101")).toMatch(/^Usage: .* Nothing changed\.\n$/);
+		expect(await say("/character name ")).toMatch(/^Usage: .* Nothing changed\.\n$/);
+		expect(await say("/character")).toBe(
+			"Name: Ada\nDescription: Dry, like a ship's engineer.\nHumor: 90 (band 80–100)\nHonesty: 50 (band 40–59)\n" +
+				"Initiative: 50 (band 40–59)\n",
+		);
+		const after = await sections();
+		expect(after.otto).toContain("You are Ada,");
+		expect(after.character).toContain('in their words: "Dry, like a ship\'s engineer."');
+		expect(after.character).toContain("Humor: very high.");
+		expect(after.character).not.toContain("Humor: moderate.");
+	});
+
+	it("shows Otto's name in the TUI's header and on its lines, and a rename while it is open", async () => {
+		await otto("say", "/character name Ada");
+		const tui = start({ name: "otto tui --serve (name)", args: [cli, "tui", "--serve"], env });
+		children.push(tui);
+		await tui.until("serving the TUI at");
+		const [, url = "", tokenFile = ""] = /serving the TUI at (\S+) \(owner token: (\S+)\)/.exec(tui.output()) ?? [];
+		const client = createHost<BridgePrincipal>({ onError: (error) => console.error("tui client", error) });
+		await client.load([], BACKGROUND_CONTEXT);
+		const token = readFileSync(tokenFile, "utf8").trim();
+		const socket = new WebSocket(`${url.replace(/^http/, "ws")}/chord`, {
+			headers: { authorization: `Bearer ${token}` },
+		} as unknown as string[]);
+		client.connect(webSocketLink(socket as never), { principal: { kind: "server" } }, BACKGROUND_CONTEXT);
+		const view = await client.get(OttoView, {}, BACKGROUND_CONTEXT);
+		// What the terminal draws for this view (the terminal itself needs Node 26.5.1).
+		const drawn = () =>
+			screen(
+				{
+					input: "",
+					live: true,
+					entries: view.entries.value,
+					answering: view.answering.value,
+					answer: view.answer.value,
+					reach: view.reach.value,
+					name: view.name.value,
+				},
+				{ columns: 80, rows: 40 },
+			);
+		const shows = async (name: string) => {
+			const deadline = Date.now() + 15_000;
+			for (;;) {
+				const rows = drawn();
+				if (rows[0] === name && rows.some((row) => row.startsWith(`${name} `))) return rows;
+				if (Date.now() > deadline) throw new Error(`never named ${name} in:\n${rows.join("\n")}`);
+				await sleep(50);
+			}
+		};
+		try {
+			await shows("Ada");
+			await otto("say", "/character name Grace");
+			const rows = await shows("Grace");
+			expect(rows.some((row) => /^(Ada|otto) /.test(row))).toBe(false);
+		} finally {
+			view.release();
+			await client.close(BACKGROUND_CONTEXT);
+			tui.kill("SIGINT");
+		}
+	});
 });

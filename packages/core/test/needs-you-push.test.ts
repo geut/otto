@@ -134,6 +134,16 @@ describe("a new Needs you's notification", () => {
 		expect(service.sent).toHaveLength(1);
 	});
 
+	it("is titled with the name the owner gave Otto, as of when it is raised", async () => {
+		const subscriber = await testSubscriber();
+		const service = fakePushService();
+		const otto = await openOtto(service.fetch, subscriber);
+		await otto.say({ sayId: toSayId("s1"), text: "/character name Ada" });
+		await otto.say({ sayId: toSayId("s2"), text: "unsure PR 7" });
+		await vi.waitFor(() => expect(service.sent).toHaveLength(1));
+		expect(await payloadOf(service.sent[0] as Sent, subscriber)).toMatchObject({ title: "Ada needs you" });
+	});
+
 	it("is pushed once per Needs you: two Needs you, two notifications, each with its own tag", async () => {
 		const subscriber = await testSubscriber();
 		const service = fakePushService();
@@ -159,7 +169,7 @@ describe("a new Needs you's notification", () => {
 	});
 
 	it("cuts a long decision to fit the payload, keeping the URL and tag whole", () => {
-		const message = needsYouPush({ id: "1a2b3c4d", decision: "Which way? ".repeat(500) });
+		const message = needsYouPush({ id: "1a2b3c4d", decision: "Which way? ".repeat(500) }, "Otto");
 		expect(message).toMatchObject({ url: "/?needs-you=1a2b3c4d", tag: "needs-you:1a2b3c4d", urgency: "high" });
 		const payload = pushPayload(message);
 		expect(jsonBytes(payload)).toBeLessThanOrEqual(MAX_PAYLOAD_BYTES);

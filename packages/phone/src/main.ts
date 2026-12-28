@@ -12,6 +12,7 @@ import { checkSession, START_URL } from "./session.ts";
 import { type LineView, lineView, Outbox, type Said, toolViews } from "./view.ts";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+const heading = document.querySelector("h1") as HTMLElement;
 const conversation = document.querySelector("main") as HTMLElement;
 const log = $<HTMLOListElement>("log");
 const answer = $<HTMLElement>("answer");
@@ -37,13 +38,14 @@ const element = <K extends keyof HTMLElementTagNameMap>(tag: K, className: strin
 	return node;
 };
 
-const WHO = { owner: "You", otto: "Otto" } as const;
+const YOU = "You";
 
-function lineNode(line: LineView): HTMLLIElement {
+/** `name` is Otto's: the label of its lines. */
+function lineNode(line: LineView, name: string): HTMLLIElement {
 	const item = element("li", `line ${line.who}`);
 	item.dataset.id = line.id;
 	if (line.id === marked) mark(item);
-	item.append(element("span", "who", WHO[line.who]));
+	item.append(element("span", "who", line.who === "owner" ? YOU : name));
 	for (const head of line.heads) item.append(element("p", head.kind, head.text));
 	if (line.body !== "") item.append(element("p", "text", line.body));
 	return item;
@@ -57,7 +59,7 @@ const FAILED = {
 
 function saidNode(line: Said): HTMLLIElement {
 	const item = element("li", `line owner said ${line.state === "sending" ? "sending" : "failed"} ${line.state}`);
-	item.append(element("span", "who", WHO.owner));
+	item.append(element("span", "who", YOU));
 	item.append(element("p", "text", line.text));
 	if (line.state !== "sending") {
 		const why = line.error ?? "Otto didn't take it";
@@ -141,6 +143,16 @@ window.addEventListener("resize", refit);
 document.fonts.load('1rem "Geist Markdown"').then(refit, () => {});
 
 let rendered = new Map<string, string>();
+/** Otto's name as the header and the lines drawn say it. */
+let named = heading.textContent;
+
+/** Says Otto's name in the header and on the lines already drawn, when it changed. */
+function showName(name: string): void {
+	if (name === named) return;
+	named = name;
+	heading.textContent = name;
+	for (const who of log.querySelectorAll(".line.otto > .who")) who.textContent = name;
+}
 
 // The app opened at a Needs you (`/?needs-you=<id>`, a notification's tap, also through Access's login and back): once
 // the Conversation is live, its line is marked and scrolled to, or the page says why it can't be. The ID stays in the
@@ -197,6 +209,7 @@ function openAt(state: PhoneState): void {
 function render(state: PhoneState = phone.state): void {
 	const follow = atEnd();
 	said.sync(state.entries);
+	showName(state.name);
 	// Lines are kept by id: a line already drawn is drawn again only if it changed.
 	const next = new Map<string, string>();
 	const nodes: HTMLLIElement[] = [];
@@ -207,7 +220,7 @@ function render(state: PhoneState = phone.state): void {
 			rendered.get(entry.id) === entry.text
 				? log.querySelector<HTMLLIElement>(`[data-id="${CSS.escape(entry.id)}"]`)
 				: null;
-		const node = old ?? lineNode(lineView(entry));
+		const node = old ?? lineNode(lineView(entry), state.name);
 		if (old === null) drawn.push(node);
 		nodes.push(node);
 	}
@@ -216,10 +229,12 @@ function render(state: PhoneState = phone.state): void {
 	rendered = next;
 
 	const writing = state.answering && state.answer !== "";
-	answer.replaceChildren(...(writing ? [lineNode(lineView({ id: "answer", who: "otto", text: state.answer }))] : []));
+	answer.replaceChildren(
+		...(writing ? [lineNode(lineView({ id: "answer", who: "otto", text: state.answer }), state.name)] : []),
+	);
 	answer.hidden = !state.answering;
 	answer.setAttribute("aria-busy", String(state.answering));
-	if (state.answering && !writing) answer.replaceChildren(element("p", "note", "Otto is answering…"));
+	if (state.answering && !writing) answer.replaceChildren(element("p", "note", `${state.name} is answering…`));
 	fitBodies(ottoBodies(answer), true);
 
 	renderTools(state);

@@ -6,6 +6,7 @@
 import { createHost, type Host, isChordError, type Link } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import type { NativeWatchable, Watchable } from "@earendil-works/chord/watch";
+import { Character, DEFAULT_NAME } from "@otto/core/character";
 import { Conversation, type OttoPrincipal, type RunningTool } from "@otto/core/conversation";
 import { FactoryReach } from "@otto/core/factory-reach";
 import { Push } from "@otto/core/push";
@@ -20,6 +21,8 @@ import type { Line } from "./view.ts";
 export type Reach = "connecting" | "up" | "down" | "logged_out";
 
 export type PhoneState = {
+	/** Otto's name (Otto's `Character`), as Otto last said; "Otto" until it said one. */
+	readonly name: string;
 	readonly reach: Reach;
 	/** When `reach` became what it is (ms since the epoch). */
 	readonly since: number;
@@ -101,6 +104,7 @@ export class PhoneLink {
 	#conversation: ReturnType<Host<OttoPrincipal>["hold"]> | undefined;
 	#factoryReach: ReturnType<typeof holdFactoryReach> | undefined;
 	#push: ReturnType<typeof holdPush> | undefined;
+	#character: ReturnType<typeof holdCharacter> | undefined;
 	/** The open (or opening) link, if any. */
 	#link: Link | undefined;
 	/** Whether the page wants the link (the app is in the foreground). */
@@ -117,6 +121,7 @@ export class PhoneLink {
 		this.#options = options;
 		this.#now = options.now ?? Date.now;
 		this.#state = {
+			name: DEFAULT_NAME,
 			reach: "connecting",
 			since: this.#now(),
 			entries: [],
@@ -196,6 +201,10 @@ export class PhoneLink {
 			membership = value;
 			pushKnown();
 		});
+		// And Otto's name: an object that doesn't serve it leaves the default.
+		const character = holdCharacter(host);
+		this.#character = character;
+		this.#follow(character.name, (name) => this.#set({ name }));
 		this.#host = host;
 		if (this.#wanted) this.#dial();
 	}
@@ -283,6 +292,7 @@ export class PhoneLink {
 		this.#conversation?.release();
 		this.#factoryReach?.release();
 		this.#push?.release();
+		this.#character?.release();
 		await this.#host?.close(context);
 	}
 
@@ -393,6 +403,7 @@ export class PhoneLink {
 
 const holdFactoryReach = (host: Host<OttoPrincipal>) => host.hold(FactoryReach, {}, context);
 const holdPush = (host: Host<OttoPrincipal>) => host.hold(Push, {}, context);
+const holdCharacter = (host: Host<OttoPrincipal>) => host.hold(Character, {}, context);
 
 /** `link`, also telling `closed` when it closes. */
 function withClose(link: Link, closed: () => void): Link {

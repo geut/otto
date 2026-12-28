@@ -8,6 +8,7 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { OttoPrincipal } from "../src/conversation.ts";
 import { Otto, type OttoOptions } from "../src/otto.ts";
+import { toSayId } from "../src/protocol.ts";
 import {
 	jsonBytes,
 	MAX_PAYLOAD_BYTES,
@@ -243,6 +244,21 @@ describe("the Push contract", () => {
 		);
 		const payload = JSON.parse(new TextDecoder().decode(await decryptPush((service.sent[0] as Sent).body, subscriber)));
 		expect(payload).toMatchObject({ title: "Otto", url: "/", tag: "otto-test" });
+	});
+
+	it("titles the confirmation push with the name the owner gave Otto", async () => {
+		const subscriber = await testSubscriber();
+		const service = fakePushService();
+		const { otto, push } = await openOtto({ fetch: service.fetch });
+		await otto.say({ sayId: toSayId("s1"), text: "/character name Ada" });
+		await push.subscribe(subscription(subscriber), context);
+		await push.test(context);
+		await until(
+			() => service.sent.length,
+			(n) => n === 1,
+		);
+		const payload = JSON.parse(new TextDecoder().decode(await decryptPush((service.sent[0] as Sent).body, subscriber)));
+		expect(payload).toMatchObject({ title: "Ada", tag: "otto-test" });
 	});
 });
 

@@ -53,7 +53,11 @@ describe("Past the daily budget, Otto does nothing unprompted, still answers the
 	const otto = async (...args: string[]) =>
 		(await promisify(execFile)(process.execPath, [cli, ...args], { cwd: root, env: { ...process.env, ...env } }))
 			.stdout;
-	const debug = async () => (await (await fetch(`http://127.0.0.1:${port}/debug`)).json()) as { received: string[] };
+	const debug = async () =>
+		(await (await fetch(`http://127.0.0.1:${port}/debug`)).json()) as {
+			received: string[];
+			lastModelRequest: { sections: Record<string, string>; message: string | null };
+		};
 	const lines = () => conversation.entries.value.map(({ who, text }) => `${who}: ${text}`);
 	const notices = () => lines().filter((line) => NOTICE.test(line.replace(/^otto: /, "")));
 	const until = async (check: () => boolean | Promise<boolean>, what: string, timeoutMs = 20_000) => {
@@ -132,7 +136,8 @@ describe("Past the daily budget, Otto does nothing unprompted, still answers the
 		for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
 	});
 
-	it("looks into a judgment event under the budget, as before", async () => {
+	it("looks into a judgment event under the budget, going as far as its initiative says", async () => {
+		expect(await otto("say", "/character initiative 10")).toBe("Dial set. Initiative: 10 (band 0–19)\n");
 		setTicket(factory, QUESTION, {
 			status: "waiting_for_user",
 			attention: [{ ...attentionItem("q1", "agent_question"), question: "USD or tokens?" }],
@@ -142,6 +147,10 @@ describe("Past the daily budget, Otto does nothing unprompted, still answers the
 			'otto: [Ticket geut/otto#8 an agent asks a question: "USD or tokens?".]\n' +
 			"Suggestion: look into geut/otto#8 (question) and answer it.";
 		await until(() => lines().includes(post), "Otto's post");
+		const { message, sections } = (await debug()).lastModelRequest;
+		expect(message).toMatch(/^A judgment event from the factory on ticket geut\/otto#8: question\./);
+		expect(sections.character).toContain("When you are given a judgment event from the factory: Only report it:");
+		expect(sections.character).not.toContain("suggest what the owner could do next");
 		await acknowledged();
 		expect(notices()).toHaveLength(0);
 	});
@@ -179,6 +188,8 @@ describe("Past the daily budget, Otto does nothing unprompted, still answers the
 
 	it("past the budget, still answers `otto say`, and /budget shows the spend grown by it", async () => {
 		const before = spentIn(await otto("say", "/budget"));
+		expect(await otto("say", "/character initiative 90")).toBe("Dial set. Initiative: 90 (band 80–100)\n");
+		expect(spentIn(await otto("say", "/budget"))).toBe(before);
 		expect(await otto("say", "hello")).toMatch(/^heard "hello" \(line \d+\)\n$/);
 		expect(spentIn(await otto("say", "/budget"))).toBeGreaterThan(before);
 		expect(notices()).toHaveLength(1);

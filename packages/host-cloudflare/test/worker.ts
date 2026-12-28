@@ -17,6 +17,7 @@
 // `write` or GitHub write with "go ahead", the scripted model makes that same call again.
 // Memory recall and writes use the shared scripted memoryToolCalls.
 import type { Models, MutableModels, TranscriptContext } from "@earendil-works/pi-ai";
+import { getCurrentSystemMessage } from "@earendil-works/pi-ai/utils/transcript";
 import type { JsonObject } from "@earendil-works/pi-durable";
 import { type AuditVerdict, type ModelRef, type Otto, parseModelRef } from "@otto/core";
 import { ECHO_MODEL, echoModels, memoryToolCalls, SECOND_OPINION_MODEL } from "@otto/core/testing";
@@ -31,9 +32,14 @@ const SECOND_OPINIONS = "test:second-opinions";
 /** The verdicts that come from asking for a Second opinion, not from a hard limit or the owner. */
 const OPINIONS: ReadonlySet<string> = new Set(["agreed", "disagreed", "unavailable"]);
 
-/** Keeps only the first request the model gets: what its context held when this instance first called it. */
+/**
+ * Keeps only the first request the model gets, what its context held when this instance first called it, and the
+ * `latest` one.
+ */
 class FirstRequest extends Array<TranscriptContext> {
+	latest: TranscriptContext | undefined;
 	override push(...items: TranscriptContext[]): number {
+		this.latest = items.at(-1) ?? this.latest;
 		return this.length === 0 ? super.push(...items.slice(0, 1)) : this.length;
 	}
 }
@@ -94,7 +100,7 @@ export class TestOtto extends OttoObject {
 			kv.put(MODEL_CALLS, calls);
 		},
 	}))(this.ctx.storage.kv);
-	/** The model's first request since this instance started. */
+	/** The model's first and latest requests since this instance started. */
 	readonly #firstRequest = new FirstRequest();
 
 	/** The scripted Second opinion, beside the scripted model. */
@@ -457,6 +463,11 @@ export class TestOtto extends OttoObject {
 			lastVerdict: await this.#lastVerdict(),
 			/** The transcript of the model's first request since this instance started (empty before it): what it saw. */
 			firstModelTranscript: transcriptOf(this.#firstRequest[0]),
+			/** The model's latest request since this instance started: the prompt sections in effect, and its last message. */
+			lastModelRequest: {
+				sections: getCurrentSystemMessage(this.#firstRequest.latest?.messages ?? [])?.sections ?? {},
+				message: transcriptOf(this.#firstRequest.latest).at(-1) ?? null,
+			},
 			/** How many requests have reached the object's `fetch`. */
 			fetches: (await this.ctx.storage.get<number>(FETCHES)) ?? 0,
 			/** Each open socket's tags and caller, read back from the runtime (so after hibernation too). */

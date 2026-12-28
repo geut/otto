@@ -48,15 +48,17 @@ export function judgmentHeadline(event: Pick<JudgmentEvent, "ticket" | "kind" | 
 	return `[Ticket ${ticketName(event)} ${happened(event.kind, event.data)}.]`;
 }
 
-/** What the model is told: the event, the ticket as quoted factory data, and what to answer. */
+/**
+ * What the model is told: the event, and the ticket as quoted factory data. How far to go about it is in the `character`
+ * prompt section, by initiative as of the request (see `unpromptedText`): the event may wait behind another run.
+ */
 export function judgmentPrompt(event: JudgmentEvent): string {
 	return [
 		`A judgment event from the factory on ticket ${ticketName(event)}: ${event.kind}.`,
 		`What happened: the ticket ${happened(event.kind, event.data)}.`,
 		ticketText(event.data),
-		"The owner hasn't asked anything: Otto tells them. Say in a sentence or two what happened, and suggest what the " +
-			"owner could do next. You may read more with your factory tools. Otto's post already starts with the ticket and " +
-			"what happened, so don't repeat it as a heading.",
+		"The owner hasn't asked anything: do what your current instructions say for a judgment event. Otto's post already " +
+			"starts with the ticket and what happened, so don't repeat it as a heading.",
 	].join("\n");
 }
 

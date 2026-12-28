@@ -627,6 +627,8 @@ export type DigestFacts = {
 	explanations: readonly TicketData[];
 	/** The clock the Snapshot is stamped with, now. */
 	snapshotNow: number;
+	/** Otto's name, for the push's title. */
+	name: string;
 };
 
 /** A Digest: its text, and what the phone is told. No push for one with nothing in it. */
@@ -723,7 +725,7 @@ const anyTotals = (stats: ActivityStats) =>
 
 /** The Digest for these facts, composed without the model. */
 export function composeDigest(facts: DigestFacts): ComposedDigest {
-	const { from, to, zone, activity, judgments, snapshot, explanations, snapshotNow } = facts;
+	const { from, to, zone, activity, judgments, snapshot, explanations, snapshotNow, name } = facts;
 	const details = [...explanations, ...snapshot.tickets.map(({ data }) => data)];
 	const headline = `Digest, ${localText(from, zone)} to ${localText(to, zone)} (${zone})`;
 	const { live } = activity;
@@ -787,7 +789,7 @@ export function composeDigest(facts: DigestFacts): ComposedDigest {
 		...(stuck.length === 0 ? [] : [`Stuck: ${names.join(", ")}${rest > 0 ? ` and ${rest} more` : ""}.`]),
 		...(judgments.length === 0 ? [] : [`${count(judgments.length, "judgment event")}.`]),
 	].join(" ");
-	return { text, push: { title: "Otto's Digest", body } };
+	return { text, push: { title: `${name}'s Digest`, body } };
 }
 
 // --- The post ---

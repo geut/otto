@@ -1,6 +1,6 @@
 // The bridge app's API, version 1 (`@otto/factory-bridge/v1`): what its plugins and its terminal entry import. The
 // server and the terminal bundle share these contracts, so both ends have the same fingerprints.
-import { evolve, hostKind, num, obj, oneOf, remote } from "@earendil-works/chord";
+import { evolve, hostKind, num, obj, oneOf, remote, str } from "@earendil-works/chord";
 import {
 	conversationMethods,
 	conversationState,
@@ -32,7 +32,8 @@ export type Reach = { readonly state: "connecting" | "up" | "down"; readonly sin
  * serves it from its own copy, so it is live while Otto can't be reached: `reach` says so, the Conversation's members
  * keep their last values, and `say` rejects at once. Version 2 adds `needsYou`, the open Needs you items, kept like the
  * entries (the last known while Otto can't be reached). Version 3 adds `runningTools`, the tools Otto is running with
- * their live output, kept the same way.
+ * their live output, kept the same way. Version 4 adds `name`, Otto's name as the owner set it: "Otto" while the bridge
+ * hasn't heard one, also from an object that doesn't serve it.
  */
 const OttoViewV2 = evolve(
 	remote("otto.bridge.view", {
@@ -44,4 +45,5 @@ const OttoViewV2 = evolve(
 	}),
 	(e) => e.addState("needsYou", needsYouState),
 );
-export const OttoView = evolve(OttoViewV2, (e) => e.addState("runningTools", runningToolsState));
+const OttoViewV3 = evolve(OttoViewV2, (e) => e.addState("runningTools", runningToolsState));
+export const OttoView = evolve(OttoViewV3, (e) => e.addState("name", str()));

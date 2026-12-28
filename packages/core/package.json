@@ -7,6 +7,7 @@
 	"exports": {
 		".": "./src/index.ts",
 		"./age": "./src/age.ts",
+		"./character": "./src/character-contract.ts",
 		"./conversation": "./src/conversation.ts",
 		"./factory-reach": "./src/factory-reach.ts",
 		"./protocol": "./src/protocol.ts",

@@ -19,6 +19,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { arr, obj, opt, str } from "@earendil-works/pi-schema";
 import { noteOnAsked } from "./audit.ts";
+import { nameIn } from "./character.ts";
 import { needsYouUrl } from "./conversation.ts";
 import { type PushMessage, pushToOwner } from "./push.ts";
 
@@ -182,9 +183,12 @@ export const NeedsYouWaiter = defineTask<WaiterInput, WaiterState, null>({
 		runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context),
 });
 
-/** The notification of a new Needs you: the decision, and a tap opens the app at its line. One per Needs you (its tag). */
-export const needsYouPush = (item: Pick<NeedsYouItem, "id" | "decision">): PushMessage => ({
-	title: "Otto needs you",
+/**
+ * The notification of a new Needs you, titled with Otto's `name`: the decision, and a tap opens the app at its line. One
+ * per Needs you (its tag).
+ */
+export const needsYouPush = (item: Pick<NeedsYouItem, "id" | "decision">, name: string): PushMessage => ({
+	title: `${name} needs you`,
 	body: item.decision,
 	url: needsYouUrl(item.id),
 	tag: `needs-you:${item.id}`,
@@ -217,6 +221,7 @@ export async function raiseNeedsYou(tx: Tx, conversation: Admitter, ask: RaiseNe
 	const known = doc.items.find((item) => item.id === ask.id);
 	if (known !== undefined) return itemOf(known);
 	if (ask.options.length < 2) throw new Error("a Needs you has at least two options");
+	const name = await nameIn(tx);
 	const data: NeedsYouEntryData = {
 		id: ask.id,
 		decision: ask.decision,
@@ -230,7 +235,7 @@ export async function raiseNeedsYou(tx: Tx, conversation: Admitter, ask: RaiseNe
 		{ ownership: { kind: "conversation" }, conversationId: conversation.id, background: true },
 	);
 	// After the admission, as `pushToOwner` asks: one send task per kept subscription, none without one.
-	await pushToOwner(tx, needsYouPush(data));
+	await pushToOwner(tx, needsYouPush(data, name));
 	const record: Record = {
 		...data,
 		askedAt: ask.askedAt,

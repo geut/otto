@@ -18,6 +18,8 @@ export type ViewState = {
 	/** The tools Otto is running, with their output so far. */
 	runningTools: RunningTool[];
 	reach: Reach;
+	/** Otto's name; "Otto" while the bridge hasn't heard one. */
+	name: string;
 };
 
 export type OttoSide = {
