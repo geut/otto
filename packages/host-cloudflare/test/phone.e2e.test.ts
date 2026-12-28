@@ -21,6 +21,7 @@ const APP_FILES = [
 	["/", "text/html"],
 	["/app.js", "javascript"],
 	["/app.css", "text/css"],
+	["/GeistMarkdown.woff2", "font/woff2"],
 	["/sw.js", "javascript"],
 	["/manifest.webmanifest", "manifest+json"],
 	["/icon.svg", "image/svg+xml"],
@@ -158,6 +159,7 @@ describe("the phone app behind Access", () => {
 		expect(page).not.toMatch(/<script(?![^>]*\bsrc=)[^>]*>/);
 		const csp = (await fetch(viaAccess("/"))).headers.get("content-security-policy") ?? "";
 		expect(csp).toContain("script-src 'self'");
+		expect(csp).toContain("font-src 'self'");
 		expect(csp).not.toContain("unsafe-inline");
 	});
 

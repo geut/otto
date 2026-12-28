@@ -1,4 +1,21 @@
 /* Otto's phone app: one column at phone width, the composer kept at the bottom of what is visible. */
+
+/*
+ * Draws Markdown's marks (bold, italics, code, headings, tasks) by swapping glyphs: the text itself stays as Otto wrote
+ * it. Until it loads, or if it can't, the text shows in the system font. Its source: `vendor/geist-markdown/README.md`.
+ */
+@font-face {
+	font-family: "Geist Markdown";
+	src: url("/GeistMarkdown.woff2") format("woff2");
+	font-display: swap;
+}
+
+/* The font's colours for a dark page; its own default palette is for a light one. */
+@font-palette-values --geist-markdown-dark {
+	font-family: "Geist Markdown";
+	base-palette: 1;
+}
+
 :root {
 	color-scheme: dark light;
 	--bg: #14161a;
@@ -13,7 +30,8 @@
 	   browser's own scroll (iOS) when it shrinks only the visual viewport. */
 	--visible-height: 100dvh;
 	--visible-top: 0px;
-	font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+	--system-font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+	font-family: var(--system-font);
 	font-size: 16px;
 	line-height: 1.45;
 	-webkit-text-size-adjust: 100%;
@@ -230,6 +248,26 @@ ol {
 	white-space: pre-wrap;
 	overflow-wrap: anywhere;
 	word-break: break-word;
+}
+
+/* The body of Otto's lines, as Otto writes it and once said; not their heads, nor a running tool's output. */
+.line.otto > .text {
+	font-family: "Geist Markdown", var(--system-font);
+	font-palette: --geist-markdown-dark;
+	/* Any other spacing turns off the font's glyph swaps. */
+	letter-spacing: 0;
+}
+
+@media (prefers-color-scheme: light) {
+	.line.otto > .text {
+		font-palette: normal;
+	}
+}
+
+/* Drawn without the swaps: the font would misread its backticks or code fence, or no way was found to keep the swapped glyphs inside the line
+   (`src/fit.ts`). */
+.line.otto > .text.raw {
+	font-variant-ligatures: no-contextual;
 }
 
 /* A running tool's output: as much as fits a few lines, scrolled to its end by the page. */
