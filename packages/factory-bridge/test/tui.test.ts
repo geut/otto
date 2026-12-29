@@ -14,6 +14,7 @@ import {
 } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { MemoryStorage } from "@earendil-works/pi-durable";
+import { createNodePiImages } from "@earendil-works/pi-durable/images/pi-images/node";
 import { Otto, toSayId } from "@otto/core";
 import {
 	Conversation,
@@ -23,6 +24,7 @@ import {
 	OttoHost,
 	type OttoPrincipal,
 	runningToolsState,
+	withImageMarker,
 } from "@otto/core/conversation";
 import { ECHO_MODEL, echoModels, type ScriptedToolCall } from "@otto/core/testing";
 import stringWidth from "string-width";
@@ -61,6 +63,9 @@ async function until<T>(read: () => T, check: (value: T) => boolean, ms = 10_000
 /** Simulate a deployment without the name facet: it serves the Conversation alone. */
 async function olderOtto() {
 	const said: string[] = [];
+	const textOnly = {
+		state: { entries: (lines: Parameters<typeof withImageMarker>[0][]) => lines.map(withImageMarker) },
+	};
 	const facet = defineFacet<OttoPrincipal>((host) => {
 		host.serve(
 			Conversation,
@@ -75,6 +80,9 @@ async function olderOtto() {
 					gatedCalls: self.derive([at], () => []),
 					needsYouAsked: self.derive([at], () => []),
 					answerNeedsYou: async () => ({ result: "not_found" as const }),
+					images: self.derive([at], () => []),
+					sayImage: async () => ({ result: "said" as const }),
+					readImage: async () => ({ result: "not_found" as const }),
 					say: async ({ text }) => {
 						said.push(text);
 						return null;
@@ -82,7 +90,7 @@ async function olderOtto() {
 					ask: async () => ({ kind: "answer" as const, text: "" }),
 				};
 			},
-			{ accepts: { 1: {}, 2: {} } },
+			{ accepts: { 1: textOnly, 2: textOnly } },
 		);
 	});
 	const old = createHost<OttoPrincipal>({
@@ -102,6 +110,7 @@ async function ottoInMemory(models: Parameters<typeof echoModels>[0] = { tokensP
 		models: echoModels(models),
 		model: ECHO_MODEL,
 		wakeHost: async () => {},
+		images: await createNodePiImages({ worker: false }),
 	});
 	cleanup.push(() => otto.close());
 	const server = await otto.serveConversation({ onError: () => {} });
@@ -246,6 +255,34 @@ describe("otto tui's served side", () => {
 		);
 		expect(lines()).toContain(asked);
 		expect(await otto.needsYou()).toEqual([]);
+	});
+
+	it("shows a line that carries an image with a marker before its note, also in the pane", async () => {
+		const { otto, dial } = await ottoInMemory({});
+		const dataDir = mkdtempSync(join(tmpdir(), "otto-tui-"));
+		cleanup.push(() => rmSync(dataDir, { recursive: true, force: true }));
+		const server = await serveTui({ dataDir, dial, onError: () => {} });
+		cleanup.push(() => server.close());
+		const view = await tuiClient(server.url, server.ownerTokenFile);
+		const image = new Uint8Array(readFileSync(new URL("../../core/test/fixtures/screenshot.png", import.meta.url)));
+		const settled = (count: number) =>
+			until(
+				() => view.entries.value,
+				(lines) => lines.length === count,
+			);
+		await otto.sayImage({ image, type: "image/png", requestId: "alone" });
+		await settled(2);
+		await otto.sayImage({ image, type: "image/png", note: "what failed?", requestId: "noted" });
+		const entries = await settled(4);
+		expect(entries.filter(({ who }) => who === "owner").map(({ text }) => text)).toEqual([
+			"[image]",
+			"[image] what failed?",
+		]);
+		const drawn = screen(
+			{ live: true, reach: view.reach.value, entries, answering: false, answer: "", input: "" },
+			{ columns: 100, rows: 24 },
+		);
+		expect(drawn.filter((row) => row.startsWith("you "))).toEqual(["you  [image]", "you  [image] what failed?"]);
 	});
 
 	it("shows an audit reply taller than the pane in full, a page at a time", async () => {

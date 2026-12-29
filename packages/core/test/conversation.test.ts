@@ -18,13 +18,18 @@ import {
 } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { MemoryStorage } from "@earendil-works/pi-durable";
+import { createNodePiImages } from "@earendil-works/pi-durable/images/pi-images/node";
 import { localDaemon } from "@earendil-works/pi-env";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+	AnswerOutcome,
+	AnswerRequest,
 	Conversation,
 	conversationMethods,
 	conversationState,
+	gatedCallsState,
 	NEEDS_YOU_HEADLINE,
+	needsYouAskedState,
 	needsYouState,
 	OttoHost,
 	type OttoPrincipal,
@@ -87,6 +92,12 @@ const ConversationV1 = remote("otto.conversation", {
 });
 const ConversationV2 = evolve(ConversationV1, (e) => e.addState("needsYou", needsYouState));
 const ConversationV3 = evolve(ConversationV2, (e) => e.addState("runningTools", runningToolsState));
+const ConversationV4 = evolve(ConversationV3, (e) =>
+	e
+		.addState("gatedCalls", gatedCallsState)
+		.addState("needsYouAsked", needsYouAskedState)
+		.addMethod("answerNeedsYou", AnswerRequest, AnswerOutcome),
+);
 
 /** Otto serving its Conversation, and a Chord client linked to it that holds the Conversation. */
 async function linked(options: Parameters<typeof echoModels>[0] = {}, factory?: FactoryReads, laptop?: LaptopPort) {
@@ -97,6 +108,7 @@ async function linked(options: Parameters<typeof echoModels>[0] = {}, factory?: 
 		model: ECHO_MODEL,
 		secondOpinion: SECOND_OPINION_MODEL,
 		wakeHost: async () => {},
+		images: await createNodePiImages({ worker: false }),
 		...(factory === undefined ? {} : { factory }),
 		...(laptop === undefined ? {} : { laptop }),
 	});
@@ -691,5 +703,22 @@ describe("a Needs you answered over Chord", () => {
 			() => old.needsYou.value,
 			(items) => items.length === 0,
 		);
+	});
+});
+
+describe("an image over Chord", () => {
+	it("shows as a line with a marker and its note to a client built before it (version 4)", async () => {
+		const { client, conversation } = await linked();
+		const old = await client.get(ConversationV4, {}, context);
+		cleanup.push(async () => old.release());
+		const image = new Uint8Array(readFileSync(new URL("fixtures/screenshot.png", import.meta.url)));
+		const request = { image, type: "image/png", note: "look", requestId: "one" };
+		expect(await conversation.sayImage(request, context)).toEqual({ result: "said" });
+		const lines = await until(
+			() => old.entries.value,
+			(entries) => entries.length === 2,
+		);
+		expect(lines[0]).toEqual({ id: expect.any(String), who: "owner", text: "[image] look" });
+		expect("images" in old || "sayImage" in old || "readImage" in old).toBe(false);
 	});
 });

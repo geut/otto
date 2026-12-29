@@ -4,15 +4,18 @@
 import { type WebSocketLike, webSocketLink } from "@earendil-works/chord";
 import { needsYouUrl } from "@otto/core/conversation";
 import { Answers, type Choice, type Controls, controlsOf, lineControls } from "./answers.ts";
+import { type Attached, Attachment } from "./attach.ts";
 import { BANNER_TICK_MS, factoryText } from "./banner.ts";
 import { AnswerFailure, chordUrl, type OpenNeedsYou, PhoneLink, type PhoneState, SayFailure } from "./client.ts";
 import { controlsIn, drawControls, reveal } from "./controls.ts";
 import { deepLinkAction, deepLinkOf, deepLinkText, withoutDeepLink } from "./deeplink.ts";
 import { fitBodies, keepSource } from "./fit.ts";
 import { linkInForeground, reachText } from "./foreground.ts";
+import { refusalOf } from "./image.ts";
 import { drawnParts } from "./links.ts";
 import { isIos, type NotificationState, notificationState, notificationText } from "./notify.ts";
 import { pickerEntries, pickerText, type Suggestion, step, suggestionsFor } from "./picker.ts";
+import { Pictures } from "./pictures.ts";
 import { checkSession, START_URL } from "./session.ts";
 import { bodyParts, type LineView, lineView, Outbox, type Said, toolViews, visible } from "./view.ts";
 
@@ -47,7 +50,7 @@ const pickerBack = $<HTMLButtonElement>("picker-back");
 const pickerClose = $<HTMLButtonElement>("picker-close");
 const pickerAnswered = $<HTMLParagraphElement>("picker-answered");
 
-const said = new Outbox();
+const said = new Outbox<Attached>();
 const answers = new Answers();
 
 const element = <K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text?: string) => {
@@ -66,6 +69,7 @@ function lineNode(line: LineView, name: string, writing = false): HTMLLIElement 
 	if (line.id === marked) mark(item);
 	item.append(element("span", "who", line.who === "owner" ? YOU : name));
 	for (const head of line.heads) item.append(element("p", head.kind, head.text));
+	if (line.image !== undefined) item.append(pictures.frame(line.image));
 	if (line.body !== "") item.append(bodyNode(line, writing));
 	return item;
 }
@@ -94,12 +98,19 @@ const FAILED = {
 	not_sent: "Not sent",
 	unanswered: "Sent, but not answered",
 	unconfirmed: "Sent, not confirmed",
+	refused: "Not taken",
+	model_cannot_see: "Not taken",
 } as const;
 
-function saidNode(line: Said): HTMLLIElement {
+function saidNode(line: Said<Attached>): HTMLLIElement {
 	const item = element("li", `line owner said ${line.state === "sending" ? "sending" : "failed"} ${line.state}`);
 	item.append(element("span", "who", YOU));
-	item.append(element("p", "text", line.text));
+	if (line.image !== undefined) {
+		const picture = element("div", "picture");
+		picture.append(line.image.picture);
+		item.append(picture);
+	}
+	if (line.text !== "") item.append(element("p", "text", line.text));
 	if (line.state !== "sending") {
 		const why = line.error ?? "Otto didn't take it";
 		item.append(element("p", "error", `${FAILED[line.state]}: ${why}`));
@@ -108,16 +119,22 @@ function saidNode(line: Said): HTMLLIElement {
 				element(
 					"p",
 					"note",
-					"Otto may have it and may still answer it. Check the Conversation before saying it again.",
+					line.image === undefined
+						? "Otto may have it and may still answer it. Check the Conversation before saying it again."
+						: "Otto may have it and may still answer it. Sending it again won't say it twice.",
 				),
 			);
 		}
 		const actions = element("div", "actions");
-		// Only where Otto surely doesn't have the line to answer: an unconfirmed one may still be answered.
-		if (Outbox.canSendAgain(line.state)) {
+		// A line of text only where Otto surely doesn't have it to answer: an unconfirmed one may still be answered.
+		if (Outbox.canSendAgain(line.state, line.image !== undefined)) {
 			const retry = element("button", "retry", "Send again");
 			retry.type = "button";
 			retry.addEventListener("click", () => {
+				if (line.image !== undefined) {
+					void sendImage(line.id, said.sayingAgain(line.id));
+					return;
+				}
 				const text = said.remove(line.id);
 				if (text !== undefined) void say(text);
 			});
@@ -423,16 +440,20 @@ function place(list: HTMLElement, nodes: readonly HTMLElement[]): void {
 function render(state: PhoneState = phone.state): void {
 	// Not while the owner writes an answer in a line: it stays where they write.
 	const follow = atEnd() && !(document.activeElement instanceof HTMLInputElement);
-	said.sync(state.entries);
+	said.sync(state.entries, imageLines(state), state.answering);
 	showName(state.name);
-	// Lines are kept by id: a line already drawn is drawn again only if it changed.
+	pictures.sync(state.images, state.reach === "up" ? state.since : undefined);
+	const images = new Map(state.images.map((image) => [image.line, image]));
+	// Lines are kept by id: a line already drawn is drawn again only if it changed. Its image may come after its text.
 	const next = new Map<string, string>();
 	const nodes: HTMLLIElement[] = [];
 	const drawn: HTMLLIElement[] = [];
 	for (const entry of state.entries) {
-		next.set(entry.id, entry.text);
-		const old = rendered.get(entry.id) === entry.text ? lineOf(entry.id) : null;
-		const node = old ?? lineNode(lineView(entry), state.name);
+		const image = images.get(entry.id);
+		const drawnAs = `${image === undefined ? "text" : "image"}:${entry.text}`;
+		next.set(entry.id, drawnAs);
+		const old = rendered.get(entry.id) === drawnAs ? lineOf(entry.id) : null;
+		const node = old ?? lineNode(lineView(entry, image), state.name);
 		if (old === null) drawn.push(node);
 		nodes.push(node);
 	}
@@ -475,7 +496,7 @@ function render(state: PhoneState = phone.state): void {
 	document.body.dataset.reach = state.reach;
 	log.setAttribute("aria-busy", String(state.reach !== "up"));
 	// Otto can't take a line now: the composer doesn't send (a line sent anyway fails as not sent).
-	send.disabled = state.reach !== "up";
+	showSendable(state);
 	if (pinned !== undefined) toMarked();
 	else if (follow) toEnd();
 	openAt(state);
@@ -650,11 +671,60 @@ async function say(text: string): Promise<void> {
 		await phone.say(text);
 		said.answered(id);
 	} catch (error) {
-		said.sync(phone.state.entries);
+		said.sync(phone.state.entries, imageLines(phone.state), phone.state.answering);
 		const outcome = error instanceof SayFailure ? error.outcome : "unconfirmed";
 		said.failed(id, error instanceof Error ? error.message : String(error), outcome);
 	}
 	render();
+}
+
+/** The lines of the Conversation that carry an image, each with the request ID it was said under. */
+const imageLines = ({ images }: PhoneState) => new Map(images.map(({ line, requestId }) => [line, requestId]));
+
+/** Sends the image `id` of the outbox as `message` has it: the first time, or again. */
+async function sendImage(id: number, message: ReturnType<typeof said.sayingAgain>): Promise<void> {
+	if (message === undefined) return;
+	render();
+	const { image, note, requestId } = message;
+	try {
+		const outcome = await phone.sayImage({ bytes: image.bytes, type: image.type, note, requestId });
+		if (outcome.result === "said") said.took(id);
+		else {
+			const { state, text } = refusalOf(outcome);
+			said.failed(id, text, state);
+		}
+	} catch (error) {
+		const outcome = error instanceof SayFailure ? error.outcome : "unconfirmed";
+		said.failed(id, error instanceof Error ? error.message : String(error), outcome);
+	}
+	render();
+}
+
+/** The images of the owner's lines. The Conversation stays at its end as they load, or can't. */
+const pictures = new Pictures(
+	{ read: (line) => phone.readImage(line), onError: (error) => console.error("otto: image", error) },
+	(apply) => {
+		const follow = atEnd();
+		apply();
+		if (pinned !== undefined) toMarked();
+		else if (follow) toEnd();
+	},
+);
+
+/** The image attached in the composer. The Conversation stays at its end as the composer grows and shrinks around it. */
+const attachment = new Attachment(form, (apply) => {
+	const follow = atEnd();
+	apply();
+	// An image goes without a note too.
+	input.required = attachment.image === undefined;
+	showSendable(phone.state);
+	offer(document.activeElement === input ? suggestedNow() : []);
+	if (pinned !== undefined) toMarked();
+	else if (follow) toEnd();
+});
+
+function showSendable({ reach }: PhoneState): void {
+	send.disabled = reach !== "up" || attachment.reading;
 }
 
 // The owner's login ended: on their tap (not on its own, which would surprise an app brought back from the background),
@@ -668,9 +738,19 @@ opened.addEventListener("click", dismissOpened);
 form.addEventListener("submit", (event) => {
 	event.preventDefault();
 	const text = input.value.trim();
-	if (text === "") return;
+	// Not without the image on its way into the composer, nor one that can't go now: it stays there.
+	if (attachment.reading || (attachment.image !== undefined && phone.state.reach !== "up")) return;
+	const image = attachment.take();
+	if (image === undefined && text === "") return;
 	input.value = "";
 	typed();
+	if (image !== undefined) {
+		dismissOpened();
+		// With an image, what is typed is always its note: never a command, nor the answer to a Needs you.
+		const requestId = crypto.randomUUID();
+		void sendImage(said.sayingImage(image, text, requestId), { image, note: text, requestId });
+		return;
+	}
 	// Alone, it names no Needs you: the picker does.
 	if (text === "/answer") {
 		openPicker();
@@ -752,25 +832,32 @@ function take({ command }: Suggestion): void {
 	form.requestSubmit();
 }
 
+/** The commands to suggest for what is typed: none beside an image, whose note is never one. */
+const suggestedNow = () => (attachment.image === undefined ? suggestionsFor(input.value) : []);
+
 /** The composer's text changed. */
 function typed(): void {
 	fit();
-	offer(suggestionsFor(input.value));
+	offer(suggestedNow());
 }
 input.addEventListener("input", typed);
 // The suggestions' keys are the composer's: they go when the focus does, and come back with it.
 input.addEventListener("blur", () => offer([]));
-input.addEventListener("focus", () => offer(suggestionsFor(input.value)));
+input.addEventListener("focus", () => offer(suggestedNow()));
 
 // The app's shell follows the visual viewport: where the browser shrinks only that for the on-screen keyboard (and may
 // scroll the page under it, as iOS does), the shell shrinks and moves with it, so the composer stays above the keyboard.
 const viewport = window.visualViewport;
+/** The visible height, in pixels, up to which the composer is laid out for a short screen (`data-short` in `app.css`). */
+const SHORT = 480;
 if (viewport) {
 	const fitViewport = () => {
 		const follow = atEnd();
 		const root = document.documentElement.style;
 		root.setProperty("--visible-height", `${viewport.height}px`);
 		root.setProperty("--visible-top", `${viewport.offsetTop}px`);
+		// Not a media query: on iOS those don't see the keyboard.
+		document.body.toggleAttribute("data-short", viewport.height <= SHORT);
 		if (pinned !== undefined) toMarked();
 		else if (follow) toEnd();
 	};

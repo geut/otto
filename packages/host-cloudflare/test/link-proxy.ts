@@ -16,6 +16,11 @@ export type LinkProxy = {
 	holdJudged: boolean;
 	/** Every text message the bridge sent Otto, withheld ones included. */
 	readonly fromBridge: string[];
+	/**
+	 * The payload of every other data frame, by who sent it: binary ones (a laptop session's), and the rest of a
+	 * fragmented message.
+	 */
+	readonly binary: { readonly fromOtto: Buffer[]; readonly fromBridge: Buffer[] };
 	/** The bridge's `result` messages withheld (by `holdResults` or `cutOnResult`). */
 	readonly withheld: string[];
 	/** While true, the bridge's `result` messages never reach Otto; the link stays up. */
@@ -36,6 +41,7 @@ export async function startLinkProxy(target: () => { host: string; port: number 
 	const dropped: string[] = [];
 	const fromBridge: string[] = [];
 	const withheld: string[] = [];
+	const binary: LinkProxy["binary"] = { fromOtto: [], fromBridge: [] };
 	const proxy = { holdJudged: false, holdResults: false, cutOnResult: false };
 	const server = createServer((client) => {
 		const { host, port } = target();
@@ -70,7 +76,7 @@ export async function startLinkProxy(target: () => { host: string; port: number 
 						}
 						continue;
 					}
-				}
+				} else if (frame.opcode < 0x8) binary.fromBridge.push(frame.payload);
 				upstream.write(bytes);
 			}
 		};
@@ -115,7 +121,7 @@ export async function startLinkProxy(target: () => { host: string; port: number 
 						dropped.push(text);
 						continue;
 					}
-				}
+				} else if (frame.opcode < 0x8) binary.fromOtto.push(frame.payload);
 				client.write(bytes);
 			}
 		});
@@ -127,6 +133,7 @@ export async function startLinkProxy(target: () => { host: string; port: number 
 		fromOtto,
 		dropped,
 		fromBridge,
+		binary,
 		withheld,
 		get holdResults() {
 			return proxy.holdResults;

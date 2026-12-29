@@ -20,14 +20,20 @@ import {
 	type AnswerRequest,
 	COMMAND_REPLY_ID_SUFFIX,
 	Conversation,
+	type ImageOutcome,
+	type ImageRead,
+	type ImageRequest,
+	type LineImage,
 	type NeedsYouOpen,
 	needsYouText,
 	OttoHost,
 	type OttoPrincipal,
 	type RunningTool,
+	withImageMarker,
 } from "./conversation.ts";
 import { Digest, type DigestValue, digestOf } from "./digest.ts";
 import { FactoryReach } from "./factory-reach.ts";
+import { imageEntryOf } from "./image.ts";
 import { DIGEST_RUN_ENTRY, heldJudgmentOf, isInputEntry, judgmentHeadlineOf, posted } from "./judgment.ts";
 import { NeedsYou, type NeedsYouValue, needsYouOf, openAsked, openGatedCalls, openNeedsYou } from "./needs-you.ts";
 import type { SayOutcome } from "./protocol.ts";
@@ -46,6 +52,10 @@ export type ServeOptions = {
 	readonly ask: (text: string) => Promise<SayOutcome>;
 	/** Answer one Needs you, once per request ID (`Otto.answerRequest`). */
 	readonly answerNeedsYou: (request: AnswerRequest) => Promise<AnswerOutcome>;
+	/** Say one image, once per request ID (`Otto.sayImage`). */
+	readonly sayImage: (request: ImageRequest) => Promise<ImageOutcome>;
+	/** The image a line carries (`Otto.readImage`). */
+	readonly readImage: (line: string) => Promise<ImageRead>;
 	readonly onError: (error: HostError) => void;
 	/** Whether the factory can be reached, as the host last said: the `FactoryReach` contract's `reachable`. */
 	readonly reach: Reach;
@@ -92,7 +102,7 @@ export function snapshotAt(snapshot: Readonly<SnapshotValue>): number | null {
 	return stamps.length === 0 ? null : Math.max(...stamps);
 }
 
-type Line = { id: string; who: "owner" | "otto"; text: string };
+type Line = { id: string; who: "owner" | "otto"; text: string; image?: boolean };
 
 /** The text parts of a message's content. */
 function textOf(content: unknown): string {
@@ -182,6 +192,9 @@ function linesOf(entry: EntryRecord, provenance: Provenance, digest: Readonly<Di
 				: [{ id: `${entry.id}:notice`, who: "otto" as const, text: command.notice }]),
 		];
 	}
+	const image = imageEntryOf(entry);
+	// The note alone: the rest of its message is Otto's framing.
+	if (image !== undefined) return [{ id: String(entry.id), who: "owner", text: image.note, image: true }];
 	const asked = needsYouOf(entry);
 	const written =
 		heldJudgmentOf(entry) ??
@@ -191,6 +204,14 @@ function linesOf(entry: EntryRecord, provenance: Provenance, digest: Readonly<Di
 	if (written !== undefined) return [{ id: String(entry.id), who: "otto", text: written }];
 	const line = lineOf(entry, provenance);
 	return line === undefined ? [] : [line];
+}
+
+/** The image an entry's line carries, if any, as the `images` member lists it. */
+function lineImagesOf(entry: EntryRecord): LineImage[] {
+	const data = imageEntryOf(entry);
+	if (data === undefined) return [];
+	const { note: _, ...image } = data;
+	return [{ line: String(entry.id), ...image }];
 }
 
 /** The line for a model's entry, as `linesOf`. */
@@ -231,10 +252,12 @@ const runningTools = (live: Live): RunningTool[] =>
 	(live.tools ?? []).filter((slot) => slot.status === "running").map(({ name, output = "" }) => ({ name, output }));
 
 /**
- * Clients built before `needsYou` (version 1), `runningTools` (2) or `gatedCalls`, `needsYouAsked` and
- * `answerNeedsYou` (3) still bind: an added member needs no mapping.
+ * Clients built before `needsYou` (version 1), `runningTools` (2), `gatedCalls`, `needsYouAsked` and `answerNeedsYou`
+ * (3), or `images`, `sayImage` and `readImage` (4) still bind: an added member needs no mapping. They all show a line's
+ * text only, so one that carries an image says so there.
  */
-const ACCEPTS = { accepts: { 1: {}, 2: {}, 3: {} } } as const;
+const TEXT_ONLY = { state: { entries: (lines: Line[]) => lines.map(withImageMarker) } };
+const ACCEPTS = { accepts: { 1: TEXT_ONLY, 2: TEXT_ONLY, 3: TEXT_ONLY, 4: TEXT_ONLY } } as const;
 
 /** A Chord host at Otto's address serving its Conversation. The host takes Chord links with `accept`. */
 export async function serveConversation(options: ServeOptions, context: Context): Promise<Host<OttoPrincipal>> {
@@ -248,7 +271,12 @@ export async function serveConversation(options: ServeOptions, context: Context)
 	const facet = defineFacet<OttoPrincipal>((host) => {
 		host.serve(
 			Conversation,
-			(_params, _principal, self) => {
+			(_params, principal, self) => {
+				// Images are for those who talk with Otto: the owner's login and the bridge's token.
+				const maySay = principal.kind === "owner" || principal.kind === "bridge";
+				const sayersOnly = () => {
+					if (!maySay) throw forbidden("Only the owner and the bridge may send or read images");
+				};
 				// pi-durable's view as a Chord source: a frame per commit, partial answers included (every 100 ms).
 				const view = self.follow<ConversationView>((observer, ctx) =>
 					harness.observeConversation(ROOT_CONVERSATION_ID, observer, ctx, { min: WINDOW }),
@@ -290,6 +318,7 @@ export async function serveConversation(options: ServeOptions, context: Context)
 					entries: self.derive([view, provenance, digest], ([v, p, d]) =>
 						v.entries.flatMap((entry) => linesOf(entry, p, d)),
 					),
+					images: self.derive([view], ([v]) => (maySay ? v.entries.flatMap(lineImagesOf) : [])),
 					answering: self.derive([view], ([v]) => live(v).run !== undefined),
 					needsYou: self.derive([record], ([r]) => openItems(r)),
 					gatedCalls: self.derive([record], ([r]) => openGatedCalls(r as NeedsYouValue)),
@@ -312,6 +341,14 @@ export async function serveConversation(options: ServeOptions, context: Context)
 					},
 					ask: ({ text }) => options.ask(text),
 					answerNeedsYou: (request) => options.answerNeedsYou(request),
+					sayImage: async (request) => {
+						sayersOnly();
+						return options.sayImage(request);
+					},
+					readImage: async ({ line }) => {
+						sayersOnly();
+						return options.readImage(line);
+					},
 				};
 			},
 			ACCEPTS,

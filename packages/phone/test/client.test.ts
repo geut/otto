@@ -1,10 +1,12 @@
+import { readFileSync } from "node:fs";
 import { type Link, memoryLinkPair } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { MemoryStorage } from "@earendil-works/pi-durable";
-import { Otto } from "@otto/core";
+import { createNodePiImages } from "@earendil-works/pi-durable/images/pi-images/node";
+import { type ModelRef, Otto } from "@otto/core";
 import { readNeedsYouAnswered } from "@otto/core/conversation";
 import { toSayId } from "@otto/core/protocol";
-import { ECHO_MODEL, echoModels, testSubscriber } from "@otto/core/testing";
+import { BLIND_MODEL, ECHO_MODEL, echoModels, imageMarker, testSubscriber } from "@otto/core/testing";
 import { afterEach, describe, expect, it } from "vitest";
 import { AnswerFailure, chordUrl, PhoneLink, type PhoneState, SayFailure } from "../src/client.ts";
 import type { Session } from "../src/session.ts";
@@ -15,11 +17,12 @@ afterEach(async () => {
 });
 
 /** Otto serving its Conversation, and the phone's client linked to it as the owner. */
-async function linked(options: Parameters<typeof echoModels>[0] = {}) {
+async function linked(options: Parameters<typeof echoModels>[0] = {}, model: ModelRef = ECHO_MODEL) {
 	const otto = await Otto.open({
 		storage: new MemoryStorage(),
 		models: echoModels(options),
-		model: ECHO_MODEL,
+		model,
+		images: await createNodePiImages({ worker: false }),
 		wakeHost: async () => {},
 	});
 	cleanup.push(() => otto.close());
@@ -232,6 +235,77 @@ describe("the phone's link to Otto", () => {
 		const again = await open();
 		await until(() => texts(again.state).some((line) => line.startsWith('otto: heard "queued behind it"')));
 		expect(texts(again.state).filter((line) => line === "owner: queued behind it")).toHaveLength(1);
+	});
+});
+
+describe("an image said from the phone", () => {
+	const bytes = new Uint8Array(readFileSync(new URL("../../core/test/fixtures/screenshot.png", import.meta.url)));
+	const shot = (note = "") => ({ bytes, type: "image/png" as const, note, requestId: crypto.randomUUID() });
+
+	it("reaches Otto's model alone or with its note, and is listed on its line", async () => {
+		const { phone } = await linked();
+		const alone = shot();
+		expect(await phone.sayImage(alone)).toEqual({ result: "said" });
+		await until(() => phone.state.entries.length === 2);
+		expect(await phone.sayImage(shot("what is this?"))).toEqual({ result: "said" });
+		await until(() => phone.state.entries.length === 4 && phone.state.images.length === 2);
+		const saw = `otto: saw image/png 320x200 #${await imageMarker(bytes)}`;
+		expect(texts(phone.state)).toEqual([
+			"owner: ",
+			`${saw}, with no note (line 1)`,
+			"owner: what is this?",
+			`${saw}, with "what is this?" (line 2)`,
+		]);
+		const [first, , second] = phone.state.entries;
+		expect(phone.state.images.map(({ line }) => line)).toEqual([first?.id, second?.id]);
+		expect(phone.state.images[0]?.requestId).toBe(alone.requestId);
+	});
+
+	it("is read back by its line, and only while Otto can be reached", async () => {
+		const { phone } = await linked();
+		await phone.sayImage(shot("look"));
+		await until(() => phone.state.images.length === 1 && phone.state.entries.length === 2);
+		const [own, answer] = phone.state.entries;
+		const read = await phone.readImage(own?.id ?? "");
+		expect(read).toMatchObject({ result: "image", type: "image/png" });
+		expect(read.result === "image" && Buffer.from(read.image).equals(bytes)).toBe(true);
+		expect(await phone.readImage(answer?.id ?? "")).toEqual({ result: "not_found" });
+		phone.unlink();
+		await until(() => phone.state.reach === "down");
+		await expect(phone.readImage(own?.id ?? "")).rejects.toThrow("Otto can't be reached");
+	});
+
+	it("resolves to why Otto doesn't take it", async () => {
+		const { phone } = await linked();
+		expect(await phone.sayImage({ ...shot(), bytes: bytes.subarray(0, 60) })).toMatchObject({ result: "unreadable" });
+		const blind = await linked({}, BLIND_MODEL);
+		expect(await blind.phone.sayImage(shot())).toMatchObject({ result: "model_cannot_see", model: "faux/blind" });
+		expect(blind.phone.state.entries).toEqual([]);
+	});
+
+	it("isn't sent when Otto can't be reached", async () => {
+		const { phone } = await linked();
+		phone.unlink();
+		await until(() => phone.state.reach === "down");
+		await expect(phone.sayImage(shot())).rejects.toMatchObject({ outcome: "not_sent" });
+	});
+
+	it("is unconfirmed when the link drops before Otto's word; sent again, it is said once", async () => {
+		const { otto, phone, drop, deaf } = await linked();
+		const image = shot("once");
+		deaf.on = true;
+		const failed = phone.sayImage(image).catch((error: unknown) => error);
+		// Time for Otto to take it.
+		await new Promise((resolve) => setTimeout(resolve, 500));
+		drop();
+		deaf.on = false;
+		expect(await failed).toBeInstanceOf(SayFailure);
+		expect(await failed).toMatchObject({ outcome: "unconfirmed" });
+		await until(() => phone.state.reach === "up" && phone.state.entries.length === 2);
+		expect(await phone.sayImage(image)).toEqual({ result: "said" });
+		await otto.say({ sayId: toSayId("after"), text: "after" });
+		await until(() => phone.state.entries.length === 4);
+		expect(texts(phone.state).filter((line) => line === "owner: once")).toHaveLength(1);
 	});
 });
 
