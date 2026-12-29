@@ -3,13 +3,18 @@ import { existsSync, mkdtempSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+	arr,
+	bool,
+	bytes,
 	createHost,
 	evolve,
 	type Host,
+	int,
 	lit,
 	memoryLinkPair,
 	method,
 	obj,
+	oneOf,
 	opt,
 	type Reference,
 	remote,
@@ -22,19 +27,11 @@ import { createNodePiImages } from "@earendil-works/pi-durable/images/pi-images/
 import { localDaemon } from "@earendil-works/pi-env";
 import { afterEach, describe, expect, it } from "vitest";
 import {
-	AnswerOutcome,
-	AnswerRequest,
 	Conversation,
-	conversationMethods,
-	conversationState,
-	gatedCallsState,
 	NEEDS_YOU_HEADLINE,
-	needsYouAskedState,
-	needsYouState,
 	OttoHost,
 	type OttoPrincipal,
 	type RunningTool,
-	runningToolsState,
 } from "../src/conversation.ts";
 import type { FactoryReads } from "../src/factory.ts";
 import type { LaptopPort } from "../src/laptop.ts";
@@ -72,15 +69,22 @@ afterEach(async () => {
 	for (const close of cleanup.splice(0).reverse()) await close();
 });
 
-/** The Conversation's earlier versions as released, for clients built then. */
+/**
+ * The Conversation's earlier versions as released, for clients built then. Their schemas are written out here, never
+ * imported from the source: a change there to what a released version sends or takes must fail to bind these.
+ */
 const ConversationV1 = remote("otto.conversation", {
 	version: 1,
 	params: {},
 	hostAddress: () => OttoHost(),
-	state: conversationState,
+	state: {
+		entries: arr(obj({ id: str(), who: oneOf("owner", "otto"), text: str() })),
+		answering: bool(),
+		answer: str(),
+	},
 	// Version 1 as released, `ask` included (#20).
 	methods: {
-		...conversationMethods,
+		say: method(obj({ text: str({ min: 1 }), waitForAnswer: opt(bool()) })),
 		ask: method(
 			obj({ text: str({ min: 1 }) }),
 			union([
@@ -90,13 +94,63 @@ const ConversationV1 = remote("otto.conversation", {
 		),
 	},
 });
-const ConversationV2 = evolve(ConversationV1, (e) => e.addState("needsYou", needsYouState));
-const ConversationV3 = evolve(ConversationV2, (e) => e.addState("runningTools", runningToolsState));
+const ConversationV2 = evolve(ConversationV1, (e) =>
+	e.addState("needsYou", arr(obj({ id: str(), decision: str(), options: arr(str()), reasoning: str() }))),
+);
+const ConversationV3 = evolve(ConversationV2, (e) =>
+	e.addState("runningTools", arr(obj({ name: str(), output: str() }))),
+);
 const ConversationV4 = evolve(ConversationV3, (e) =>
 	e
-		.addState("gatedCalls", gatedCallsState)
-		.addState("needsYouAsked", needsYouAskedState)
-		.addMethod("answerNeedsYou", AnswerRequest, AnswerOutcome),
+		.addState("gatedCalls", arr(obj({ needsYou: str(), tool: str(), args: str() })))
+		.addState("needsYouAsked", arr(obj({ needsYou: str(), at: int({ min: 0 }) })))
+		.addMethod(
+			"answerNeedsYou",
+			obj({ needsYou: str({ min: 1 }), answer: str(), requestId: str({ min: 1 }) }),
+			union([
+				obj({ result: lit("answered"), option: opt(int()), text: str() }),
+				obj({ result: lit("already_answered") }),
+				obj({ result: lit("not_found") }),
+				obj({ result: lit("invalid") }),
+			]),
+		),
+);
+const ConversationV5 = evolve(ConversationV4, (e) =>
+	e
+		.state("entries", arr(obj({ id: str(), who: oneOf("owner", "otto"), text: str(), image: opt(bool()) })))
+		.addState(
+			"images",
+			arr(
+				obj({
+					line: str(),
+					requestId: str({ min: 1 }),
+					type: oneOf("image/png", "image/jpeg"),
+					width: int({ min: 1 }),
+					height: int({ min: 1 }),
+					bytes: int({ min: 1 }),
+					shrunk: bool(),
+				}),
+			),
+		)
+		.addMethod(
+			"sayImage",
+			obj({ image: bytes(), type: str(), note: opt(str()), requestId: str({ min: 1 }) }),
+			union([
+				obj({ result: lit("said") }),
+				obj({ result: lit("unsupported_type"), message: str() }),
+				obj({ result: lit("too_large"), message: str() }),
+				obj({ result: lit("unreadable"), message: str() }),
+				obj({ result: lit("model_cannot_see"), model: str(), message: str() }),
+			]),
+		)
+		.addMethod(
+			"readImage",
+			obj({ line: str() }),
+			union([
+				obj({ result: lit("image"), type: oneOf("image/png", "image/jpeg"), image: bytes() }),
+				obj({ result: lit("not_found") }),
+			]),
+		),
 );
 
 /** Otto serving its Conversation, and a Chord client linked to it that holds the Conversation. */
@@ -524,7 +578,7 @@ describe("ask over Chord", () => {
 	});
 });
 
-describe("a Needs you answered over Chord", () => {
+describe("a Needs you answered or dismissed over Chord", () => {
 	/** `write <path>: <content>` makes the model call `write`; the Second opinion disagrees when it holds "[disagree]". */
 	const WRITE: ScriptedToolCall = {
 		line: /^write /,
@@ -704,6 +758,141 @@ describe("a Needs you answered over Chord", () => {
 			(items) => items.length === 0,
 		);
 	});
+
+	const dismiss = (
+		conversation: Reference<typeof Conversation>,
+		needsYou: string[],
+		requestId: string = crypto.randomUUID(),
+	) => conversation.dismissNeedsYou({ needsYou, requestId }, context);
+	const statuses = async (conversation: Reference<typeof Conversation>, ...needsYou: string[]) =>
+		(await conversation.needsYouStatus({ needsYou }, context)).map(({ status }) => status);
+	const openIds = (conversation: Reference<typeof Conversation>) => conversation.needsYou.value.map(({ id }) => id);
+
+	it("dismisses exactly the named items, on every client, and says what each came to", async () => {
+		const { conversation, connect, raise, carriesOn, calls, file } = await setup();
+		const other = (await connect()).conversation;
+		const gated = await raise("write a.txt: [disagree]");
+		const seven = await raise("unsure PR 7");
+		const eight = await raise("unsure PR 8");
+		await answer(conversation, eight, "2");
+		await carriesOn(eight);
+		const confirmed = [gated, eight, "nope", seven, gated];
+		// Raised after the owner saw the list, before the call: not theirs to lose.
+		const late = await raise("unsure PR 9");
+		const before = calls.count;
+		expect(await dismiss(conversation, confirmed)).toEqual([
+			{ needsYou: gated, result: "dismissed" },
+			{ needsYou: eight, result: "already_answered", answer: { option: 2, text: "Wait on PR 8" } },
+			{ needsYou: "nope", result: "not_found" },
+			{ needsYou: seven, result: "dismissed" },
+		]);
+		for (const client of [conversation, other]) {
+			await until(
+				() => [openIds(client), client.needsYouAsked.value.map(({ needsYou }) => needsYou), client.gatedCalls.value],
+				(seen) => JSON.stringify(seen) === JSON.stringify([[late], [late], []]),
+			);
+			const line = `owner: /dismiss ${gated} ${eight} nope ${seven}`;
+			const lines = await until(
+				() => texts(client),
+				(seen) => seen.includes(line),
+			);
+			const reply = lines[lines.indexOf(line) + 1];
+			expect(reply).toContain(`otto: Dismissed Needs you ${gated}. Nothing was answered or run.\n`);
+			expect(reply).toContain(`\nDismissed Needs you ${seven}. Nothing was answered or run.`);
+		}
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		expect(calls.count).toBe(before);
+		expect(file("a.txt")).toBeUndefined();
+	});
+
+	it("leaves an item raised while the dismissal is on its way open", async () => {
+		const { conversation, otto, raise } = await setup();
+		const seven = await raise("unsure PR 7");
+		const [results] = await Promise.all([
+			dismiss(conversation, [seven]),
+			otto.say({ sayId: toSayId("s-late"), text: "unsure PR 8" }),
+		]);
+		expect(results).toEqual([{ needsYou: seven, result: "dismissed" }]);
+		const [open] = await until(
+			() => conversation.needsYou.value,
+			(items) => items.length === 1 && items[0]?.id !== seven,
+		);
+		expect(open?.decision).toBe("What to do about PR 8?");
+	});
+
+	it("gives the same dismissal again its first results, in any order, and another request its own", async () => {
+		const { conversation, connect, raise } = await setup();
+		const seven = await raise("unsure PR 7");
+		const eight = await raise("unsure PR 8");
+		const first = [
+			{ needsYou: seven, result: "dismissed" },
+			{ needsYou: eight, result: "dismissed" },
+		];
+		const both = [dismiss(conversation, [seven, eight], "tap-1"), dismiss(conversation, [seven, eight], "tap-1")];
+		expect(await Promise.all(both)).toEqual([first, first]);
+		const again = (await connect()).conversation;
+		expect(await dismiss(again, [eight, seven], "tap-1")).toEqual(first);
+		const dismissals = () => texts(again).filter((line) => line.startsWith("owner: /dismiss"));
+		expect(dismissals()).toEqual([`owner: /dismiss ${seven} ${eight}`]);
+		// The request ID names one dismissal of these items: for other items it is another.
+		expect(await dismiss(again, [seven], "tap-1")).toEqual([{ needsYou: seven, result: "already_dismissed" }]);
+		await expect(dismiss(again, [])).rejects.toThrow();
+	});
+
+	it("says where an item stands, also when its lines are out of the window", async () => {
+		const { conversation, connect, raise, carriesOn, say } = await setup();
+		const seven = await raise("unsure PR 7");
+		const eight = await raise("unsure PR 8");
+		const nine = await raise("unsure PR 9");
+		await dismiss(conversation, [seven]);
+		await answer(conversation, eight, "1");
+		await carriesOn(eight);
+		// The window holds 50 entries at least, and more before it is trimmed.
+		for (let i = 0; i < 150; i++) await say("/needs");
+		// A client that connects now gets the window alone.
+		const fresh = (await connect()).conversation;
+		expect(texts(fresh).filter((line) => line.includes(seven) || line.includes(eight))).toEqual([]);
+		expect(await fresh.needsYouStatus({ needsYou: [nine, seven, "nope", eight] }, context)).toEqual([
+			{ needsYou: nine, status: "open" },
+			{ needsYou: seven, status: "dismissed" },
+			{ needsYou: "nope", status: "not_found" },
+			{ needsYou: eight, status: "answered", answer: { option: 1, text: "Merge PR 8" } },
+		]);
+	});
+
+	it.each([4, 5])("does not record a late answer from a version %i client after dismissal", async (version) => {
+		const { conversation, client, connect, raise, carriesOn, calls } = await setup();
+		const old =
+			version === 4 ? await client.get(ConversationV4, {}, context) : await client.get(ConversationV5, {}, context);
+		cleanup.push(async () => old.release());
+		expect("dismissNeedsYou" in old || "needsYouStatus" in old).toBe(false);
+		const seven = await raise("unsure PR 7");
+		const eight = await raise("unsure PR 8");
+		await dismiss(conversation, [seven]);
+		await until(
+			() => old.needsYou.value.map(({ id }) => id),
+			(ids) => ids.length === 1 && ids[0] === eight,
+		);
+		const before = calls.count;
+		const lines = conversation.entries.value;
+		expect(lines.at(-2)?.text).toBe(`/dismiss ${seven}`);
+		// Each a fresh request: neither is recorded.
+		const late = (requestId: string) => ({ needsYou: seven, answer: "1", requestId });
+		expect(await old.answerNeedsYou(late(`tap-v${version}`), context)).toEqual({ result: "already_answered" });
+		expect(await conversation.answerNeedsYou(late("tap-v6"), context)).toEqual({ result: "dismissed" });
+		expect(await statuses(conversation, seven)).toEqual(["dismissed"]);
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		expect(calls.count).toBe(before);
+		expect(conversation.entries.value).toEqual(lines);
+		expect((await connect()).conversation.entries.value).toEqual(lines);
+		// The older client keeps working, its own answers included.
+		expect(await old.answerNeedsYou({ needsYou: eight, answer: "2", requestId: "tap-2" }, context)).toEqual({
+			result: "answered",
+			option: 2,
+			text: "Wait on PR 8",
+		});
+		await carriesOn(eight);
+	});
 });
 
 describe("an image over Chord", () => {
@@ -720,5 +909,13 @@ describe("an image over Chord", () => {
 		);
 		expect(lines[0]).toEqual({ id: expect.any(String), who: "owner", text: "[image] look" });
 		expect("images" in old || "sayImage" in old || "readImage" in old).toBe(false);
+		const v5 = await client.get(ConversationV5, {}, context);
+		cleanup.push(async () => v5.release());
+		const [photo] = await until(
+			() => v5.images.value,
+			(images) => images.length === 1,
+		);
+		expect(photo?.line).toBe(lines[0]?.id);
+		expect((await v5.readImage({ line: photo?.line ?? "" }, context)).result).toBe("image");
 	});
 });

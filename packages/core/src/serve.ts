@@ -18,13 +18,17 @@ import { Character } from "./character-contract.ts";
 import {
 	type AnswerOutcome,
 	type AnswerRequest,
+	answerOutcomeV4,
 	COMMAND_REPLY_ID_SUFFIX,
 	Conversation,
+	type Dismissal,
+	type DismissRequest,
 	type ImageOutcome,
 	type ImageRead,
 	type ImageRequest,
 	type LineImage,
 	type NeedsYouOpen,
+	type NeedsYouStatus,
 	needsYouText,
 	OttoHost,
 	type OttoPrincipal,
@@ -52,6 +56,10 @@ export type ServeOptions = {
 	readonly ask: (text: string) => Promise<SayOutcome>;
 	/** Answer one Needs you, once per request ID (`Otto.answerRequest`). */
 	readonly answerNeedsYou: (request: AnswerRequest) => Promise<AnswerOutcome>;
+	/** Dismiss the named Needs you items, once per request ID (`Otto.dismissRequest`). */
+	readonly dismissNeedsYou: (request: DismissRequest) => Promise<Dismissal[]>;
+	/** Where each named Needs you stands (`Otto.needsYouStatus`). */
+	readonly needsYouStatus: (ids: readonly string[]) => Promise<NeedsYouStatus[]>;
 	/** Say one image, once per request ID (`Otto.sayImage`). */
 	readonly sayImage: (request: ImageRequest) => Promise<ImageOutcome>;
 	/** The image a line carries (`Otto.readImage`). */
@@ -251,13 +259,12 @@ type Live = {
 const runningTools = (live: Live): RunningTool[] =>
 	(live.tools ?? []).filter((slot) => slot.status === "running").map(({ name, output = "" }) => ({ name, output }));
 
-/**
- * Clients built before `needsYou` (version 1), `runningTools` (2), `gatedCalls`, `needsYouAsked` and `answerNeedsYou`
- * (3), or `images`, `sayImage` and `readImage` (4) still bind: an added member needs no mapping. They all show a line's
- * text only, so one that carries an image says so there.
- */
+/** Versions 1–4 get text-only images; versions 4 and 5 do not know the dismissed outcome. */
 const TEXT_ONLY = { state: { entries: (lines: Line[]) => lines.map(withImageMarker) } };
-const ACCEPTS = { accepts: { 1: TEXT_ONLY, 2: TEXT_ONLY, 3: TEXT_ONLY, 4: TEXT_ONLY } } as const;
+const LEGACY_ANSWER = { methods: { answerNeedsYou: { result: answerOutcomeV4 } } };
+const ACCEPTS = {
+	accepts: { 1: TEXT_ONLY, 2: TEXT_ONLY, 3: TEXT_ONLY, 4: { ...TEXT_ONLY, ...LEGACY_ANSWER }, 5: LEGACY_ANSWER },
+} as const;
 
 /** A Chord host at Otto's address serving its Conversation. The host takes Chord links with `accept`. */
 export async function serveConversation(options: ServeOptions, context: Context): Promise<Host<OttoPrincipal>> {
@@ -341,6 +348,8 @@ export async function serveConversation(options: ServeOptions, context: Context)
 					},
 					ask: ({ text }) => options.ask(text),
 					answerNeedsYou: (request) => options.answerNeedsYou(request),
+					dismissNeedsYou: (request) => options.dismissNeedsYou(request),
+					needsYouStatus: ({ needsYou }) => options.needsYouStatus(needsYou),
 					sayImage: async (request) => {
 						sayersOnly();
 						return options.sayImage(request);

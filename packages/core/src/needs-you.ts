@@ -2,7 +2,8 @@
 // a record (the `NeedsYou` document), a line in the Conversation, and a waiter: a background task that sleeps on the
 // owner's answer, with no deadline, so nothing holds a process meanwhile and the Conversation stays free. The answer
 // wakes the waiter, which admits a follow-up input to the Conversation holding the decision, its options, Otto's
-// reasoning and the answer, and Otto carries on with that choice in a new run (see the ticket's adr.md, #11).
+// reasoning and the answer, and Otto carries on with that choice in a new run (see the ticket's adr.md, #11). The owner
+// can also dismiss one, unanswered: its waiter then ends without resuming anything, and it isn't asked again (#68).
 import {
 	type ConversationId,
 	defineDoc,
@@ -22,7 +23,9 @@ import { noteOnAsked } from "./audit.ts";
 import { nameIn } from "./character.ts";
 import {
 	type AnswerOutcome,
+	type Dismissal,
 	type NeedsYouAsked,
+	type NeedsYouStatus,
 	needsYouAnsweredText,
 	needsYouUrl,
 	type OpenGatedCall,
@@ -48,18 +51,19 @@ type Record = NeedsYouItem & {
 	taskId: number;
 	/** The Conversation the answer resumes. */
 	conversationId: number;
-	status: "open" | "answered";
+	/** Answered and dismissed are both final: the first commit that closes it wins. */
+	status: "open" | "answered" | "dismissed";
 	answer?: { option?: number; text: string };
 	/**
-	 * Answered, and the answer not yet delivered to the waiter: an owner command records the answer with its reply first,
-	 * then delivers it in a commit of its own (see `takeAnswer`, `deliverAnswer`).
+	 * Closed, and the waiter not yet told: an owner command records the answer, or the dismissal, with its reply first,
+	 * then wakes the waiter in a commit of its own (see `takeAnswer`, `dismissNeedsYou`, `wakeWaiter`).
 	 */
 	pending?: boolean;
 	/** Whether the budget was checked once the run the answer resumed was answered (see `uncheckedResumes`). */
 	checked?: boolean;
 	/** The audit record of the gated call it was raised for, which gets the answer too. */
 	audit?: string;
-	/** The gated call it was raised for, until it is answered. */
+	/** The gated call it was raised for, until it is answered or dismissed. */
 	call?: GatedCall;
 };
 
@@ -73,7 +77,7 @@ export type GatedCall = {
 
 export type NeedsYouValue = { items: Record[] };
 
-/** Every Needs you, oldest first, open or answered (with the answer). */
+/** Every Needs you, oldest first: open, answered (with the answer) or dismissed. */
 export const NeedsYou = defineDoc<NeedsYouValue & JsonObject>({
 	kind: "otto.needs-you",
 	version: 1,
@@ -82,7 +86,7 @@ export const NeedsYou = defineDoc<NeedsYouValue & JsonObject>({
 	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 20,
 });
 
-/** The owner's answer, delivered to the waiter task. */
+/** The owner's answer, delivered to the waiter task. For a dismissed Needs you it only wakes the waiter, which then ends. */
 export const NeedsYouAnswered = defineSignal({
 	name: "otto.needs-you-answer",
 	version: 1,
@@ -148,8 +152,9 @@ type WaiterState = { phase: "wait" } | { phase: "resume" };
 
 /**
  * The waiter: a background task of the Conversation that sleeps on the owner's answer, with no deadline. Woken, it
- * admits the follow-up input that resumes the work, under the Needs you's request ID, and completes. A Stop leaves it
- * waiting; only an abort that reaches background work ends it.
+ * admits the follow-up input that resumes the work, under the Needs you's request ID, and completes. Woken for a
+ * dismissal, which its record says, it completes and admits nothing. A Stop leaves it waiting; only an abort that
+ * reaches background work ends it.
  */
 export const NeedsYouWaiter = defineTask<WaiterInput, WaiterState, null>({
 	name: "otto.needs-you-waiter",
@@ -167,7 +172,8 @@ export const NeedsYouWaiter = defineTask<WaiterInput, WaiterState, null>({
 			const conversation = await runtime.conversation(conversationId as ConversationId, context);
 			await runtime.commit(async (tx) => {
 				const record = ((await tx.doc(NeedsYou)) as NeedsYouValue).items.find((item) => item.id === id);
-				if (signal?.kind === "value" && record !== undefined && conversation !== undefined) {
+				const dismissed = record?.status === "dismissed";
+				if (signal?.kind === "value" && record !== undefined && !dismissed && conversation !== undefined) {
 					const option = signal.value.option === undefined ? undefined : Number(signal.value.option);
 					const data: NeedsYouResumeData = {
 						id,
@@ -259,17 +265,18 @@ export async function raiseNeedsYou(tx: Tx, conversation: Admitter, ask: RaiseNe
 	return itemOf(record);
 }
 
-/** The Needs you `doc` holds as `id`: its item, whether it is open, and the owner's answer once there is one. */
+/** The Needs you `doc` holds as `id`: its item, whether it is open or dismissed, and the owner's answer once there is one. */
 export function findNeedsYou(
 	doc: NeedsYouValue,
 	id: string,
-): { item: NeedsYouItem; open: boolean; answer?: { option?: number; text: string } } | undefined {
+): { item: NeedsYouItem; open: boolean; dismissed: boolean; answer?: { option?: number; text: string } } | undefined {
 	const record = doc.items.find((item) => item.id === id);
 	if (record === undefined) return undefined;
 	const { answer } = record;
 	return {
 		item: itemOf(record),
 		open: record.status === "open",
+		dismissed: record.status === "dismissed",
 		...(answer === undefined ? {} : { answer: { ...answer } }),
 	};
 }
@@ -285,6 +292,17 @@ const itemOf = (record: Record): NeedsYouItem => ({
 /** The open Needs you items, oldest first. */
 export const openNeedsYou = (doc: NeedsYouValue): NeedsYouItem[] =>
 	doc.items.filter((item) => item.status === "open").map(itemOf);
+
+/** Where each Needs you in `ids` stands, in that order, with the answer recorded for an answered one. */
+export const statusesOf = (doc: NeedsYouValue, ids: readonly string[]): NeedsYouStatus[] =>
+	ids.map((id) => {
+		const { status, answer } = doc.items.find((item) => item.id === id) ?? { status: "not_found" as const };
+		return {
+			needsYou: id,
+			status,
+			...(status === "answered" && answer !== undefined ? { answer: { ...answer } } : {}),
+		};
+	});
 
 /** When each open Needs you was asked, oldest first. */
 export const openAsked = (doc: NeedsYouValue): NeedsYouAsked[] =>
@@ -313,16 +331,17 @@ export function readAnswer(answer: string, options: readonly string[]): NeedsYou
 export type AnswerResult =
 	| { result: "answered"; item: NeedsYouItem; answer: NeedsYouAnswer }
 	| { result: "already_answered"; item: NeedsYouItem }
+	| { result: "dismissed"; item: NeedsYouItem }
 	| { result: "not_found" }
 	| { result: "invalid"; item: NeedsYouItem };
 
-/** What an answer came to, as the Conversation's `answerNeedsYou` resolves to it. */
+/** What an answer came to, as its owner command keeps it. */
 export const outcomeOf = (result: AnswerResult): AnswerOutcome =>
 	result.result === "answered" ? { result: "answered", ...result.answer } : { result: result.result };
 
 /**
  * Whether `answer` to the Needs you `id` can be delivered, as `doc` stands: its record and the read answer, or the
- * result that delivers nothing (`not_found`, `already_answered`, `invalid`).
+ * result that delivers nothing (`not_found`, `already_answered`, `dismissed`, `invalid`).
  */
 export function checkAnswer(
 	doc: NeedsYouValue,
@@ -333,6 +352,7 @@ export function checkAnswer(
 	if (record === undefined) return { result: "not_found" };
 	const item = itemOf(record);
 	if (record.status === "answered") return { result: "already_answered", item };
+	if (record.status === "dismissed") return { result: "dismissed", item };
 	const read = readAnswer(answer, record.options);
 	if (read === undefined) return { result: "invalid", item };
 	return { record, item, read };
@@ -366,7 +386,7 @@ export async function answerNeedsYou(tx: Tx, id: string, answer: string): Promis
 
 /**
  * Take `answer` to the Needs you `id` in `tx` without delivering it: it is recorded as the answer, and marked pending
- * until `deliverAnswer` hands it to the waiter in a commit of its own. It reads the waiter (a waiter aborted meanwhile
+ * until `wakeWaiter` hands it to the waiter in a commit of its own. It reads the waiter (a waiter aborted meanwhile
  * makes it `already_answered`), so it comes before the commit's table writes; it writes only documents. An owner
  * command takes the answer in the commit that writes its reply, so the reply shows before the work it resumes.
  */
@@ -385,8 +405,29 @@ export async function takeAnswer(tx: Tx, id: string, answer: string): Promise<An
 	return { result: "answered", item, answer: read };
 }
 
-/** The Needs you items whose answer is taken and not yet delivered to their waiter. */
-export const pendingAnswers = (doc: NeedsYouValue): string[] =>
+/**
+ * Dismiss the Needs you `id` in `tx`: closed without an answer, for good, and noted on the audit record of the gated
+ * call it was raised for, which it never lets through. One answered already, also when its answer is still pending or
+ * its go-ahead unused, stays as it is. Its waiter is marked pending until `wakeWaiter` ends it in a commit of its own;
+ * it writes only documents, so an owner command dismisses in the commit that writes its reply.
+ */
+export async function dismissNeedsYou(tx: Tx, id: string): Promise<Dismissal> {
+	const record = ((await tx.doc(NeedsYou)) as NeedsYouValue).items.find((item) => item.id === id);
+	if (record === undefined) return { needsYou: id, result: "not_found" };
+	if (record.status === "dismissed") return { needsYou: id, result: "already_dismissed" };
+	if (record.status === "answered") {
+		const { answer } = record;
+		return { needsYou: id, result: "already_answered", ...(answer === undefined ? {} : { answer: { ...answer } }) };
+	}
+	record.status = "dismissed";
+	record.pending = true;
+	delete record.call;
+	if (record.audit !== undefined) await noteOnAsked(tx, record.audit, { dismissed: true });
+	return { needsYou: id, result: "dismissed" };
+}
+
+/** The Needs you items closed (answered or dismissed) whose waiter isn't told yet. */
+export const pendingWaiters = (doc: NeedsYouValue): string[] =>
 	doc.items.filter((item) => item.pending === true).map((item) => item.id);
 
 /**
@@ -405,16 +446,17 @@ export async function markChecked(tx: Tx, id: string): Promise<void> {
 }
 
 /**
- * Deliver the taken answer of the Needs you `id` to its waiter (see `takeAnswer`), once: the waiter wakes and resumes
- * the work. The waiter's task ID when it delivered; undefined when nothing was pending or the waiter had ended. It
- * delivers a signal, so it must come before the commit's own table writes, and the host's wake-up must be armed before
- * the commit.
+ * Wake the waiter of the closed Needs you `id`, once: with its taken answer (see `takeAnswer`) it resumes the work, and
+ * for a dismissal (see `dismissNeedsYou`) it ends. The waiter's task ID when it was woken; undefined when nothing was
+ * pending or the waiter had ended. It delivers a signal, so it must come before the commit's own table writes, and the
+ * host's wake-up must be armed before the commit.
  */
-export async function deliverAnswer(tx: Tx, id: string): Promise<TaskId | undefined> {
+export async function wakeWaiter(tx: Tx, id: string): Promise<TaskId | undefined> {
 	const doc = (await tx.doc(NeedsYou)) as NeedsYouValue;
 	const record = doc.items.find((item) => item.id === id);
-	if (record?.pending !== true || record.answer === undefined) return undefined;
-	const { option, text } = record.answer;
+	if (record?.pending !== true) return undefined;
+	// A dismissal has no answer: the waiter goes by the record's status, not by this value.
+	const { option, text } = record.answer ?? { text: "" };
 	const delivered = await tx.signal(record.taskId as TaskId, NeedsYouAnswered, ANSWER_KEY, {
 		text,
 		...(option === undefined ? {} : { option: String(option) }),
@@ -423,17 +465,26 @@ export async function deliverAnswer(tx: Tx, id: string): Promise<TaskId | undefi
 	return delivered === "delivered" ? (record.taskId as TaskId) : undefined;
 }
 
-/** A `/needs` or `/answer` line: list the open items, answer one, or one Otto can't read. Undefined for any other line. */
+/**
+ * A `/needs`, `/answer` or `/dismiss` line: list the open items, answer one, dismiss those it names (each once), or one
+ * Otto can't read. Undefined for any other line.
+ */
 export type NeedsYouCommand =
 	| { kind: "list" }
 	| { kind: "answer"; id: string; answer: string }
-	| { kind: "malformed"; command: "needs" | "answer" };
+	| { kind: "dismiss"; ids: string[] }
+	| { kind: "malformed"; command: "needs" | "answer" | "dismiss" };
 
 export function needsYouCommand(text: string): NeedsYouCommand | undefined {
 	const trimmed = text.trim();
 	const needs = /^\/needs(?:\s+([\s\S]*))?$/.exec(trimmed);
 	if (needs !== null)
 		return (needs[1]?.trim() ?? "") === "" ? { kind: "list" } : { kind: "malformed", command: "needs" };
+	const dismiss = /^\/dismiss(?:\s+([\s\S]*))?$/.exec(trimmed);
+	if (dismiss !== null) {
+		const ids = [...new Set((dismiss[1] ?? "").split(/\s+/).filter((id) => id !== ""))];
+		return ids.length === 0 ? { kind: "malformed", command: "dismiss" } : { kind: "dismiss", ids };
+	}
 	const answer = /^\/answer(?:\s+([\s\S]*))?$/.exec(trimmed);
 	if (answer === null) return undefined;
 	const parts = /^(\S+)\s+([\s\S]*\S)\s*$/.exec(answer[1]?.trim() ?? "");
@@ -442,6 +493,7 @@ export function needsYouCommand(text: string): NeedsYouCommand | undefined {
 }
 
 const ANSWER_USAGE = "/answer <id> <option number or your own words>";
+const DISMISS_USAGE = "/dismiss <id> [<id> ...]";
 
 /** What `/needs` answers: each open item with its ID, decision and numbered options, or that there are none. */
 export function needsYouListText(items: readonly NeedsYouItem[]): string {
@@ -471,6 +523,8 @@ export function answerText(id: string, result: AnswerResult): string {
 			return needsYouAnsweredText(result.item.id, result.answer);
 		case "already_answered":
 			return `Needs you ${result.item.id} was already answered: this answer changes nothing.`;
+		case "dismissed":
+			return `Needs you ${result.item.id} was dismissed: this answer changes nothing.`;
 		case "not_found":
 			return `No Needs you ${quoted(id)}. /needs lists the open ones.`;
 		case "invalid":
@@ -482,11 +536,41 @@ export function answerText(id: string, result: AnswerResult): string {
 	}
 }
 
-/** What a `/needs` or `/answer` line Otto can't read answers. */
-export const needsYouUsage = (command: "needs" | "answer") =>
-	command === "needs"
-		? "Usage: /needs lists the open Needs you items; it takes nothing after it."
-		: `Usage: ${ANSWER_USAGE}, such as /answer 1a2b3c4d 2. /needs lists the open ones.`;
+/** What `/dismiss` answers: a line for each Needs you it named. */
+export const dismissText = (dismissals: readonly Dismissal[]): string => dismissals.map(dismissalText).join("\n");
+
+function dismissalText({ needsYou, result, answer }: Dismissal): string {
+	switch (result) {
+		case "dismissed":
+			return `Dismissed Needs you ${needsYou}. Nothing was answered or run.`;
+		case "already_dismissed":
+			return `Needs you ${needsYou} was already dismissed: nothing changed.`;
+		case "already_answered": {
+			const how =
+				answer === undefined
+					? ""
+					: answer.option === undefined
+						? `, in your own words, ${quoted(answer.text)}`
+						: `, with option ${answer.option}, ${quoted(answer.text)}`;
+			return `Needs you ${needsYou} was already answered${how}: it wasn't dismissed, and the answer stands.`;
+		}
+		case "not_found":
+			return `No Needs you ${quoted(needsYou)}. /needs lists the open ones.`;
+		default: {
+			const _exhaustive: never = result;
+			return _exhaustive;
+		}
+	}
+}
+
+const USAGES = {
+	needs: "Usage: /needs lists the open Needs you items; it takes nothing after it.",
+	answer: `Usage: ${ANSWER_USAGE}, such as /answer 1a2b3c4d 2. /needs lists the open ones.`,
+	dismiss: `Usage: ${DISMISS_USAGE}, such as /dismiss 1a2b3c4d. It closes them without an answer. /needs lists the open ones.`,
+};
+
+/** What a `/needs`, `/answer` or `/dismiss` line Otto can't read answers. */
+export const needsYouUsage = (command: keyof typeof USAGES) => USAGES[command];
 
 const AskOwnerParameters = obj({
 	decision: str({ description: "What needs deciding, in a sentence." }),
@@ -501,7 +585,7 @@ const AskOwnerParameters = obj({
 
 /**
  * What `ask_owner` finds already asked of the owner, in the same words with the same options: a Needs you still open, or
- * the last one they answered. It raises no other then: an answer stands for that decision from then on.
+ * the last one they answered or dismissed. It raises no other then: either stands for that decision from then on.
  */
 async function askedBefore(tx: Tx, conversation: ConversationId, decision: string, options: readonly string[]) {
 	const doc = (await tx.doc(NeedsYou)) as NeedsYouValue;
@@ -514,8 +598,9 @@ async function askedBefore(tx: Tx, conversation: ConversationId, decision: strin
 	);
 	const open = same.find((item) => item.status === "open");
 	if (open !== undefined) return { id: open.id };
-	const last = same.findLast((item) => item.answer !== undefined);
-	return last?.answer === undefined ? undefined : { id: last.id, answer: { ...last.answer } };
+	const last = same.findLast((item) => item.answer !== undefined || item.status === "dismissed");
+	if (last === undefined) return undefined;
+	return last.answer === undefined ? { id: last.id, dismissed: true } : { id: last.id, answer: { ...last.answer } };
 }
 
 /** The model's tool for a Needs you: it raises one and returns at once, so the run ends while the owner decides. */
@@ -541,16 +626,23 @@ export const askOwner = defineTool<typeof AskOwnerParameters, JsonObject>({
 			return { output: [{ type: "text", text: "Give at least two options that aren't empty." }], isError: true };
 		}
 		const { item, before } = await api.commit(async (tx) => {
-			// Its own, raised before a crash, is no repeat.
+			// Its own, raised before a crash, is no repeat, unless the owner dismissed it since: then nobody will answer.
 			const own = findNeedsYou((await tx.doc(NeedsYou)) as NeedsYouValue, id);
-			const before = own === undefined ? await askedBefore(tx, api.conversationId, args.decision, options) : undefined;
+			const before =
+				own === undefined
+					? await askedBefore(tx, api.conversationId, args.decision, options)
+					: own.dismissed
+						? { id, dismissed: true }
+						: undefined;
 			if (before !== undefined) return { item: before, before };
 			const ask = { id, decision: args.decision, options, reasoning: args.reasoning, askedAt };
 			return { item: await raiseNeedsYou(tx, conversation, ask) };
 		}, context);
 		if (before !== undefined) {
-			const text =
-				before.answer === undefined
+			const text = before.dismissed
+				? `The owner dismissed this without answering it, as Needs you ${item.id}. Nothing new was asked. Don't ask it ` +
+					"again, and don't decide it yourself: they may have handled it elsewhere."
+				: before.answer === undefined
 					? `You already asked the owner this: Needs you ${item.id} is still open, so nothing new was asked. Stop here: ` +
 						"don't decide it yourself. When the owner answers, you'll be told their choice and carry on."
 					: `The owner already answered this, as Needs you ${item.id}: ${toldAnswer(before.answer)}. Nothing new was ` +

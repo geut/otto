@@ -4,7 +4,8 @@
 // <ticket> paused?", `factory_stats` for "how is the factory doing?", `github_issue` for "what does <owner/repo#n> say?", `github_pull_request` for "can <owner/repo#n> merge?", `github_search` for "find <words> on github", `notion_page` for "what does notion page <url or id> say?", `notion_search` for "find <words> in notion",
 // `notion_database` for "what's in notion database <url or id>?", `linear_issue` for "what does linear <ticket> say?",
 // `linear_search` for "find <words> in linear", `linear_project_search` for "find project <words> in linear",
-// `linear_project` for "how is linear project <url or id>?", and `ask_owner` for "unsure <topic>" and "weigh <decision>". The parked
+// `linear_project` for "how is linear project <url or id>?", and `ask_owner` for "unsure <topic>", "weigh <decision>" and
+// "ask with no decision". The parked
 // tools: `factory_reply` for "reply to <ticket>: <answer>", `factory_retry` for "retry <ticket>", `factory_start` for
 // "start <owner/repo#n>", and `laptop_run` for "run <command>" ("run within <n> min: <command>" sets its deadline).
 // GitHub's write tools: `github_create_issue` for "file <owner/repo> [<label>,...]: <title> / <body>",
@@ -326,6 +327,16 @@ export class TestOtto extends OttoObject {
 					args: (line) => ({
 						decision: line.slice("weigh ".length),
 						options: ["Merge", "Wait"],
+						reasoning: "I lean to waiting.",
+					}),
+				},
+				// An empty decision, which `ask_owner` takes, with a first option as wide as a phone.
+				{
+					line: /^ask with no decision$/,
+					tool: "ask_owner",
+					args: () => ({
+						decision: "",
+						options: ["Merge it once every one of its checks has passed", "Wait"],
 						reasoning: "I lean to waiting.",
 					}),
 				},

@@ -700,6 +700,46 @@ describe("the owner's go-ahead", () => {
 		expect(await otto.needsYou()).toEqual([]);
 	});
 
+	it("never comes from a dismissal: the same call isn't judged, run or asked about again", async () => {
+		const { otto, call, say, opinions, file, audit, requests } = await openOtto();
+		await call("write", args);
+		const [item] = await otto.needsYou();
+		const id = item?.id;
+		const before = requests.length;
+		expect(await say(`/dismiss ${id}`)).toBe(`Dismissed Needs you ${id}. Nothing was answered or run.`);
+		const [sent] = await audit();
+		expect(await say("/audit")).toContain(
+			`write: Second opinion disagreed; sent to the owner as Needs you ${id}, dismissed by the owner, so it never ran`,
+		);
+		expect(await say(`/audit ${sent?.id}`)).toContain("Owner's answer: none, dismissed by the owner, so it never ran");
+		expect(requests).toHaveLength(before);
+
+		expect(await call("write", args)).toContain(
+			`write didn't run: Needs you ${id}, about this same call, was dismissed by the owner`,
+		);
+		expect(opinions).toHaveLength(1);
+		expect(await otto.needsYou()).toEqual([]);
+		expect(file("a.txt")).toBeUndefined();
+		expect((await audit())[0]).toMatchObject({
+			verdict: { kind: "already_asked", needsYou: id, dismissed: true },
+			outcome: { kind: "not_run" },
+		});
+		expect(await say("/audit")).toContain(`write: already dismissed by the owner (Needs you ${id}); not run`);
+		// Other arguments are another call.
+		await call("write", { ...args, path: "b.txt" });
+		expect(await otto.needsYou()).toHaveLength(1);
+	});
+
+	it("outlives a later /dismiss, unused, and lets the call through once", async () => {
+		const { call, answer, say, file } = await openOtto();
+		await call("write", args);
+		const id = await answer("1");
+		expect(await say(`/dismiss ${id}`)).toContain(`Needs you ${id} was already answered, with option 1, "go ahead"`);
+		await call("write", args);
+		expect(file("a.txt")).toBe("[disagree]");
+		expect(await call("write", args)).toContain("That let it through once, and it was used.");
+	});
+
 	it("doesn't lift a hard limit", async () => {
 		const live: string[] = [];
 		const factory: FactoryReads = { read: (name) => factoryWith(...live).read(name) };
@@ -711,6 +751,31 @@ describe("the owner's go-ahead", () => {
 		expect(await call("write", { path, content: "[disagree]" })).toContain("refused by a hard limit");
 		expect(file(path)).toBeUndefined();
 		expect((await audit())[0]).toMatchObject({ verdict: { kind: "refused" }, outcome: { kind: "not_run" } });
+		// The refusal didn't use the go-ahead up.
+		live.pop();
+		await call("write", { path, content: "[disagree]" });
+		expect(file(path)).toBe("[disagree]");
+	});
+
+	it("leaves a dismissal the reason a retry gets, also when a hard limit now refuses the call", async () => {
+		const live: string[] = [];
+		const factory: FactoryReads = { read: (name) => factoryWith(...live).read(name) };
+		const { otto, call, say, audit, file } = await openOtto({ factory });
+		const path = `.factory/worktrees/${LIVE}/a.txt`;
+		await call("write", { path, content: "[disagree]" });
+		const id = (await otto.needsYou())[0]?.id;
+		await say(`/dismiss ${id}`);
+		live.push(LIVE);
+		expect(await call("write", { path, content: "[disagree]" })).toContain(
+			`Needs you ${id}, about this same call, was dismissed by the owner`,
+		);
+		expect((await audit())[0]).toMatchObject({
+			verdict: { kind: "already_asked", needsYou: id, dismissed: true },
+			outcome: { kind: "not_run" },
+		});
+		// Another call there is still refused.
+		expect(await call("write", { path, content: "B" })).toContain("refused by a hard limit");
+		expect(file(path)).toBeUndefined();
 	});
 });
 

@@ -166,6 +166,17 @@ describe("Otto writes to GitHub as a GitHub App, through the gate, with no bridg
 		expect(routes()).toEqual([`POST ${ISSUES}`]);
 	});
 
+	it("never makes one the owner dismissed, and asks GitHub for nothing", async () => {
+		const line = "file geut/otto: Drop it / [disagree]";
+		const id = /Needs you ([0-9a-f]{8})\b/.exec(await say(line))?.[1] ?? "";
+		expect(await say(`/dismiss ${id}`)).toBe(`Dismissed Needs you ${id}. Nothing was answered or run.\n`);
+		expect(await audited()).toContain(`sent to the owner as Needs you ${id}, dismissed by the owner, so it never ran`);
+		expect(await say(line)).toContain("was dismissed by the owner without an answer");
+		expect(await audited()).toBe(`github_create_issue: already dismissed by the owner (Needs you ${id}); not run`);
+		expect(await say("/needs")).toBe("No Needs you is open.\n");
+		expect(github.requests).toEqual([]);
+	});
+
 	it("makes one whose text is longer than the owner is shown whole, on their go-ahead", async () => {
 		const body = `[disagree] ${'A long "quoted" line of text. '.repeat(34)}The end.`;
 		const reply = await say(`file geut/otto: Long / ${body}`);

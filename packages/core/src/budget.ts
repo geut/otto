@@ -3,8 +3,8 @@
 // less the total at the day's start, kept in Otto's own document so it commits with the Harness and outlives a restart.
 // The owner sees it with `/budget` and sets it with `/budget <n>`, answered by Otto without a model run.
 import { defineDoc, type EntryRecord, type JsonObject, type UsageState } from "@earendil-works/pi-durable";
-import { compile } from "@earendil-works/pi-schema";
-import { AnswerOutcome } from "./conversation.ts";
+import { arr, compile } from "@earendil-works/pi-schema";
+import { AnswerOutcome, Dismissal } from "./conversation.ts";
 
 /** The daily budget when the owner set none and the host gives none: 2,000,000 tokens. */
 export const DEFAULT_DAILY_BUDGET_TOKENS = 2_000_000;
@@ -143,16 +143,19 @@ export type OwnerCommandData = {
 	notice?: string;
 	/** What an `/answer` came to, so the same request again gets it without answering twice. */
 	outcome?: AnswerOutcome;
+	/** What a `/dismiss` came to for each Needs you it named, so the same request again gets it and dismisses nothing more. */
+	dismissals?: Dismissal[];
 	/** The Needs you whose answer this line recorded: the same request again sees to the delivery of that one alone. */
 	needsYou?: string;
 };
 
-const answerOutcome = compile(AnswerOutcome);
+const recordedOutcome = compile(AnswerOutcome);
+const recordedDismissals = compile(arr(Dismissal));
 
 /** The line and reply of an owner command entry; undefined for any other entry. */
 export function ownerCommandOf(entry: EntryRecord): OwnerCommandData | undefined {
 	if (entry.kind !== OWNER_COMMAND_ENTRY) return undefined;
-	const { text, reply, notice, outcome, needsYou } = (entry.data ?? {}) as {
+	const { text, reply, notice, outcome, dismissals, needsYou } = (entry.data ?? {}) as {
 		[key in keyof OwnerCommandData]?: unknown;
 	};
 	if (typeof text !== "string" || typeof reply !== "string") return undefined;
@@ -160,7 +163,8 @@ export function ownerCommandOf(entry: EntryRecord): OwnerCommandData | undefined
 		text,
 		reply,
 		...(typeof notice === "string" ? { notice } : {}),
-		...(answerOutcome.check(outcome) ? { outcome } : {}),
+		...(recordedOutcome.check(outcome) ? { outcome } : {}),
+		...(recordedDismissals.check(dismissals) ? { dismissals } : {}),
 		...(typeof needsYou === "string" ? { needsYou } : {}),
 	};
 }

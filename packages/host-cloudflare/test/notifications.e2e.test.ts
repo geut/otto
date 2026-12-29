@@ -537,6 +537,12 @@ describe("the owner turns notifications on from the phone", () => {
 					return line !== undefined && main !== undefined && line.top >= main.top && line.bottom <= main.bottom;
 				}),
 			);
+			// With room to spare: a wider system font wraps the lines above the Conversation, which leaves it less height.
+			const spare = await page.evaluate(() => {
+				const line = document.querySelector("#log .line.marked") as HTMLElement;
+				return (document.querySelector("main") as HTMLElement).clientHeight - line.offsetHeight;
+			});
+			expect(spare).toBeGreaterThanOrEqual(32);
 			// Its controls have the keyboard's focus.
 			const controls = marked.locator(".controls");
 			await eventually(() => controls.evaluate((node) => node === document.activeElement));
@@ -587,7 +593,12 @@ describe("the owner turns notifications on from the phone", () => {
 		try {
 			expect(await page.locator("h1").textContent()).toBe("Otto");
 			await say("before the rename");
-			await eventually(async () => (await labels()).length > 0);
+			// Its own reply, finished: an earlier test's lines are Otto's too, and its note still says Otto until then.
+			await eventually(
+				async () =>
+					((await page.locator("#log").textContent()) ?? "").includes('heard "before the rename"') &&
+					(await page.locator("#answer").isHidden()),
+			);
 			expect(new Set(await labels())).toEqual(new Set(["Otto"]));
 			await page.evaluate(() => {
 				(window as unknown as { loaded: boolean }).loaded = true;

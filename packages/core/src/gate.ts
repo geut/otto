@@ -3,7 +3,8 @@
 // Second opinion, on a model other than Otto's. When it agrees, the tool runs. When it disagrees, or can't be had, the
 // tool doesn't run and the call goes to the owner as a Needs you with both views. Each call leaves an audit record
 // (`audit.ts`). A call the owner was already asked about isn't judged or asked about again: it waits on its Needs
-// you, and then goes by their answer. A tool is gated by being registered through the gate: `tools: [gate(writeTool)]`.
+// you, and then goes by their answer, or by their dismissing it, which never lets it through. A tool is gated by being
+// registered through the gate: `tools: [gate(writeTool)]`.
 import type { Context } from "@earendil-works/chord/context";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
@@ -93,8 +94,8 @@ type Args<P extends object, D extends JsonValue, C extends JsonValue> = Paramete
 
 /**
  * The calls sent to the owner: a digest of each, its Needs you, and whether its go-ahead was used. They are
- * kept, as an answer stands for its call from then on. `last` is the tool task of the newest call that ended its run to wait
- * on the owner.
+ * kept, as an answer or a dismissal stands for its call from then on. `last` is the tool task of the newest call that
+ * ended its run to wait on the owner.
  */
 type AskedValue = { calls: Array<{ call: string; needsYou: string; used?: boolean }>; last?: string };
 const Asked = defineDoc<AskedValue>({
@@ -151,10 +152,12 @@ type Known =
 	/** Its Needs you is open. */
 	| { kind: "open"; needsYou: string }
 	/** They answered, and that stands: what they declined, or let through once, isn't asked again. */
-	| { kind: "answered"; needsYou: string; answer: { option?: number; text: string } };
+	| { kind: "answered"; needsYou: string; answer: { option?: number; text: string } }
+	/** They dismissed it without an answer, and that stands too. */
+	| { kind: "dismissed"; needsYou: string; dismissed: true };
 
-/** What the owner was already asked about `call`. A go-ahead is used up by it. */
-async function askedAbout(tx: Tx, call: string): Promise<Known | undefined> {
+/** What the owner was already asked about `call`. A go-ahead is used up by it, unless `use` is false. */
+async function askedAbout(tx: Tx, call: string, use = true): Promise<Known | undefined> {
 	const asked = await tx.doc(Asked);
 	const doc = (await tx.doc(NeedsYou)) as NeedsYouValue;
 	const known = asked.calls.flatMap((sent) => {
@@ -163,14 +166,15 @@ async function askedAbout(tx: Tx, call: string): Promise<Known | undefined> {
 	});
 	const approved = known.find(({ sent, open, answer }) => !open && answer?.option === GO_AHEAD && sent.used !== true);
 	if (approved !== undefined) {
-		approved.sent.used = true;
+		if (use) approved.sent.used = true;
 		const { needsYou } = approved.sent;
 		const audit = doc.items.find((item) => item.id === needsYou)?.audit;
 		return { kind: "approved", needsYou, ...(audit === undefined ? {} : { asked: audit }) };
 	}
 	const open = known.find((sent) => sent.open);
 	if (open !== undefined) return { kind: "open", needsYou: open.item.id };
-	const last = known.findLast(({ answer }) => answer !== undefined);
+	const last = known.findLast(({ answer, dismissed }) => answer !== undefined || dismissed);
+	if (last?.dismissed) return { kind: "dismissed", needsYou: last.item.id, dismissed: true };
 	if (last?.answer === undefined) return undefined;
 	return { kind: "answered", needsYou: last.item.id, answer: last.answer };
 }
@@ -277,7 +281,15 @@ function sentToOwner(tool: string, verdict: AuditVerdict, audit: string, needsYo
 }
 
 /** The answer to the model of a call the owner was already asked about. */
-function alreadyAsked(tool: string, { needsYou, answer }: AlreadyAsked, audit: string) {
+function alreadyAsked(tool: string, { needsYou, answer, dismissed }: AlreadyAsked, audit: string) {
+	if (dismissed) {
+		return notRun(
+			`${tool} didn't run: Needs you ${needsYou}, about this same call, was dismissed by the owner without an answer. ` +
+				"They weren't asked again. Don't make this call again, and don't do it another way: they may have handled it " +
+				"elsewhere.",
+			audit,
+		);
+	}
 	if (answer === undefined) {
 		return notRun(
 			`${tool} didn't run: this same call still waits on the owner, as Needs you ${needsYou}, so they weren't asked ` +
@@ -421,14 +433,19 @@ export function createGate({ secondOpinion, project, factory, runs, mayAsk, scru
 			await updateRecord(tx, id, decision);
 			return decision;
 		};
+		const call = await digestOf(tool.name, args);
 		const limit = touches === undefined ? undefined : await brokenLimit(touches, project(), factory);
 		if (limit !== undefined) {
-			return api.commit(
-				(tx) => record(tx, { verdict: { kind: "refused", limit }, outcome: { kind: "not_run" } }),
-				context,
-			);
+			return api.commit(async (tx) => {
+				// It doesn't run either way: a dismissal stands for good, while a limit may lift, so the model hears of that.
+				const known = await askedAbout(tx, call, false);
+				if (known?.kind === "dismissed") {
+					const { kind: _, ...said } = known;
+					return record(tx, { verdict: { kind: "already_asked", ...said }, outcome: { kind: "not_run" } });
+				}
+				return record(tx, { verdict: { kind: "refused", limit }, outcome: { kind: "not_run" } });
+			}, context);
 		}
-		const call = await digestOf(tool.name, args);
 		/** The run ends here: no parked call beside this one keeps it going, also when the process stops now. */
 		const endRun = async (tx: Tx) => {
 			(await tx.doc(Asked)).last = String(api.taskId);

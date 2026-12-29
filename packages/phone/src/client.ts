@@ -10,12 +10,14 @@ import { Character, DEFAULT_NAME } from "@otto/core/character";
 import {
 	type AnswerOutcome,
 	Conversation,
+	type Dismissal,
 	type ImageOutcome,
 	type ImageRead,
 	type ImageType,
 	type LineImage,
 	type NeedsYouAsked,
 	type NeedsYouOpen,
+	type NeedsYouStatus,
 	type OpenGatedCall,
 	type OttoPrincipal,
 	type RunningTool,
@@ -125,8 +127,8 @@ export class SayFailure extends Error {
 }
 
 /**
- * An answer to a Needs you with no outcome from Otto: it never left the phone (`not_sent`), or it went out and Otto may
- * have recorded it (`unconfirmed`).
+ * An answer to a Needs you, or a dismissal, with no outcome from Otto: it never left the phone (`not_sent`), or it went
+ * out and Otto may have recorded it (`unconfirmed`).
  */
 export class AnswerFailure extends Error {
 	readonly outcome: "not_sent" | "unconfirmed";
@@ -386,6 +388,32 @@ export class PhoneLink {
 		} catch (error) {
 			throw new AnswerFailure("unconfirmed", this.#unconfirmed(error));
 		}
+	}
+
+	/**
+	 * Dismisses the Needs you items `ids`, exactly these, and resolves to what Otto says each came to. Rejects with an
+	 * `AnswerFailure` when Otto didn't say. Made again with the same `requestId` after that, it gets the first results and
+	 * dismisses nothing twice.
+	 */
+	async dismiss(ids: readonly string[], requestId: string): Promise<Dismissal[]> {
+		const conversation = this.#conversation;
+		if (this.#stopped || conversation === undefined || this.#state.reach !== "up") {
+			throw new AnswerFailure("not_sent", "Otto can't be reached");
+		}
+		try {
+			return await conversation.dismissNeedsYou({ needsYou: [...ids], requestId }, context);
+		} catch (error) {
+			throw new AnswerFailure("unconfirmed", this.#unconfirmed(error));
+		}
+	}
+
+	/** Where each of the Needs you items `ids` stands, as Otto says, whatever lines are shown. Rejects when Otto can't. */
+	async needsYouStatus(ids: readonly string[]): Promise<NeedsYouStatus[]> {
+		const conversation = this.#conversation;
+		if (this.#stopped || conversation === undefined || this.#state.reach !== "up") {
+			throw new Error("Otto can't be reached");
+		}
+		return conversation.needsYouStatus({ needsYou: [...ids] }, context);
 	}
 
 	/**

@@ -15,7 +15,18 @@ import {
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Conversation, type OttoPrincipal } from "../src/conversation.ts";
-import { NEEDS_YOU_ENTRY, NEEDS_YOU_RESUME_ENTRY, needsYouOf, readAnswer, resumePrompt } from "../src/needs-you.ts";
+import {
+	askOwner,
+	dismissNeedsYou,
+	NEEDS_YOU_ENTRY,
+	NEEDS_YOU_RESUME_ENTRY,
+	NeedsYou,
+	needsYouCommand,
+	needsYouExtension,
+	needsYouOf,
+	readAnswer,
+	resumePrompt,
+} from "../src/needs-you.ts";
 import { Otto, type OttoOptions } from "../src/otto.ts";
 import { type JudgmentEvent, toSayId } from "../src/protocol.ts";
 import { ECHO_MODEL, echoModels, type ScriptedToolCall } from "../src/testing.ts";
@@ -1068,4 +1079,265 @@ describe("a plain reply in the Conversation", () => {
 		expect(carriedOn()).toEqual([carryingOn(id, 'option 2, "No"')]);
 		expect(texts(conversation).filter((line) => line === "owner: yes")).toHaveLength(1);
 	});
+});
+
+describe("the owner's /dismiss", () => {
+	const idOf = (reply: string) => /Needs you ([0-9a-f]{8}) /.exec(reply)?.[1] ?? "";
+	const settle = () => new Promise((resolve) => setTimeout(resolve, 100));
+	const setup = async (options: Partial<OttoOptions> = {}) => {
+		const calls = { count: 0 };
+		const held = await openOtto({ models: echoModels({ toolCalls: [ASK], calls }), ...options });
+		const carriedOn = () => texts(held.conversation).filter((line) => line.startsWith("otto: Carrying on"));
+		return { ...held, calls, carriedOn };
+	};
+	const dismissed = (id: string) => `Dismissed Needs you ${id}. Nothing was answered or run.`;
+	/** An Otto on `file` that stops between storing what `text` came to and telling the waiter. */
+	const stopAfterStoring = async (file: string, text: (id: string) => string) => {
+		let armings = 0;
+		let failAt = Number.POSITIVE_INFINITY;
+		const first = await setup({
+			storage: await openNodeSqliteStorage(file),
+			wakeHost: async (wake) => {
+				if (wake.active && ++armings === failAt) throw new Error("the process stops here");
+			},
+		});
+		const id = idOf(await say(first.otto, "s1", "unsure PR 7"));
+		await vi.waitFor(() => expect(first.otto.wake()).toEqual({ active: false }));
+		failAt = armings + 2;
+		await expect(first.otto.say({ sayId: toSayId("d1"), text: text(id) })).rejects.toThrow(/stops here/);
+		return { ...first, id };
+	};
+
+	it("reads the IDs it names, each once", () => {
+		expect(needsYouCommand(" /dismiss a  b\na ")).toEqual({ kind: "dismiss", ids: ["a", "b"] });
+		expect(needsYouCommand("/dismiss")).toEqual({ kind: "malformed", command: "dismiss" });
+		expect(needsYouCommand("/dismissed a")).toBeUndefined();
+	});
+
+	it("closes one without the model: its line stays, and nothing resumes", async () => {
+		const { otto, conversation, calls, carriedOn } = await setup();
+		const id = idOf(await say(otto, "s1", "unsure PR 7"));
+		const raised = texts(conversation).find((line) => line.startsWith(`otto: [Needs you ${id}`)) ?? "";
+		expect(raised).not.toBe("");
+		const before = calls.count;
+		expect(await say(otto, "d1", `/dismiss ${id}`)).toBe(dismissed(id));
+		expect(await otto.needsYou()).toEqual([]);
+		expect(await say(otto, "n1", "/needs")).toBe("No Needs you is open.");
+		await until(
+			() => texts(conversation),
+			(lines) => lines.at(-2) === "owner: /needs",
+		);
+		expect(texts(conversation).slice(-4, -2)).toEqual([`owner: /dismiss ${id}`, `otto: ${dismissed(id)}`]);
+		expect(texts(conversation)).toContain(raised);
+		expect(conversation.needsYou.value).toEqual([]);
+		await vi.waitFor(() => expect(otto.wake()).toEqual({ active: false }));
+		await settle();
+		expect(calls.count).toBe(before);
+		expect(carriedOn()).toEqual([]);
+		expect(await say(otto, "d2", "/dismiss")).toMatch(/^Usage: \/dismiss <id>/);
+	});
+
+	it("gives each named item its own result, and the same say again its first reply", async () => {
+		const { otto, conversation, carriedOn } = await setup();
+		const seven = idOf(await say(otto, "s1", "unsure PR 7"));
+		const eight = idOf(await say(otto, "s2", "unsure PR 8"));
+		const nine = idOf(await say(otto, "s3", "unsure PR 9"));
+		await say(otto, "a1", `/answer ${eight} 2`);
+		await until(carriedOn, (lines) => lines.length === 1);
+		const line = `/dismiss ${seven} ${eight} nope`;
+		const reply = await say(otto, "d1", line);
+		expect(reply.split("\n")).toEqual([
+			dismissed(seven),
+			`Needs you ${eight} was already answered, with option 2, "Wait on PR 8": it wasn't dismissed, and the answer stands.`,
+			'No Needs you "nope". /needs lists the open ones.',
+		]);
+		expect((await otto.needsYou()).map(({ id }) => id)).toEqual([nine]);
+		expect(await say(otto, "d1", line)).toBe(reply);
+		await settle();
+		expect(texts(conversation).filter((text) => text === `owner: ${line}`)).toHaveLength(1);
+		expect(await say(otto, "d2", `/dismiss ${seven}`)).toBe(
+			`Needs you ${seven} was already dismissed: nothing changed.`,
+		);
+		expect(carriedOn()).toHaveLength(1);
+	});
+
+	it("can't be answered after: by a line, a client or a plain reply", async () => {
+		const wakes: Wake[] = [];
+		const { otto, conversation, carriedOn } = await setup({ wakeHost: async (wake) => void wakes.push(wake) });
+		const id = idOf(await say(otto, "s1", "unsure PR 7"));
+		await say(otto, "d1", `/dismiss ${id}`);
+		await vi.waitFor(() => expect(otto.wake()).toEqual({ active: false }));
+		await settle();
+		wakes.length = 0;
+		expect(await say(otto, "a1", `/answer ${id} 1`)).toBe(
+			`Needs you ${id} was dismissed: this answer changes nothing.`,
+		);
+		expect(await otto.answer(id, "1")).toMatchObject({ result: "dismissed" });
+		const request = { needsYou: id, answer: "1", requestId: "tap-1" };
+		expect(await otto.answerRequest(request)).toEqual({ result: "dismissed" });
+		expect(await otto.answerRequest(request)).toEqual({ result: "dismissed" });
+		expect(await conversation.answerNeedsYou(request, context)).toEqual({ result: "dismissed" });
+		expect(wakes).toEqual([]);
+		expect(await say(otto, "r1", "Merge PR 7")).toMatch(/^heard "Merge PR 7"/);
+		await settle();
+		expect(carriedOn()).toEqual([]);
+	});
+
+	it("records nothing of a client's answer that a dismissal overtakes", async () => {
+		let meanwhile: (() => Promise<unknown>) | undefined;
+		const { otto, conversation, calls, carriedOn } = await setup({
+			wakeHost: async (wake) => {
+				if (!wake.active) return;
+				const run = meanwhile;
+				meanwhile = undefined;
+				await run?.();
+			},
+		});
+		const id = idOf(await say(otto, "s1", "unsure PR 7"));
+		await vi.waitFor(() => expect(otto.wake()).toEqual({ active: false }));
+		const before = calls.count;
+		// Open when the answer is read, dismissed before it is written.
+		let overtook = false;
+		meanwhile = async () => {
+			await otto.dismissRequest({ needsYou: [id], requestId: "swipe-1" });
+			overtook = true;
+		};
+		const request = { needsYou: id, answer: "1", requestId: "tap-1" };
+		expect(await conversation.answerNeedsYou(request, context)).toEqual({ result: "dismissed" });
+		expect(overtook).toBe(true);
+		await settle();
+		expect(texts(conversation).slice(-2)).toEqual([`owner: /dismiss ${id}`, `otto: ${dismissed(id)}`]);
+		expect(texts(conversation).filter((line) => line.startsWith("owner: /answer"))).toEqual([]);
+		expect(calls.count).toBe(before);
+		expect(carriedOn()).toEqual([]);
+	});
+
+	it("isn't asked again in the same words, and the model hears why", async () => {
+		const { otto } = await setup();
+		const id = idOf(await say(otto, "s1", "unsure PR 7"));
+		await say(otto, "d1", `/dismiss ${id}`);
+		expect(await say(otto, "s2", "unsure PR 7")).toContain(
+			`The owner dismissed this without answering it, as Needs you ${id}. Nothing new was asked.`,
+		);
+		expect(await otto.needsYou()).toEqual([]);
+		// Another decision is another ask.
+		await say(otto, "s3", "unsure PR 8");
+		expect(await otto.needsYou()).toHaveLength(1);
+	});
+
+	it("is what `ask_owner` reports when it runs again after a crash, under the ID it had", async () => {
+		const registry = createRegistry();
+		registry.install(needsYouExtension);
+		const harness = await Harness.open(new MemoryStorage(), { models: echoModels(), registry }, context);
+		cleanup.push(() => harness.close(context));
+		const root = await harness.root(context);
+		// What the tool's runtime keeps across a rerun: its memos.
+		const memos = new Map<string, unknown>();
+		const api = {
+			conversationId: root.id,
+			now: () => 1,
+			memo: async (key: string, value: unknown) => {
+				if (!memos.has(key)) memos.set(key, value);
+				return memos.get(key);
+			},
+			conversation: async () => root,
+			commit: root.commit.bind(root),
+		} as unknown as Parameters<typeof askOwner.execute>[1];
+		const args = { decision: "Merge?", options: ["Yes", "No"], reasoning: "Unsure." };
+		const run = async () => JSON.stringify(await askOwner.execute(args, api, context));
+		expect(await run()).toContain("Asked the owner: Needs you ");
+		// Still open, a rerun says the same.
+		expect(await run()).toContain("Asked the owner: Needs you ");
+		const id = String(memos.get("needs-you.id"));
+		await root.commit((tx) => dismissNeedsYou(tx, id), context);
+		const rerun = await run();
+		expect(rerun).toContain(
+			`The owner dismissed this without answering it, as Needs you ${id}. Nothing new was asked.`,
+		);
+		expect(rerun).not.toContain("When the owner answers");
+		const items = await root.commit(async (tx) => (await tx.doc(NeedsYou)).items.length, context);
+		expect(items).toBe(1);
+	});
+
+	it("resumes nothing after a restart, also when the process stopped before the waiter was told", async () => {
+		const file = sqliteFile();
+		const first = await stopAfterStoring(file, (id) => `/dismiss ${id}`);
+		expect(await first.otto.needsYou()).toEqual([]);
+		await first.close();
+		const { otto, calls, carriedOn, close } = await setup({ storage: await openNodeSqliteStorage(file) });
+		await otto.resume();
+		await vi.waitFor(() => expect(otto.wake()).toEqual({ active: false }));
+		await settle();
+		expect(calls.count).toBe(0);
+		expect(carriedOn()).toEqual([]);
+		expect(await say(otto, "d1", `/dismiss ${first.id}`)).toBe(dismissed(first.id));
+		await close();
+		const entries = await recordedEntries(file);
+		expect(entries.filter(({ kind }) => kind === NEEDS_YOU_RESUME_ENTRY)).toEqual([]);
+	});
+
+	it("gives a client's dismissal sent again after a restart its first results, and writes no second line", async () => {
+		const file = sqliteFile();
+		let armings = 0;
+		let failAt = Number.POSITIVE_INFINITY;
+		const first = await setup({
+			storage: await openNodeSqliteStorage(file),
+			wakeHost: async (wake) => {
+				if (wake.active && ++armings === failAt) throw new Error("the process stops here");
+			},
+		});
+		const seven = idOf(await say(first.otto, "s1", "unsure PR 7"));
+		const eight = idOf(await say(first.otto, "s2", "unsure PR 8"));
+		await vi.waitFor(() => expect(first.otto.wake()).toEqual({ active: false }));
+		// Stopped after the dismissal is stored: the client never hears its results.
+		failAt = armings + 2;
+		const request = { needsYou: [seven], requestId: "tap-1" };
+		await expect(first.conversation.dismissNeedsYou(request, context)).rejects.toThrow();
+		await first.close();
+
+		const { otto, conversation, calls, carriedOn } = await setup({ storage: await openNodeSqliteStorage(file) });
+		for (let i = 0; i < 2; i++) {
+			expect(await conversation.dismissNeedsYou(request, context)).toEqual([{ needsYou: seven, result: "dismissed" }]);
+		}
+		expect((await otto.needsYou()).map(({ id }) => id)).toEqual([eight]);
+		expect(await conversation.needsYouStatus({ needsYou: [seven, eight] }, context)).toEqual([
+			{ needsYou: seven, status: "dismissed" },
+			{ needsYou: eight, status: "open" },
+		]);
+		await settle();
+		expect(texts(conversation).filter((line) => line.startsWith("owner: /dismiss"))).toEqual([
+			`owner: /dismiss ${seven}`,
+		]);
+		expect(calls.count).toBe(0);
+		expect(carriedOn()).toEqual([]);
+	});
+
+	it("leaves an answer taken and not yet delivered, which still resumes the work once", async () => {
+		const file = sqliteFile();
+		const first = await stopAfterStoring(file, (id) => `/answer ${id} 2`);
+		expect(await say(first.otto, "d2", `/dismiss ${first.id}`)).toContain(
+			`Needs you ${first.id} was already answered, with option 2, "Wait on PR 7"`,
+		);
+		await first.close();
+		const { carriedOn } = await setup({ storage: await openNodeSqliteStorage(file) });
+		await until(carriedOn, (lines) => lines.length > 0);
+		await settle();
+		expect(carriedOn()).toEqual([carryingOn(first.id, 'option 2, "Wait on PR 7"')]);
+	});
+
+	it.each(["/answer first", "/dismiss first"])(
+		"goes by whichever closes it first, said together: %s",
+		async (order) => {
+			const { otto, carriedOn } = await setup();
+			const id = idOf(await say(otto, "s1", "unsure PR 7"));
+			const answer = () => say(otto, "a1", `/answer ${id} 2`);
+			const dismiss = () => say(otto, "d1", `/dismiss ${id}`);
+			const replies = await Promise.all(order === "/answer first" ? [answer(), dismiss()] : [dismiss(), answer()]);
+			const answered = replies.some((reply) => reply.startsWith("Answered "));
+			expect(replies.some((reply) => reply === dismissed(id))).toBe(!answered);
+			await settle();
+			await vi.waitFor(() => expect(otto.wake()).toEqual({ active: false }));
+			expect(carriedOn()).toHaveLength(answered ? 1 : 0);
+		},
+	);
 });

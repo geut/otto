@@ -78,12 +78,27 @@
 				<button id="picker-close" type="button">Close</button>
 			</div>
 			<p id="picker-text" role="status" aria-live="polite"></p>
+			<!-- Shown with the list, while a Needs you is open: asks first, in `dismiss-all-dialog`. -->
+			<button id="dismiss-all" type="button" aria-haspopup="dialog" hidden>Dismiss all</button>
+			<!-- Shown with the list, whatever is open: a "Dismiss all" left while on its way or not confirmed, to try again. -->
+			<button id="dismiss-all-kept" type="button" aria-haspopup="dialog" hidden></button>
 			<!-- biome-ignore lint/a11y/noRedundantRoles: Safari drops a list's own role when it shows no markers. -->
 			<ul id="picker-list" role="list" aria-label="Open Needs you items, oldest first"></ul>
 			<div id="picker-item" hidden></div>
 			<button id="picker-back" type="button" hidden>Back to the list</button>
 			<!-- As `answered`, which a screen reader doesn't reach while this is open. -->
 			<p id="picker-answered" class="visually-hidden" role="status" aria-live="polite"></p>
+		</dialog>
+		<!-- Over the picker: confirms "Dismiss all", then says what came of it. -->
+		<dialog id="dismiss-all-dialog" aria-labelledby="dismiss-all-title" aria-describedby="dismiss-all-text">
+			<h2 id="dismiss-all-title">Dismiss all open Needs you items</h2>
+			<p id="dismiss-all-text" role="status" aria-live="polite"></p>
+			<div class="buttons">
+				<button id="dismiss-all-leave" type="button"></button>
+				<button id="dismiss-all-send" type="button"></button>
+			</div>
+			<!-- What came meanwhile of one left before: a screen reader doesn't reach `picker-answered` while this is open. -->
+			<p id="dismiss-all-answered" class="visually-hidden" role="status" aria-live="polite"></p>
 		</dialog>
 		<!-- An image of the Conversation at its own size: it scrolls when it is larger than the screen. -->
 		<dialog id="viewer" class="viewer" aria-label="Your image, at full size">

@@ -80,6 +80,8 @@ async function olderOtto() {
 					gatedCalls: self.derive([at], () => []),
 					needsYouAsked: self.derive([at], () => []),
 					answerNeedsYou: async () => ({ result: "not_found" as const }),
+					dismissNeedsYou: async () => [],
+					needsYouStatus: async () => [],
 					images: self.derive([at], () => []),
 					sayImage: async () => ({ result: "said" as const }),
 					readImage: async () => ({ result: "not_found" as const }),
