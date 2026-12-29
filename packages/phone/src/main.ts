@@ -363,6 +363,7 @@ function drawPicker(state: PhoneState): Controls | undefined {
 	// Not confirmed, a "Dismiss all" stays within reach, though nothing may be left open.
 	const unconfirmed = dismissingAll?.unconfirmed === true || [...keptDismissals].some((each) => each.unconfirmed);
 	answerCount.textContent = `(${count})${unconfirmed ? " · not confirmed" : ""}`;
+	answerOne.classList.toggle("unconfirmed", unconfirmed);
 	answerOne.hidden = count === 0 && !unconfirmed;
 	if (hadFocus && answerOne.hidden) input.focus();
 	if (!picker.open) return undefined;

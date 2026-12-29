@@ -240,7 +240,7 @@ const ConversationV4 = evolve(ConversationV3, (e) =>
 		.addMethod("answerNeedsYou", AnswerRequest, AnswerOutcomeV4),
 );
 
-export const ConversationV5 = evolve(ConversationV4, (e) =>
+const ConversationV5 = evolve(ConversationV4, (e) =>
 	e
 		.state("entries", entriesState)
 		.addState("images", imagesState)
@@ -263,6 +263,11 @@ export const ConversationV5 = evolve(ConversationV4, (e) =>
  *
  * `sayImage` says one image, with or without a note. It is never read as an owner command or as the answer to a Needs
  * you. A call whose result was lost is made again with the same `requestId`, also after Otto restarted.
+ *
+ * `dismissNeedsYou` closes the named items without an answer, as the owner's `/dismiss` line does, and resolves to what
+ * each came to, each ID once, in the order named; it is made again in the same way. `needsYouStatus` says where each named
+ * item stands, with the answer recorded for an answered one, in the order named, also when its lines are no longer in
+ * `entries`.
  */
 export const Conversation = evolve(ConversationV5, (e) =>
 	e

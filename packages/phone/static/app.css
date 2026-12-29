@@ -1023,6 +1023,11 @@ body[data-short] #answer-one {
 	line-height: 1.2;
 }
 
+/* "not confirmed" is under it too, and its longest word needs more room. */
+body[data-short] #answer-one.unconfirmed {
+	width: 5.25rem;
+}
+
 body[data-short] #answer-count {
 	display: block;
 }

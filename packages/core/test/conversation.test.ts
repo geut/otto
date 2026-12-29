@@ -3,6 +3,9 @@ import { existsSync, mkdtempSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+	arr,
+	bool,
+	bytes,
 	createHost,
 	evolve,
 	type Host,
@@ -11,6 +14,7 @@ import {
 	memoryLinkPair,
 	method,
 	obj,
+	oneOf,
 	opt,
 	type Reference,
 	remote,
@@ -23,19 +27,11 @@ import { createNodePiImages } from "@earendil-works/pi-durable/images/pi-images/
 import { localDaemon } from "@earendil-works/pi-env";
 import { afterEach, describe, expect, it } from "vitest";
 import {
-	AnswerRequest,
 	Conversation,
-	ConversationV5,
-	conversationMethods,
-	conversationState,
-	gatedCallsState,
 	NEEDS_YOU_HEADLINE,
-	needsYouAskedState,
-	needsYouState,
 	OttoHost,
 	type OttoPrincipal,
 	type RunningTool,
-	runningToolsState,
 } from "../src/conversation.ts";
 import type { FactoryReads } from "../src/factory.ts";
 import type { LaptopPort } from "../src/laptop.ts";
@@ -73,15 +69,22 @@ afterEach(async () => {
 	for (const close of cleanup.splice(0).reverse()) await close();
 });
 
-/** The Conversation's earlier versions as released, for clients built then. */
+/**
+ * The Conversation's earlier versions as released, for clients built then. Their schemas are written out here, never
+ * imported from the source: a change there to what a released version sends or takes must fail to bind these.
+ */
 const ConversationV1 = remote("otto.conversation", {
 	version: 1,
 	params: {},
 	hostAddress: () => OttoHost(),
-	state: conversationState,
+	state: {
+		entries: arr(obj({ id: str(), who: oneOf("owner", "otto"), text: str() })),
+		answering: bool(),
+		answer: str(),
+	},
 	// Version 1 as released, `ask` included (#20).
 	methods: {
-		...conversationMethods,
+		say: method(obj({ text: str({ min: 1 }), waitForAnswer: opt(bool()) })),
 		ask: method(
 			obj({ text: str({ min: 1 }) }),
 			union([
@@ -91,20 +94,61 @@ const ConversationV1 = remote("otto.conversation", {
 		),
 	},
 });
-const ConversationV2 = evolve(ConversationV1, (e) => e.addState("needsYou", needsYouState));
-const ConversationV3 = evolve(ConversationV2, (e) => e.addState("runningTools", runningToolsState));
+const ConversationV2 = evolve(ConversationV1, (e) =>
+	e.addState("needsYou", arr(obj({ id: str(), decision: str(), options: arr(str()), reasoning: str() }))),
+);
+const ConversationV3 = evolve(ConversationV2, (e) =>
+	e.addState("runningTools", arr(obj({ name: str(), output: str() }))),
+);
 const ConversationV4 = evolve(ConversationV3, (e) =>
 	e
-		.addState("gatedCalls", gatedCallsState)
-		.addState("needsYouAsked", needsYouAskedState)
+		.addState("gatedCalls", arr(obj({ needsYou: str(), tool: str(), args: str() })))
+		.addState("needsYouAsked", arr(obj({ needsYou: str(), at: int({ min: 0 }) })))
 		.addMethod(
 			"answerNeedsYou",
-			AnswerRequest,
+			obj({ needsYou: str({ min: 1 }), answer: str(), requestId: str({ min: 1 }) }),
 			union([
 				obj({ result: lit("answered"), option: opt(int()), text: str() }),
 				obj({ result: lit("already_answered") }),
 				obj({ result: lit("not_found") }),
 				obj({ result: lit("invalid") }),
+			]),
+		),
+);
+const ConversationV5 = evolve(ConversationV4, (e) =>
+	e
+		.state("entries", arr(obj({ id: str(), who: oneOf("owner", "otto"), text: str(), image: opt(bool()) })))
+		.addState(
+			"images",
+			arr(
+				obj({
+					line: str(),
+					requestId: str({ min: 1 }),
+					type: oneOf("image/png", "image/jpeg"),
+					width: int({ min: 1 }),
+					height: int({ min: 1 }),
+					bytes: int({ min: 1 }),
+					shrunk: bool(),
+				}),
+			),
+		)
+		.addMethod(
+			"sayImage",
+			obj({ image: bytes(), type: str(), note: opt(str()), requestId: str({ min: 1 }) }),
+			union([
+				obj({ result: lit("said") }),
+				obj({ result: lit("unsupported_type"), message: str() }),
+				obj({ result: lit("too_large"), message: str() }),
+				obj({ result: lit("unreadable"), message: str() }),
+				obj({ result: lit("model_cannot_see"), model: str(), message: str() }),
+			]),
+		)
+		.addMethod(
+			"readImage",
+			obj({ line: str() }),
+			union([
+				obj({ result: lit("image"), type: oneOf("image/png", "image/jpeg"), image: bytes() }),
+				obj({ result: lit("not_found") }),
 			]),
 		),
 );

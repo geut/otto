@@ -982,7 +982,20 @@ describe("a Needs you's controls in the phone app", () => {
 					await isFocused(kept);
 					expect(await all.count()).toBe(0);
 					await page.keyboard.press("Escape");
-					await page.getByRole("button", { name: "Answer a Needs you (0) · not confirmed" }).click();
+					const unconfirmed = page.getByRole("button", { name: "Answer a Needs you (0) · not confirmed" });
+					// Its longer label stays within it on a short, narrow screen too, also in a wider font, with room for the text.
+					await page.setViewportSize({ width: 320, height: 400 });
+					await page.waitForSelector("body[data-short]");
+					for (const letterSpacing of ["normal", "0.1em"]) {
+						const spills = await unconfirmed.evaluate((node, spacing) => {
+							node.style.letterSpacing = spacing;
+							return node.scrollWidth > node.clientWidth;
+						}, letterSpacing);
+						expect(spills, `letters ${letterSpacing}`).toBe(false);
+						expect((await page.getByLabel("Say to Otto").boundingBox())?.width).toBeGreaterThan(90);
+					}
+					await page.setViewportSize({ width: 360, height: 640 });
+					await unconfirmed.click();
 					expect(await all.count()).toBe(0);
 					await kept.click();
 					await says(page, /^Not confirmed: .* these 2 Needs you items\./);
@@ -1171,6 +1184,8 @@ describe("a Needs you's controls in the phone app", () => {
 
 		it("leaves room for the text on a short, narrow screen whatever the font, with every button named and in reach", async () => {
 			const page = await open();
+			// Has Playwright take the file picker over from now on: asked for only with a key press, it can come too late.
+			page.on("filechooser", () => {});
 			await page.setViewportSize({ width: 320, height: 400 });
 			const id = await raise("unsure PR 36");
 			try {
