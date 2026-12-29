@@ -160,7 +160,8 @@ describe("filing an issue", () => {
 		expect(await call("github_create_issue", args)).toContain("Created geut/otto#57");
 		expect(writes()).toHaveLength(1);
 		expect(await latest()).toMatchObject({ verdict: { kind: "owner_approved" }, outcome: { kind: "ran" } });
-		expect(await call("github_create_issue", args)).toContain("Let Otto run github_create_issue with ");
+		expect(await call("github_create_issue", args)).toContain("That let it through once, and it was used.");
+		expect(await otto.needsYou()).toEqual([]);
 		expect(writes()).toHaveLength(1);
 	});
 

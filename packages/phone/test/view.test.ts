@@ -49,6 +49,11 @@ describe("a line's parts", () => {
 		});
 	});
 
+	it("shows the characters in Otto's lines that would reorder their text, and other control characters", () => {
+		const text = `${HEADLINE}\nMerge \u202e7 RP\u2069\x1b[31m, 👩‍💻`;
+		expect(lineView({ id: "7", who: "otto", text }).body).toBe("Merge \\u202e7 RP\\u2069^[[31m, 👩‍💻");
+	});
+
 	it("keeps markup as text", () => {
 		const text = '<img src=x onerror="alert(1)"><script>alert(2)</script>';
 		expect(lineView({ id: "6", who: "otto", text }).body).toBe(text);

@@ -58,7 +58,7 @@ async function until<T>(read: () => T, check: (value: T) => boolean, ms = 10_000
 	}
 }
 
-/** An object deployed before the name: it serves the Conversation alone. */
+/** Simulate a deployment without the name facet: it serves the Conversation alone. */
 async function olderOtto() {
 	const said: string[] = [];
 	const facet = defineFacet<OttoPrincipal>((host) => {
@@ -72,6 +72,9 @@ async function olderOtto() {
 					answer: self.derive([at], () => ""),
 					needsYou: self.derive([at], () => []),
 					runningTools: self.derive([at], () => []),
+					gatedCalls: self.derive([at], () => []),
+					needsYouAsked: self.derive([at], () => []),
+					answerNeedsYou: async () => ({ result: "not_found" as const }),
 					say: async ({ text }) => {
 						said.push(text);
 						return null;

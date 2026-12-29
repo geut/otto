@@ -16,6 +16,9 @@ import { budgetNoticeOf, ownerCommandOf } from "./budget.ts";
 import { CharacterDoc, type CharacterValue } from "./character.ts";
 import { Character } from "./character-contract.ts";
 import {
+	type AnswerOutcome,
+	type AnswerRequest,
+	COMMAND_REPLY_ID_SUFFIX,
 	Conversation,
 	type NeedsYouOpen,
 	needsYouText,
@@ -26,7 +29,7 @@ import {
 import { Digest, type DigestValue, digestOf } from "./digest.ts";
 import { FactoryReach } from "./factory-reach.ts";
 import { DIGEST_RUN_ENTRY, heldJudgmentOf, isInputEntry, judgmentHeadlineOf, posted } from "./judgment.ts";
-import { NeedsYou, type NeedsYouValue, needsYouOf, openNeedsYou } from "./needs-you.ts";
+import { NeedsYou, type NeedsYouValue, needsYouOf, openAsked, openGatedCalls, openNeedsYou } from "./needs-you.ts";
 import type { SayOutcome } from "./protocol.ts";
 import { membershipDigest, PushDoc, type PushValue } from "./push.ts";
 import { Push } from "./push-contract.ts";
@@ -41,6 +44,8 @@ export type ServeOptions = {
 	readonly say: (text: string, waitForAnswer: boolean, context: Context) => Promise<void>;
 	/** Say a line to the root Conversation and resolve to how this submission ended (`Otto.ask`). */
 	readonly ask: (text: string) => Promise<SayOutcome>;
+	/** Answer one Needs you, once per request ID (`Otto.answerRequest`). */
+	readonly answerNeedsYou: (request: AnswerRequest) => Promise<AnswerOutcome>;
 	readonly onError: (error: HostError) => void;
 	/** Whether the factory can be reached, as the host last said: the `FactoryReach` contract's `reachable`. */
 	readonly reach: Reach;
@@ -170,7 +175,7 @@ function linesOf(entry: EntryRecord, provenance: Provenance, digest: Readonly<Di
 	if (command !== undefined) {
 		return [
 			{ id: String(entry.id), who: "owner", text: command.text },
-			{ id: `${entry.id}:reply`, who: "otto", text: command.reply },
+			{ id: `${entry.id}${COMMAND_REPLY_ID_SUFFIX}`, who: "otto", text: command.reply },
 			// The budget notice, when this line first saw the spend at or over the budget.
 			...(command.notice === undefined
 				? []
@@ -225,8 +230,11 @@ type Live = {
 const runningTools = (live: Live): RunningTool[] =>
 	(live.tools ?? []).filter((slot) => slot.status === "running").map(({ name, output = "" }) => ({ name, output }));
 
-/** Clients built before `needsYou` (version 1) or `runningTools` (2) still bind: an added member needs no mapping. */
-const ACCEPTS = { accepts: { 1: {}, 2: {} } } as const;
+/**
+ * Clients built before `needsYou` (version 1), `runningTools` (2) or `gatedCalls`, `needsYouAsked` and
+ * `answerNeedsYou` (3) still bind: an added member needs no mapping.
+ */
+const ACCEPTS = { accepts: { 1: {}, 2: {}, 3: {} } } as const;
 
 /** A Chord host at Otto's address serving its Conversation. The host takes Chord links with `accept`. */
 export async function serveConversation(options: ServeOptions, context: Context): Promise<Host<OttoPrincipal>> {
@@ -245,7 +253,8 @@ export async function serveConversation(options: ServeOptions, context: Context)
 				const view = self.follow<ConversationView>((observer, ctx) =>
 					harness.observeConversation(ROOT_CONVERSATION_ID, observer, ctx, { min: WINDOW }),
 				);
-				// The Needs you record, followed as it commits: its open items are the `needsYou` member.
+				// The Needs you record, followed as it commits: its open items are the `needsYou` member, the calls they would
+				// let through `gatedCalls`, and when they were asked `needsYouAsked`.
 				const record = self.follow<Readonly<NeedsYouValue>>((observer, ctx) =>
 					// Chord's observer records calls of any value; the document's are the record's.
 					harness.observeDoc(NeedsYou, observer as Observer<Readonly<NeedsYouValue>>, ctx),
@@ -283,6 +292,8 @@ export async function serveConversation(options: ServeOptions, context: Context)
 					),
 					answering: self.derive([view], ([v]) => live(v).run !== undefined),
 					needsYou: self.derive([record], ([r]) => openItems(r)),
+					gatedCalls: self.derive([record], ([r]) => openGatedCalls(r as NeedsYouValue)),
+					needsYouAsked: self.derive([record], ([r]) => openAsked(r as NeedsYouValue)),
 					// As pi-durable commits it, throttled: Chord sends only what each commit added or trimmed.
 					runningTools: self.derive([view], ([v]) => runningTools(live(v))),
 					// The answer being written carries the label too, from the reads its run made so far: until they are known
@@ -300,6 +311,7 @@ export async function serveConversation(options: ServeOptions, context: Context)
 						return null;
 					},
 					ask: ({ text }) => options.ask(text),
+					answerNeedsYou: (request) => options.answerNeedsYou(request),
 				};
 			},
 			ACCEPTS,

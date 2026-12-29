@@ -2,7 +2,8 @@
 // (`hard-limits.ts`), which nothing overrides; the owner's go-ahead on this exact call, which lets it through once; and a
 // Second opinion, on a model other than Otto's. When it agrees, the tool runs. When it disagrees, or can't be had, the
 // tool doesn't run and the call goes to the owner as a Needs you with both views. Each call leaves an audit record
-// (`audit.ts`). A tool is gated by being registered through the gate: `tools: [gate(writeTool)]`.
+// (`audit.ts`). A call the owner was already asked about isn't judged or asked about again: it waits on its Needs
+// you, and then goes by their answer. A tool is gated by being registered through the gate: `tools: [gate(writeTool)]`.
 import type { Context } from "@earendil-works/chord/context";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
@@ -41,7 +42,7 @@ import { runInput } from "./digest.ts";
 import type { FactoryReads } from "./factory.ts";
 import { brokenLimit, HARD_LIMITS, HardLimitBroken, NotStarted, type Touches } from "./hard-limits.ts";
 import type { ModelRef } from "./model.ts";
-import { NeedsYou, type NeedsYouValue, newNeedsYouId, raiseNeedsYou } from "./needs-you.ts";
+import { findNeedsYou, NeedsYou, type NeedsYouValue, newNeedsYouId, raiseNeedsYou, toldAnswer } from "./needs-you.ts";
 import { type BridgeRuns, Parked, type ParkedValue, releaseTask } from "./parked.ts";
 import { mapStrings } from "./remote.ts";
 
@@ -91,10 +92,11 @@ type Args<P extends object, D extends JsonValue, C extends JsonValue> = Paramete
 >[0];
 
 /**
- * The calls sent to the owner whose answer hasn't been used or seen yet: a digest of each, and its Needs you. `last` is
- * the tool task of the newest call sent.
+ * The calls sent to the owner: a digest of each, its Needs you, and whether its go-ahead was used. They are
+ * kept, as an answer stands for its call from then on. `last` is the tool task of the newest call that ended its run to wait
+ * on the owner.
  */
-type AskedValue = { calls: Array<{ call: string; needsYou: string }>; last?: string };
+type AskedValue = { calls: Array<{ call: string; needsYou: string; used?: boolean }>; last?: string };
 const Asked = defineDoc<AskedValue>({
 	kind: "otto.gate",
 	version: 1,
@@ -142,23 +144,35 @@ async function digestOf(tool: string, args: object): Promise<string> {
 	return Array.from(hash, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-/** Use up the owner's go-ahead on `call`, if there is one: its Needs you, and the audit record of the call sent. Calls answered otherwise are forgotten. */
-async function takeGoAhead(tx: Tx, call: string): Promise<{ needsYou: string; asked?: string } | undefined> {
+/** What the owner was already asked about a call, in the order it counts. */
+type Known =
+	/** They said go ahead, and it wasn't used yet. `asked` is the audit record of the call sent. */
+	| { kind: "approved"; needsYou: string; asked?: string }
+	/** Its Needs you is open. */
+	| { kind: "open"; needsYou: string }
+	/** They answered, and that stands: what they declined, or let through once, isn't asked again. */
+	| { kind: "answered"; needsYou: string; answer: { option?: number; text: string } };
+
+/** What the owner was already asked about `call`. A go-ahead is used up by it. */
+async function askedAbout(tx: Tx, call: string): Promise<Known | undefined> {
 	const asked = await tx.doc(Asked);
-	const { items } = (await tx.doc(NeedsYou)) as NeedsYouValue;
-	const answered = new Map(
-		items.flatMap((item) => (item.status === "answered" ? [[item.id, item.answer?.option]] : [])),
-	);
-	const approved = asked.calls.find((known) => known.call === call && answered.get(known.needsYou) === GO_AHEAD);
-	const kept = asked.calls.filter(
-		(known) =>
-			known.needsYou !== approved?.needsYou &&
-			(!answered.has(known.needsYou) || answered.get(known.needsYou) === GO_AHEAD),
-	);
-	const needsYou = approved?.needsYou;
-	const sent = items.find((item) => item.id === needsYou)?.audit;
-	if (kept.length !== asked.calls.length) asked.calls = kept.map((known) => ({ ...known }));
-	return needsYou === undefined ? undefined : { needsYou, ...(sent === undefined ? {} : { asked: sent }) };
+	const doc = (await tx.doc(NeedsYou)) as NeedsYouValue;
+	const known = asked.calls.flatMap((sent) => {
+		const needsYou = sent.call === call ? findNeedsYou(doc, sent.needsYou) : undefined;
+		return needsYou === undefined ? [] : [{ sent, ...needsYou }];
+	});
+	const approved = known.find(({ sent, open, answer }) => !open && answer?.option === GO_AHEAD && sent.used !== true);
+	if (approved !== undefined) {
+		approved.sent.used = true;
+		const { needsYou } = approved.sent;
+		const audit = doc.items.find((item) => item.id === needsYou)?.audit;
+		return { kind: "approved", needsYou, ...(audit === undefined ? {} : { asked: audit }) };
+	}
+	const open = known.find((sent) => sent.open);
+	if (open !== undefined) return { kind: "open", needsYou: open.item.id };
+	const last = known.findLast(({ answer }) => answer !== undefined);
+	if (last?.answer === undefined) return undefined;
+	return { kind: "answered", needsYou: last.item.id, answer: last.answer };
 }
 
 const Opinion = compile(obj({ verdict: union([lit("agree"), lit("disagree")]), reasoning: str() }, { open: true }));
@@ -242,6 +256,8 @@ function sentInRound(asked: AskedValue | undefined, live: Pick<LiveState, "tools
 	return (live?.tools ?? []).some(({ taskId }) => taskId !== undefined && String(taskId) === asked?.last);
 }
 
+type AlreadyAsked = Extract<AuditVerdict, { kind: "already_asked" }>;
+
 /** The answer to the model of a call that didn't run. */
 function notRun(text: string, audit: string, gateNeedsYou?: string) {
 	const details: JsonObject = { audit, ...(gateNeedsYou === undefined ? {} : { gateNeedsYou }) };
@@ -260,6 +276,25 @@ function sentToOwner(tool: string, verdict: AuditVerdict, audit: string, needsYo
 	);
 }
 
+/** The answer to the model of a call the owner was already asked about. */
+function alreadyAsked(tool: string, { needsYou, answer }: AlreadyAsked, audit: string) {
+	if (answer === undefined) {
+		return notRun(
+			`${tool} didn't run: this same call still waits on the owner, as Needs you ${needsYou}, so they weren't asked ` +
+				"again. This run ends here. Don't do it another way. If they answer go ahead, make this same call again with " +
+				"exactly the same arguments (why may differ), and it runs.",
+			audit,
+			needsYou,
+		);
+	}
+	return notRun(
+		`${tool} didn't run: the owner already answered Needs you ${needsYou} about this same call: ${toldAnswer(answer)}. ` +
+			(answer.option === GO_AHEAD ? "That let it through once, and it was used. " : "") +
+			"They weren't asked again. Don't make this call again, and don't do it another way: tell them where it stands.",
+		audit,
+	);
+}
+
 /**
  * What ends a run whose call the gate sent to the owner. It goes by what the gate committed, not by the call's own
  * result: a process that stopped in between never runs a `write`, `edit` or `bash` again, and only says it was
@@ -274,6 +309,7 @@ const gateExtension = (release: ReturnType<typeof releaseTask>) =>
 				afterTool: async (call, result, api, context) => {
 					if (result.isError !== true) return undefined;
 					const record = await auditRecord(api, auditId(api.taskId), context);
+					if (record?.verdict.kind === "already_asked") return alreadyAsked(call.name, record.verdict, record.id);
 					if (record?.outcome.kind !== "needs_you") return undefined;
 					return sentToOwner(call.name, record.verdict, record.id, record.outcome.id);
 				},
@@ -393,13 +429,32 @@ export function createGate({ secondOpinion, project, factory, runs, mayAsk, scru
 			);
 		}
 		const call = await digestOf(tool.name, args);
-		const approved = await api.commit(async (tx) => {
-			const goAhead = await takeGoAhead(tx, call);
-			if (goAhead === undefined) return undefined;
-			if (goAhead.asked !== undefined) await noteOnAsked(tx, goAhead.asked, { ranAs: id });
-			return record(tx, { verdict: { kind: "owner_approved", ...goAhead }, outcome: { kind: "running" } });
-		}, context);
-		if (approved !== undefined) return approved;
+		/** The run ends here: no parked call beside this one keeps it going, also when the process stops now. */
+		const endRun = async (tx: Tx) => {
+			(await tx.doc(Asked)).last = String(api.taskId);
+			const { requests } = (await tx.doc(Parked)) as ParkedValue;
+			const requestIds = requests.map(({ requestId }) => requestId);
+			if (requestIds.length === 0) return;
+			await tx.createTask(
+				release,
+				{ requestIds, reason: RUN_ENDED },
+				{ ownership: { kind: "conversation" }, conversationId: api.conversationId, background: true },
+			);
+		};
+		/** Decide by what the owner was already asked about this call; undefined when that is nothing. */
+		const byOwner = async (tx: Tx) => {
+			const known = await askedAbout(tx, call);
+			if (known === undefined) return undefined;
+			const { kind, ...said } = known;
+			if (kind !== "approved") {
+				if (kind === "open") await endRun(tx);
+				return record(tx, { verdict: { kind: "already_asked", ...said }, outcome: { kind: "not_run" } });
+			}
+			if (known.asked !== undefined) await noteOnAsked(tx, known.asked, { ranAs: id });
+			return record(tx, { verdict: { kind: "owner_approved", ...said }, outcome: { kind: "running" } });
+		};
+		const decided = await api.commit(byOwner, context);
+		if (decided !== undefined) return decided;
 
 		const { verdict: said, usage } = await ask(tool, args, why, api, context);
 		// Its reasoning, or a provider's error, is as much the model's text as a call is.
@@ -414,8 +469,11 @@ export function createGate({ secondOpinion, project, factory, runs, mayAsk, scru
 					: undefined;
 		const needsYou = newNeedsYouId();
 		return api.commit(async (tx) => {
-			// First: it admits, which comes before the commit's other writes.
-			if (view !== undefined) {
+			// The same call beside this one may have gone to the owner while this one was judged: then they decide about both,
+			// also when this one was agreed with.
+			const meanwhile = await byOwner(tx);
+			// It admits, which comes before the commit's own table writes.
+			if (view !== undefined && meanwhile === undefined) {
 				await raiseNeedsYou(tx, conversation, {
 					id: needsYou,
 					decision: `Let Otto run ${tool.name} with ${cut(JSON.stringify(args), DECISION_ARGS_LIMIT)}?`,
@@ -425,19 +483,8 @@ export function createGate({ secondOpinion, project, factory, runs, mayAsk, scru
 					audit: id,
 					call: { option: GO_AHEAD, tool: tool.name, args: JSON.stringify(args) },
 				});
-				const asked = await tx.doc(Asked);
-				asked.calls.push({ call, needsYou });
-				asked.last = String(api.taskId);
-				// The run ends here: no parked call beside this one keeps it going, also when the process stops now.
-				const { requests } = (await tx.doc(Parked)) as ParkedValue;
-				const requestIds = requests.map(({ requestId }) => requestId);
-				if (requestIds.length > 0) {
-					await tx.createTask(
-						release,
-						{ requestIds, reason: RUN_ENDED },
-						{ ownership: { kind: "conversation" }, conversationId: api.conversationId, background: true },
-					);
-				}
+				(await tx.doc(Asked)).calls.push({ call, needsYou });
+				await endRun(tx);
 			}
 			// A direct model call isn't counted by the Harness: its tokens go in the Conversation's usage here.
 			if (usage !== undefined && secondOpinion !== undefined) {
@@ -446,6 +493,7 @@ export function createGate({ secondOpinion, project, factory, runs, mayAsk, scru
 				if (models[name] === undefined) models[name] = addCounts({}, usage) as unknown as Usage;
 				else addCounts(models[name] as unknown as Record<string, unknown>, usage);
 			}
+			if (meanwhile !== undefined) return meanwhile;
 			return record(tx, {
 				verdict,
 				outcome: view === undefined ? { kind: "running" } : { kind: "needs_you", id: needsYou },
@@ -474,6 +522,7 @@ export function createGate({ secondOpinion, project, factory, runs, mayAsk, scru
 				const plain = tool as unknown as ToolRegistration;
 				const { verdict, outcome } = await decide(plain, own as object, why, touches?.(own), api as Api, context);
 				if (verdict.kind === "refused") return notRun(`${tool.name} was refused by a hard limit: ${verdict.limit}`, id);
+				if (verdict.kind === "already_asked") return alreadyAsked(tool.name, verdict, id);
 				if (outcome.kind === "needs_you") return sentToOwner(tool.name, verdict, id, outcome.id);
 				const ended = (outcome: AuditRecord["outcome"]) =>
 					// On a stopped call too, whose own context is aborted.
