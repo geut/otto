@@ -1,15 +1,17 @@
 // The phone app's page: Otto's Conversation, the answer Otto is writing, the output of the tools it runs, and a
-// composer. Every text said by or to Otto, or written by a tool, goes into the page as text (`textContent`), never as HTML.
+// composer. Every text said by or to Otto, or written by a tool, goes into the page as text (`textContent`), never as
+// HTML; a link Otto writes is an `<a>` made here, its label text too.
 import { type WebSocketLike, webSocketLink } from "@earendil-works/chord";
 import { needsYouUrl } from "@otto/core/conversation";
 import { BANNER_TICK_MS, factoryText } from "./banner.ts";
 import { chordUrl, PhoneLink, type PhoneState, SayFailure } from "./client.ts";
 import { deepLinkAction, deepLinkOf, deepLinkText, withoutDeepLink } from "./deeplink.ts";
-import { fitBodies } from "./fit.ts";
+import { fitBodies, keepSource } from "./fit.ts";
 import { linkInForeground, reachText } from "./foreground.ts";
+import { drawnParts } from "./links.ts";
 import { isIos, type NotificationState, notificationState, notificationText } from "./notify.ts";
 import { checkSession, START_URL } from "./session.ts";
-import { type LineView, lineView, Outbox, type Said, toolViews } from "./view.ts";
+import { bodyParts, type LineView, lineView, Outbox, type Said, toolViews } from "./view.ts";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const heading = document.querySelector("h1") as HTMLElement;
@@ -40,15 +42,35 @@ const element = <K extends keyof HTMLElementTagNameMap>(tag: K, className: strin
 
 const YOU = "You";
 
-/** `name` is Otto's: the label of its lines. */
-function lineNode(line: LineView, name: string): HTMLLIElement {
+/** Draw a line with Otto's current `name`; `writing` means it is still streaming. */
+function lineNode(line: LineView, name: string, writing = false): HTMLLIElement {
 	const item = element("li", `line ${line.who}`);
 	item.dataset.id = line.id;
 	if (line.id === marked) mark(item);
 	item.append(element("span", "who", line.who === "owner" ? YOU : name));
 	for (const head of line.heads) item.append(element("p", head.kind, head.text));
-	if (line.body !== "") item.append(element("p", "text", line.body));
+	if (line.body !== "") item.append(bodyNode(line, writing));
 	return item;
+}
+
+/** A line's body: text as written, and Otto's links as their labels, each opening outside the app. */
+function bodyNode(line: LineView, writing: boolean): HTMLParagraphElement {
+	const body = element("p", "text");
+	const parts = drawnParts(bodyParts(line, writing));
+	for (const [i, { text, url, plain }] of parts.entries()) {
+		if (url === undefined) {
+			// Before a link or a plain mark, in an element of its own: `fitBodies` may have to keep room after it.
+			body.append(plain || i < parts.length - 1 ? element("span", plain ? "plain" : "piece", text) : text);
+			continue;
+		}
+		const link = element("a", "link", text);
+		link.href = url;
+		link.target = "_blank";
+		link.rel = "noopener noreferrer";
+		body.append(link);
+	}
+	keepSource(body, line.body);
+	return body;
 }
 
 const FAILED = {
@@ -224,13 +246,16 @@ function render(state: PhoneState = phone.state): void {
 		if (old === null) drawn.push(node);
 		nodes.push(node);
 	}
-	log.replaceChildren(...nodes);
+	// Only when a line changed: taking a line out and back, as Otto's answer grows, would lose a tap or the focus on its link.
+	if (nodes.length !== log.children.length || nodes.some((node, i) => node !== log.children[i])) {
+		log.replaceChildren(...nodes);
+	}
 	for (const node of drawn) fitBodies(ottoBodies(node));
 	rendered = next;
 
 	const writing = state.answering && state.answer !== "";
 	answer.replaceChildren(
-		...(writing ? [lineNode(lineView({ id: "answer", who: "otto", text: state.answer }), state.name)] : []),
+		...(writing ? [lineNode(lineView({ id: "answer", who: "otto", text: state.answer }), state.name, true)] : []),
 	);
 	answer.hidden = !state.answering;
 	answer.setAttribute("aria-busy", String(state.answering));

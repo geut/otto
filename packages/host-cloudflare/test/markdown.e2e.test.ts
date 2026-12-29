@@ -1,13 +1,15 @@
 // Otto's lines in the Geist Markdown font, end to end in a real browser at phone widths: `wrangler dev` serves the built
 // app, a fake model streams Otto's answers word by word, and the real `otto link` runs a tool. What is drawn is compared
 // as pixels: with a rule changed (the font's swaps off, say) and without. The text, what is copied and the accessibility
-// tree must stay the source text. Runs in Chromium, and in WebKit (the iPhone's engine) where Playwright has it
+// tree must stay the source text, but for links, which show as their labels. Runs in Chromium, and in WebKit (the iPhone's engine) where Playwright has it
 // installed: they break lines differently, and only pixels tell where WebKit draws them.
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { type WebSocketLike, webSocketLink } from "@earendil-works/chord";
 import { type Browser, chromium, type Page, webkit } from "playwright";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFailed } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFailed, vi } from "vitest";
+import { PhoneLink } from "../../phone/src/client.ts";
 import { type FakeModels, startFakeAnthropic, startFakeOpenAI } from "./fake-models.ts";
 import { cli, config, freePort, start, wranglerBin } from "./processes.ts";
 
@@ -30,11 +32,44 @@ const WIDE = [
 	"Then **a long bold passage that has to wrap over more than one line** and `some --inline code --that-wraps too` end.",
 	"- one item, with `packages/host-cloudflare/test/phone.e2e.test.ts` in it",
 	"1. a numbered one",
-	"[a link](https://example.com/a/very/long/path/that/keeps/going/and/going?with=query)",
 	"### See https://example.com/a/very/long/path/that/keeps/going/and/going?with=query",
 	"| a | b |",
 	"Emoji 🚀👩‍💻 **日本語の太字** العربية Привет **мир**",
 ].join("\n");
+const ISSUE = "https://github.com/geut/otto/issues";
+/** A short status update, as Otto writes one, with links. */
+const STATUS = [
+	"**Two tickets need you.**",
+	`- [#56 — Phone approvals](${ISSUE}/56): ready to merge`,
+	`- **[#57 — Digest](${ISSUE}/57)**: blocked on *your* answer`,
+	`- [ ] **Next:** [#58 — Font](${ISSUE}/58) - \`QA\` runs`,
+].join("\n");
+const LONG_LABEL = "#58 — Draw Otto's messages on the phone in the Geist Markdown font, whatever wraps";
+/** Links whose labels wrap, alone, in a heading and among wide marks, or have no place to break. */
+const WIDE_LINKS = [
+	`- **a bold passage** then [\`packages/host-cloudflare/test/phone.e2e.test.ts\`](${ISSUE}/60) and \`some --inline code\``,
+	`## A heading with [#59 — a label that has to wrap on a phone](${ISSUE}/59) and more after it`,
+	`[${"unbroken".repeat(12)}](${ISSUE}/61?with=${"a-long-query-".repeat(10)})`,
+	`[${LONG_LABEL}](${ISSUE}/58)`,
+].join("\n");
+/** What isn't a link, a row each. The fence is last: it turns the font's swaps off. */
+const NOT_LINKS = [
+	"[script](javascript:alert(1)) [data](data:text/html,x) [mail](mailto:a@example.com) [relative](/issues/56)",
+	`<a href="${ISSUE}/56">html</a> <img src=x onerror=alert(1)> <b>bold</b>`,
+	`[label] [](${ISSUE}/1) ![alt](${ISSUE}/2) \\[escaped](${ISSUE}/3) [titled](${ISSUE}/4 "title")`,
+	`code \`[label](${ISSUE}/5)\` and ${ISSUE}/6`,
+	`[docs](${ISSUE}/7 "See [issue](${ISSUE}/8)")`,
+	`[unfinished](${ISSUE}/9`,
+	`![See [issue](${ISSUE}/12)](${ISSUE}/13)`,
+	`> Use \`one\n> [issue](${ISSUE}/14)\` here`,
+	`<pre>\n[label](${ISSUE}/10)\n</pre>`,
+	"",
+	"~~~md\n~~~`",
+	`[label](${ISSUE}/11)`,
+	"~~~",
+].join("\n");
+/** `source` as the page shows it, its links (only complete ones, in these tests) as their labels. */
+const shown = (source: string) => source.replace(/\[([^[\]\n]*)\]\(https:[^)\s]*\)/g, "$1");
 /**
  * What the font would misread: code fences, their backticks and what is inside taken for marks, and backticks within a
  * line that aren't a pair around code, some of them hidden.
@@ -162,11 +197,18 @@ describe("Otto's lines in the Markdown font", () => {
 			const box = () =>
 				page.evaluate(
 					([body, row]) => {
-						const node = document.querySelector(body)?.firstChild as Text;
-						const at = node.data.indexOf(row);
+						const root = document.querySelector(body) as HTMLElement;
+						const at = root.textContent.indexOf(row);
 						const range = document.createRange();
-						range.setStart(node, at);
-						range.setEnd(node, at + row.length);
+						// The row may go over several nodes: the body's texts and its links' labels.
+						const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+						for (let from = 0; walker.nextNode(); ) {
+							const node = walker.currentNode as Text;
+							const to = from + node.length;
+							if (at >= from && at < to) range.setStart(node, at - from);
+							if (at + row.length > from && at + row.length <= to) range.setEnd(node, at + row.length - from);
+							from = to;
+						}
 						const { x, y, height } = range.getBoundingClientRect();
 						// Not the edges: the next row may still be growing.
 						return { x, y: y + 2, height: height - 4, width: window.innerWidth - x };
@@ -297,8 +339,10 @@ describe("Otto's lines in the Markdown font", () => {
 
 		test("draws nothing past a line's box at phone widths, whatever wraps: said, turned or opened again", async () => {
 			const { page } = await open({ width: 360 });
-			const text = `${WIDE}\n${name}`;
-			await answered(page, text);
+			const text = shown(`${WIDE}\n${WIDE_LINKS}\n${name}`);
+			model.script({ text: `${WIDE}\n${WIDE_LINKS}\n${name}` });
+			await say(page, "go on");
+			await completed(page, text);
 			for (const width of [360, 390, 700, 360]) {
 				await page.setViewportSize({ width, height: 6_000 });
 				await expectInside(page, width, `${width}px`);
@@ -361,6 +405,178 @@ describe("Otto's lines in the Markdown font", () => {
 				}
 			}
 			await page.close();
+		});
+
+		/** The text of the Conversation's last line as Otto keeps it, read over Chord. */
+		const stored = async () => {
+			const link = new PhoneLink({
+				dial: () => webSocketLink(new WebSocket(`${origin.replace("http", "ws")}/chord`) as unknown as WebSocketLike),
+				onChange: () => {},
+			});
+			link.link();
+			try {
+				await link.start();
+				await vi.waitFor(() => expect(link.state.entries.length).toBeGreaterThan(0), 10_000);
+				return link.state.entries.at(-1)?.text;
+			} finally {
+				await link.close();
+			}
+		};
+
+		test("shows a link as its label once it is whole, and opens it outside the app", async () => {
+			const { page } = await open();
+			await page.context().route("https://github.com/**", (route) => route.fulfill({ body: "an issue" }));
+			const source = `${STATUS}\nThat is all, ${name}`;
+			// Each state the streaming answer is drawn in.
+			await page.evaluate(() => {
+				const seen: { text: string; links: string[] }[] = [];
+				Object.assign(window, { seen });
+				new MutationObserver(() => {
+					const body = document.querySelector("#answer .text");
+					if (body === null) return;
+					seen.push({
+						text: body.textContent,
+						links: [...body.querySelectorAll("a")].map((link) => `${link.textContent} ${link.href}`),
+					});
+				}).observe(document.querySelector("#answer") as Element, { childList: true, subtree: true });
+			});
+			model.script({ text: source });
+			await say(page, "what is open?");
+			const body = await completed(page, shown(source));
+			const seen = await page.evaluate(() => (window as unknown as { seen: { text: string; links: string[] }[] }).seen);
+			const all = [`#56 — Phone approvals ${ISSUE}/56`, `#57 — Digest ${ISSUE}/57`, `#58 — Font ${ISSUE}/58`];
+			expect(seen.filter(({ text, links }) => text.endsWith("[#56 — Phone ") && links.length === 0)).not.toEqual([]);
+			expect(seen.filter(({ text, links }) => text.endsWith("[#57 — ") && links.join() === all[0])).not.toEqual([]);
+			for (const { text, links } of seen) {
+				expect(links).toEqual(all.slice(0, links.length));
+				expect(text).not.toContain("https://");
+			}
+			expect(seen.at(-1)?.links).toEqual(all);
+
+			expect(await body.getByRole("link").count()).toBe(3);
+			for (const [label, url] of [
+				["#56 — Phone approvals", `${ISSUE}/56`],
+				["#57 — Digest", `${ISSUE}/57`],
+			] as const) {
+				const link = body.getByRole("link", { name: label, exact: true });
+				expect(await link.getAttribute("rel")).toBe("noopener noreferrer");
+				const [opened] = await Promise.all([page.context().waitForEvent("page"), link.click()]);
+				await opened.waitForURL(url);
+				expect(await opened.evaluate(() => window.opener)).toBeNull();
+				await opened.close();
+				expect(page.url()).toBe(`${origin}/`);
+			}
+			expect(await body.textContent()).toBe(shown(source));
+			expect(await stored()).toBe(source);
+
+			// A slow tap on it still opens it while another answer grows below.
+			model.script({ text: `${"and on ".repeat(20)}after ${name}` });
+			await say(page, "go on");
+			await page.locator("#answer .text", { hasText: "and on" }).waitFor();
+			await body.evaluate((node) => node.setAttribute("data-test", "links"));
+			const box = await page.locator("[data-test=links] a").first().boundingBox();
+			if (box === null) throw new Error("no link");
+			await page.mouse.move(box.x + 5, box.y + box.height / 2);
+			await page.mouse.down();
+			const before = await page.locator("#answer .text").textContent();
+			await page.waitForFunction((before) => document.querySelector("#answer .text")?.textContent !== before, before);
+			const [opened] = await Promise.all([page.context().waitForEvent("page"), page.mouse.up()]);
+			await opened.waitForURL(`${ISSUE}/56`);
+			await page.close();
+		});
+
+		test("shows the links after an image's opening once the answer is said, not while it may still be one", async () => {
+			const { page } = await open();
+			const start = `It starts with ![. See [#56](${ISSUE}/56) `;
+			const text = `${start}${"and on ".repeat(15)}in ${name}`;
+			model.script({ text });
+			await say(page, "how do I write an image?");
+			await page.waitForFunction(
+				(start) => document.querySelector("#answer .text")?.textContent?.startsWith(start),
+				`${start}and`,
+			);
+			expect(await page.locator("#answer .text a").count()).toBe(0);
+			const body = await completed(page, shown(text));
+			expect(await body.getByRole("link", { name: "#56", exact: true }).getAttribute("href")).toBe(`${ISSUE}/56`);
+			await page.close();
+		});
+
+		test("leaves as text what isn't a whole web link, and links in all but the bodies of Otto's lines", async () => {
+			const { page } = await open();
+			const source = `[a link](${ISSUE}/56)`;
+			const body = await answered(page, `${NOT_LINKS}\n${name}`);
+			expect(await body.evaluate((node) => [...node.childNodes].map((child) => child.nodeName))).toEqual(["#text"]);
+			// Heads, an owner's line and a running tool's output.
+			const headline = `[Ticket geut/otto#8 failed (${source})]`;
+			model.script({ text: `${headline}\n${source} ${name}` });
+			await say(page, source);
+			await completed(page, `a link ${name}`);
+			expect(await page.locator("#log .headline").last().innerHTML()).toBe(headline);
+			expect(await page.locator("#log .line.owner .text").last().innerHTML()).toBe(source);
+			model.script(
+				{ tool: "bash", args: { command: `echo '${source}'; sleep 4`, why: "The owner asked." } },
+				{ text: `Ran in ${name}.` },
+			);
+			secondOpinion.script({ text: '{"verdict": "agree", "reasoning": "It was asked for."}' });
+			await say(page, "run it");
+			await page.locator(".tool .output", { hasText: source }).waitFor({ timeout: 30_000 });
+			expect(await page.locator(".tool a").count()).toBe(0);
+			await completed(page, `Ran in ${name}.`);
+			// A Needs you, which quotes the models.
+			model.script(
+				{ tool: "bash", args: { command: `echo '${source}'`, why: `See ${source}.` } },
+				{ text: `Asked in ${name}.` },
+			);
+			secondOpinion.script({ text: JSON.stringify({ verdict: "disagree", reasoning: `Not with ${source}.` }) });
+			await say(page, "run it again");
+			const needsYou = page.locator("#log .line.otto > .text", { hasText: "[Needs you " }).last();
+			await needsYou.waitFor({ timeout: 30_000 });
+			expect(await needsYou.textContent()).toContain(source);
+			expect(await needsYou.locator("a").count()).toBe(0);
+			await page.close();
+		});
+
+		/** Checks that none of the last line's text is drawn over its links: they look the same with that text hidden. */
+		const expectClearLinks = async (page: Page, when: string) => {
+			for (const link of await page.locator(`${LAST} a`).all()) {
+				const clip = await link.evaluate((node) => {
+					const { x, y, width, height } = node.getClientRects()[0] as DOMRect;
+					// Not the edges, where a rounded pixel of the text beside or above may show.
+					return { x: x + 1, y: y + 3, width: width - 2, height: height - 6 };
+				});
+				const asIs = await page.screenshot({ clip });
+				const style = await page.evaluateHandle((last) => {
+					const sheet = document.styleSheets[0] as CSSStyleSheet;
+					sheet.insertRule(`${last} { visibility: hidden }`, sheet.cssRules.length);
+					sheet.insertRule(`${last} a { visibility: visible }`, sheet.cssRules.length);
+					return sheet;
+				}, LAST);
+				const alone = await page.screenshot({ clip });
+				await style.evaluate((sheet) => {
+					for (let i = 0; i < 2; i++) sheet.deleteRule(sheet.cssRules.length - 1);
+				});
+				expect(alone.equals(asIs), `${when}: ${await link.textContent()}`).toBe(true);
+			}
+		};
+
+		test("keeps links inside the line at phone widths, with nothing drawn over them", async () => {
+			for (const colorScheme of ["dark", "light"] as const) {
+				const { page } = await open({ width: 360, colorScheme });
+				// The label first: with the swaps off, other rows may wrap anew and move what is below them.
+				const source = `[${LONG_LABEL}](${ISSUE}/58)\n${STATUS}\n${WIDE_LINKS}\n${colorScheme} ${name}`;
+				model.script({ text: source });
+				await say(page, "how is it going?");
+				await completed(page, shown(source));
+				for (const width of [360, 390]) {
+					await page.setViewportSize({ width, height: 6_000 });
+					await expectInside(page, width, `${colorScheme} ${width}px`);
+					await expectClearLinks(page, `${colorScheme} ${width}px`);
+				}
+				// The marks around links are still drawn; a label's own characters aren't taken for marks.
+				expect(await changes(page, LAST, "**Two tickets need you.**", SWAPS_OFF)).toBe(true);
+				expect(await changes(page, LAST, LONG_LABEL, SWAPS_OFF)).toBe(false);
+				await page.close();
+			}
 		});
 
 		test("leaves everything but the bodies of Otto's lines in its own font", async () => {
