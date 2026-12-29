@@ -71,9 +71,11 @@ const DIAL_TEXTS: Readonly<Record<Dial, BandTexts>> = {
 		"Initiative: low. Do what you are asked, and suggest something more only when it is important.",
 		"Initiative: moderate. Keep your natural readiness to suggest or act: neither hold back nor push further.",
 		"Initiative: high. Look ahead: raise what the owner should know, and take small, easily undone next steps " +
-			"without being asked. Say what you did.",
+			"without being asked. Say what you did. Recommend a factory reply, retry or start the owner didn't ask for: don't " +
+			"take it.",
 		"Initiative: very high. Act on your own: when you are confident of a useful next step, take it without being " +
-			"asked, and say what you did. Ask only when you are unsure.",
+			"asked, and say what you did. Ask only when you are unsure. Recommend a factory reply, retry or start the owner " +
+			"didn't ask for: don't take it.",
 	],
 };
 
@@ -87,10 +89,12 @@ const UNPROMPTED_TEXTS: BandTexts = [
 		"read more with your factory tools.",
 	"Tell the owner: say in a sentence or two what happened, and suggest what the owner could do next. You may read more " +
 		"with your factory tools.",
-	"Look into it with your tools first. You may take a small, easily undone step on your own; recommend anything " +
-		"bigger to the owner instead. Say in a few sentences what happened, what you did, and what you recommend.",
-	"Handle it on your own: look into it with your tools and, when you are confident of the right next step, take it " +
-		"instead of suggesting it. Ask the owner only when you are unsure. Say in a few sentences what happened and what " +
+	"Look into it with your tools first. You may take a small, easily undone step outside the factory on your own; " +
+		"recommend anything bigger to the owner instead, and any factory reply, retry or start: that is theirs to decide. " +
+		"Say in a few sentences what happened, what you did, and what you recommend.",
+	"Look into it with your tools and, when you are confident of the right next step outside the factory, take it instead " +
+		"of suggesting it. Recommend any factory reply, retry or start to the owner, and never take it on your own: that is " +
+		"theirs to decide. Ask the owner only when you are unsure. Say in a few sentences what happened and what " +
 		"you did.",
 ];
 

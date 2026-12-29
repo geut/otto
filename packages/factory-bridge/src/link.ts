@@ -1,6 +1,7 @@
 import {
 	encode,
 	envFrame,
+	type FactoryView,
 	type JudgmentEvent,
 	messageOutcome,
 	newSayId,
@@ -12,7 +13,6 @@ import {
 	type RunResult,
 	type SayId,
 	type SayOutcome,
-	type StatusData,
 } from "@otto/core/protocol";
 import { Agent } from "undici";
 import { websocketScheme } from "./config.ts";
@@ -262,13 +262,18 @@ export class Link {
 	}
 
 	/**
-	 * Send the factory's status for Otto's Snapshot, if Otto is linked now. Whether it went: offline, it is dropped (the
-	 * next routine event sends a newer one).
+	 * Send a Factory view for Otto's Snapshot, if Otto is linked now. Whether it went: offline, it is dropped (the next
+	 * welcome brings a newer one).
 	 */
-	statusUpdate(data: StatusData): boolean {
+	view(view: FactoryView): boolean {
 		if (this.#status !== "online") return false;
-		this.#send({ type: "status", data });
+		this.#send({ type: "view", view });
 		return true;
+	}
+
+	/** Tell Otto that a try at a Factory view gave none, if it is linked: its next welcome brings another try. */
+	viewFailed(): void {
+		if (this.#status === "online") this.#send({ type: "view_failed" });
 	}
 
 	/**
@@ -281,9 +286,36 @@ export class Link {
 		if (this.#status === "online") this.#send({ type: "factory_reach", reachable });
 	}
 
-	#sendJudgment({ revision, ticket, kind, data, readAt }: JudgmentEvent): void {
-		// Only the event's fields: whatever else the queue keeps with it (its identity) stays on the bridge.
-		this.#send({ type: "judgment", revision, ticket, kind, data, readAt });
+	#sendJudgment({
+		revision,
+		ticket,
+		kind,
+		identity,
+		data,
+		readAt,
+		answeredAt,
+		confirmation,
+		issue,
+		pullRequest,
+	}: JudgmentEvent): void {
+		// Only the event's fields: whatever else the queue keeps with it stays on the bridge.
+		const links = {
+			...(issue === undefined ? {} : { issue }),
+			...(pullRequest === undefined ? {} : { pullRequest }),
+		};
+		const answered = answeredAt === undefined ? {} : { answeredAt };
+		this.#send({
+			type: "judgment",
+			revision,
+			ticket,
+			kind,
+			identity,
+			data,
+			readAt,
+			...answered,
+			...links,
+			...(confirmation === undefined ? {} : { confirmation }),
+		});
 	}
 
 	#connect(): void {

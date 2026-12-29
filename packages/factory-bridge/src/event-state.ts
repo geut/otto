@@ -1,39 +1,33 @@
 // What the event follower keeps on disk, apart from the journal and `credentials.json`: the last revision of the
-// factory's event stream it handled, the judgment events not yet delivered, and the judgments it has already made.
+// factory's event stream it handled, the judgment events not yet delivered, the judgments it has already made, and the
+// latest time it gave Otto.
 import { createHash } from "node:crypto";
 import { closeSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { arr, compile, int, nullable, obj, oneOf, type Static, str } from "@earendil-works/pi-schema";
-import { JUDGMENT_KINDS, type JudgmentKind, TicketData } from "@otto/core/protocol";
+import { arr, compile, int, nullable, obj, opt, type Static } from "@earendil-works/pi-schema";
+import { Fingerprint, JUDGMENT_KINDS, JudgmentEvent, type JudgmentKind } from "@otto/core/protocol";
 
 export { JUDGMENT_KINDS, type JudgmentKind };
 
 /**
- * A judgment's identity as kept on disk: a SHA-256 of it, in hex. The identity is built from what the factory answered
- * (an attention item's ID), which could hold anything, so only its fingerprint is written.
+ * A judgment's identity as kept on disk and told to Otto: a SHA-256 of it, in hex. The identity is built from what the
+ * factory answered (an attention item's ID), which could hold anything, so only its fingerprint is written or sent.
  */
-const Fingerprint = str({ pattern: "^[0-9a-f]{64}$" });
-const fingerprint = (identity: string) => createHash("sha256").update(identity).digest("hex");
+export const fingerprint = (identity: string) => createHash("sha256").update(identity).digest("hex");
 
 /**
  * A judgment event waiting to be delivered: the event's revision, its ticket and kind, the ticket as refetched and when,
- * and the fingerprint of its identity, so a later event on the same state finds it while it waits.
+ * the ticket's links, and the fingerprint of its identity, so a later event on the same state finds it while it waits.
  */
-const PendingJudgment = obj({
-	identity: Fingerprint,
-	revision: int({ minimum: 0 }),
-	ticket: str({ minLength: 1 }),
-	kind: oneOf(JUDGMENT_KINDS),
-	data: TicketData,
-	readAt: int({ minimum: 0 }),
-});
-export type PendingJudgment = Static<typeof PendingJudgment>;
+export type PendingJudgment = JudgmentEvent;
 
 const EventsSchema = obj({
 	revision: nullable(int({ minimum: 0 })),
-	judgments: arr(PendingJudgment),
+	judgments: arr(JudgmentEvent),
 	seen: arr(Fingerprint),
+	/** The latest time on a view or judgment event of the bridge's ({@link EventState.stampedAt}). */
+	stampedAt: opt(int({ minimum: 0 })),
 });
 const EventsFile = compile(EventsSchema);
 
@@ -66,6 +60,7 @@ export class EventState {
 	#revision: number | undefined;
 	#judgments: PendingJudgment[];
 	#seen: string[];
+	#stampedAt: number;
 
 	constructor(file: string, options: { maxSeen?: number } = {}) {
 		this.#file = file;
@@ -76,6 +71,7 @@ export class EventState {
 			this.#revision = read.revision ?? undefined;
 			this.#judgments = read.judgments;
 			this.#seen = read.seen;
+			this.#stampedAt = read.stampedAt ?? 0;
 		} catch (error) {
 			EventState.#release(this.#lock);
 			throw error;
@@ -153,6 +149,19 @@ export class EventState {
 		return this.#revision;
 	}
 
+	/**
+	 * The latest time on a view or judgment event made here, 0 before the first. Otto orders them by these times, so the
+	 * next ones must be later, a restart with the clock set back in between included.
+	 */
+	get stampedAt(): number {
+		return this.#stampedAt;
+	}
+
+	/** A view read at `at` is about to go to Otto. */
+	stamped(at: number): void {
+		if (at > this.#stampedAt) this.#commit(this.#revision, this.#judgments, this.#seen, at);
+	}
+
 	/** The judgment events waiting, oldest first. */
 	pending(): PendingJudgment[] {
 		return [...this.#judgments];
@@ -170,23 +179,28 @@ export class EventState {
 	}
 
 	/**
-	 * The revision handled as a judgment event: kept as pending, unless a judgment with the same identity was made
-	 * already (a sibling event, a replay). Whether it was kept.
+	 * Save a new judgment or confirmation. Keep the first judgment and only the latest pending confirmation per
+	 * identity, so bursts on a blocker cannot grow its queue. The stream cursor rejects replays.
 	 */
-	judged(identity: string, judgment: Omit<PendingJudgment, "identity">): boolean {
-		if (this.hasSeen(identity)) {
-			this.handled(judgment.revision);
-			return false;
-		}
+	judged(identity: string, judgment: Omit<PendingJudgment, "identity" | "confirmation">): PendingJudgment | undefined {
+		if (judgment.revision <= (this.#revision ?? -1)) return undefined;
 		const print = fingerprint(identity);
-		const seen = [...this.#seen, print].slice(-this.#maxSeen);
-		this.#commit(judgment.revision, [...this.#judgments, { identity: print, ...judgment }], seen);
-		return true;
+		if (this.#judgments.some((item) => item.identity === print && item.revision >= judgment.revision)) {
+			this.handled(judgment.revision);
+			return undefined;
+		}
+		const confirmation = this.hasSeen(identity);
+		const pending: PendingJudgment = { identity: print, ...judgment, ...(confirmation ? { confirmation: true } : {}) };
+		const queue = this.#judgments.filter((item) => !(item.identity === print && item.confirmation));
+		const seen = [...this.#seen.filter((item) => item !== print), print].slice(-this.#maxSeen);
+		const stampedAt = Math.max(this.#stampedAt, judgment.readAt, judgment.answeredAt ?? 0);
+		this.#commit(judgment.revision, [...queue, pending], seen, stampedAt);
+		return pending;
 	}
 
 	/**
 	 * Otto acknowledged the judgment event at `revision`: it is delivered, and no longer kept. Its identity stays among
-	 * those seen, so a later event on the same state doesn't make it again. Whether one was waiting.
+	 * those seen, so a later event on the same state confirms it instead of opening it again. Whether one was waiting.
 	 */
 	delivered(revision: number): boolean {
 		const judgments = this.#judgments.filter((judgment) => judgment.revision !== revision);
@@ -198,14 +212,20 @@ export class EventState {
 	}
 
 	/** Write the new state, then keep it. Throws an {@link EventStateError}, which names no path, and keeps the old. */
-	#commit(revision: number, judgments: PendingJudgment[], seen: string[]): void {
+	#commit(
+		revision: number | undefined,
+		judgments: PendingJudgment[],
+		seen: string[],
+		stampedAt = this.#stampedAt,
+	): void {
 		if (this.#closed)
 			throw new EventStateError(`The bridge's event state (${NAME}) was given up; nothing more is written.`);
 		try {
 			// Write a new file and rename it over the old one, so a crash never leaves half a state.
 			mkdirSync(dirname(this.#file), { recursive: true, mode: 0o700 });
 			const temporary = `${this.#file}.${process.pid}.tmp`;
-			writeFileSync(temporary, `${JSON.stringify({ revision, judgments, seen }, null, 2)}\n`, { mode: 0o600 });
+			const value = { revision: revision ?? null, judgments, seen, stampedAt };
+			writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
 			renameSync(temporary, this.#file);
 		} catch (error) {
 			throw new EventStateError(`The bridge's event state (${NAME}) can't be written: ${codeOf(error)}`);
@@ -213,6 +233,7 @@ export class EventState {
 		this.#revision = revision;
 		this.#judgments = judgments;
 		this.#seen = seen;
+		this.#stampedAt = stampedAt;
 	}
 }
 

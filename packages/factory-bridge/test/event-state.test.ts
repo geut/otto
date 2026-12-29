@@ -58,15 +58,31 @@ describe("the event state file", () => {
 		expect(state.pending()).toEqual([]);
 	});
 
+	it("keeps the latest time given to Otto across restarts, before any revision too", () => {
+		const path = file();
+		const state = open(path);
+		expect(state.stampedAt).toBe(0);
+		state.stamped(50);
+		state.stamped(40);
+		const again = reopen(path);
+		expect([again.stampedAt, again.revision]).toEqual([50, undefined]);
+		again.judged("a", { ...judgment(4), readAt: 60, answeredAt: 70 });
+		again.handled(5);
+		expect(reopen(path).stampedAt).toBe(70);
+	});
+
 	it("keeps the revision, the pending judgments and the seen identities across restarts, owner-only", () => {
 		const path = file();
 		const state = open(path);
 		state.handled(3);
-		expect(state.judged("a", judgment(4))).toBe(true);
-		expect(state.judged("a", judgment(5))).toBe(false);
+		expect(state.judged("a", judgment(4))?.confirmation).toBeUndefined();
+		expect(state.judged("a", judgment(5))?.confirmation).toBe(true);
 		const again = reopen(path);
 		expect(again.revision).toBe(5);
-		expect(again.pending()).toEqual([expect.objectContaining(judgment(4))]);
+		expect(again.pending()).toEqual([
+			expect.objectContaining(judgment(4)),
+			expect.objectContaining({ ...judgment(5), confirmation: true }),
+		]);
 		expect(again.hasSeen("a")).toBe(true);
 		expect(statSync(path).mode & 0o777).toBe(0o600);
 		// Written by rename: no temporary file is left beside it, only the (empty-of-secrets) lock file, owner-only.
@@ -79,12 +95,12 @@ describe("the event state file", () => {
 		const path = file();
 		const secret = "fct_otto-test-token-0123456789abcdef";
 		const state = open(path);
-		expect(state.judged(`geut-otto-8-3e8e6d10 question attention:${secret}`, judgment(1))).toBe(true);
+		expect(state.judged(`geut-otto-8-3e8e6d10 question attention:${secret}`, judgment(1))).toBeDefined();
 		expect(readFileSync(path, "utf8")).not.toContain(secret);
 		const again = reopen(path);
-		expect(again.judged(`geut-otto-8-3e8e6d10 question attention:${secret}`, judgment(2))).toBe(false);
+		expect(again.judged(`geut-otto-8-3e8e6d10 question attention:${secret}`, judgment(2))?.confirmation).toBe(true);
 		expect(again.revision).toBe(2);
-		expect(revisions(again)).toEqual([1]);
+		expect(revisions(again)).toEqual([1, 2]);
 	});
 
 	it("keeps only the latest identities", () => {
@@ -96,7 +112,7 @@ describe("the event state file", () => {
 		expect(JSON.parse(readFileSync(path, "utf8")).seen).toHaveLength(2);
 	});
 
-	it("never enqueues a judgment again while it waits, even once its identity left the latest", () => {
+	it("keeps an original judgment and coalesces only its pending confirmations", () => {
 		const path = file();
 		const state = open(path, { maxSeen: 2 });
 		state.judged("a", judgment(1));
@@ -104,14 +120,15 @@ describe("the event state file", () => {
 		state.judged("c", judgment(3));
 		// "a" is no longer among the latest two identities, but its judgment still waits.
 		expect(JSON.parse(readFileSync(path, "utf8")).seen).not.toContain(state.pending()[0]?.identity);
-		expect(state.judged("a", judgment(4))).toBe(false);
+		expect(state.judged("a", judgment(4))?.confirmation).toBe(true);
 		const again = reopen(path, { maxSeen: 2 });
-		expect(again.judged("a", judgment(5))).toBe(false);
-		expect(revisions(again)).toEqual([1, 2, 3]);
+		expect(again.judged("a", judgment(5))?.confirmation).toBe(true);
+		expect(again.judged("a", judgment(5))).toBeUndefined();
+		expect(revisions(again)).toEqual([1, 2, 3, 5]);
 		expect(again.revision).toBe(5);
 	});
 
-	it("forgets a judgment Otto acknowledged, and never makes it again", () => {
+	it("drops an acknowledged judgment but still sends a later confirmation", () => {
 		const path = file();
 		const state = open(path, { maxSeen: 1 });
 		state.judged("a", judgment(1));
@@ -123,8 +140,17 @@ describe("the event state file", () => {
 		const again = reopen(path, { maxSeen: 1 });
 		expect(revisions(again)).toEqual([2]);
 		// Its identity is the latest seen, so a later event on the same state finds it.
-		expect(again.judged("a", judgment(3))).toBe(false);
-		expect(revisions(again)).toEqual([2]);
+		expect(again.judged("a", judgment(3))?.confirmation).toBe(true);
+		expect(revisions(again)).toEqual([2, 3]);
+	});
+
+	it("loads the pending judgments an earlier bridge kept, each with the fingerprint Otto now gets", () => {
+		const path = file();
+		const identity = "a".repeat(64);
+		reopen(path).handled(1);
+		for (const state of opened.splice(0)) state.close();
+		writeFileSync(path, JSON.stringify({ revision: 7, judgments: [{ identity, ...judgment(7) }], seen: [identity] }));
+		expect(open(path).pending()).toEqual([{ identity, ...judgment(7) }]);
 	});
 
 	it("refuses a damaged file, naming no path", () => {

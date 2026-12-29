@@ -609,7 +609,7 @@ describe("the phone's word from Otto on the factory", () => {
 		await until(() => phone.state.factory !== undefined);
 		expect(phone.state.factory).toEqual({ reachable: false, snapshotAt: null });
 		const before = Date.now();
-		await otto.refreshStatus({ tickets: [], more: false, agents: [] });
+		await otto.refreshView({ readAt: Date.now(), tickets: [], agents: [] });
 		await until(() => phone.state.factory?.snapshotAt != null);
 		expect(phone.state.factory?.snapshotAt).toBeGreaterThanOrEqual(before);
 		expect(phone.state.factory?.reachable).toBe(false);

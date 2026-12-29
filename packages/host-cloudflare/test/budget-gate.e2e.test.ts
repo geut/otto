@@ -27,6 +27,7 @@ const FAILED = "geut-otto-5-12345678";
 const LIMIT = "geut-otto-6-87654321";
 
 const HELD = "Held for today's budget: Otto didn't look into it. Ask about it if you want it looked into.";
+const ISSUE = "[Open the issue](https://github.com/geut/otto/issues/9)";
 const NOTICE =
 	/^Otto reached today's budget: [\d,]+ tokens spent of 1 token \(\d{4}-\d{2}-\d{2}, UTC\)\. Unprompted work, such as looking into judgment events, is paused until 00:00 UTC\. Your messages are still answered\.$/;
 
@@ -145,7 +146,9 @@ describe("Past the daily budget, Otto does nothing unprompted, still answers the
 		factory.emit("runtime_terminal", QUESTION);
 		const post =
 			'otto: [Ticket geut/otto#8 an agent asks a question: "USD or tokens?".]\n' +
-			"Suggestion: look into geut/otto#8 (question) and answer it.";
+			"Suggestion: look into geut/otto#8 (question) and answer it.\n" +
+			// At this initiative, no next step.
+			ISSUE;
 		await until(() => lines().includes(post), "Otto's post");
 		const { message, sections } = (await debug()).lastModelRequest;
 		expect(message).toMatch(/^A judgment event from the factory on ticket geut\/otto#8: question\./);
@@ -169,7 +172,7 @@ describe("Past the daily budget, Otto does nothing unprompted, still answers the
 
 		setTicket(factory, FAILED, { status: "failed" });
 		const revision = factory.emit("worktree_failed", FAILED);
-		const held = `otto: [Ticket geut/otto#8 failed (status failed): "The agent asked a question.".]\n${HELD}`;
+		const held = `otto: [Ticket geut/otto#8 failed (status failed): "The agent asked a question.".]\n${HELD}\n${ISSUE}`;
 		await until(() => lines().includes(held), "the held event");
 		await acknowledged();
 		// Acknowledged once, and not sent again.
@@ -206,7 +209,7 @@ describe("Past the daily budget, Otto does nothing unprompted, still answers the
 		expect(await otto("say", "after the restart")).toMatch(/^heard "after the restart" \(line \d+\)\n$/);
 		setTicket(factory, LIMIT, { status: "paused", attention: [attentionItem("l1", "policy_limit")] });
 		factory.emit("stop", LIMIT);
-		const held = `otto: [Ticket geut/otto#8 reached a limit: "policy_limit l1?".]\n${HELD}`;
+		const held = `otto: [Ticket geut/otto#8 reached a limit: "policy_limit l1?".]\n${HELD}\nNext step: decide in the factory whether it may go past the limit.\n${ISSUE}`;
 		await until(() => lines().includes(held), "the second held event");
 		await acknowledged();
 		await sleep(1_000);
@@ -214,7 +217,7 @@ describe("Past the daily budget, Otto does nothing unprompted, still answers the
 		const seen = lines();
 		// The notice says what it should, and comes before the first held event.
 		expect(seen.findIndex((line) => NOTICE.test(line.replace(/^otto: /, "")))).toBeLessThan(
-			seen.findIndex((line) => line.endsWith(HELD)),
+			seen.findIndex((line) => line.includes(HELD)),
 		);
 	});
 });

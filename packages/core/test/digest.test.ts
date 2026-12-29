@@ -39,6 +39,7 @@ import {
 	SECOND_OPINION_MODEL,
 	testSubscriber,
 } from "../src/testing.ts";
+import { viewOf } from "./views.ts";
 
 const context = BACKGROUND_CONTEXT;
 const cleanup: Array<() => Promise<void>> = [];
@@ -119,6 +120,7 @@ const judgment = (revision: number, n: number, question: string): JudgmentEvent 
 	revision,
 	ticket: `geut-otto-${n}-0badc0de`,
 	kind: "question",
+	identity: revision.toString(16).padStart(64, "0"),
 	data: details(n, "waiting_for_user", question),
 	readAt: Date.now(),
 });
@@ -607,7 +609,7 @@ describe("the Digest when it is due", () => {
 			more: false,
 			agents: [],
 		};
-		await otto.refreshStatus(status);
+		await otto.refreshView(viewOf(status));
 		clock.now = TUESDAY_NINE;
 		await otto.digestIfDue();
 		const [text = ""] = await posted(1);

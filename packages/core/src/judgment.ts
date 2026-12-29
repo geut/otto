@@ -4,7 +4,7 @@ import type { EntryRecord } from "@earendil-works/pi-durable";
 import { ticketText } from "./factory.ts";
 import { IMAGE_ENTRY } from "./image.ts";
 import { NEEDS_YOU_RESUME_ENTRY } from "./needs-you.ts";
-import type { JudgmentEvent, JudgmentKind, TicketData } from "./protocol.ts";
+import type { JudgmentEvent, JudgmentKind, TicketBrief, TicketData } from "./protocol.ts";
 
 /** The entry kind a judgment event is placed as: an input the model answers, and no owner line. */
 export const JUDGMENT_ENTRY = "otto.judgment";
@@ -15,28 +15,46 @@ export const judgmentRequestId = (revision: number) => `judgment:${revision}`;
 /** Factory text, quoted on one line: a reader sees where it starts and ends, whatever it says. */
 const quoted = (text: string) => JSON.stringify(text);
 
-const open = (data: TicketData, kind: string) =>
-	data.attention.find((item) => item.kind === kind && item.status === "open")?.question;
+/** The most of a question or a reason a headline quotes. */
+const WHY_LIMIT = 500;
+const clipped = (text: string) => (text.length > WHY_LIMIT ? `${text.slice(0, WHY_LIMIT)}…` : text);
+
+/** The attention item that asks for each kind of judgment; a failure is told by the ticket's status alone. */
+const ASKED_BY: Readonly<Record<JudgmentKind, string | undefined>> = {
+	question: "agent_question",
+	limit: "policy_limit",
+	handoff: "manual_approval",
+	failure: undefined,
+};
+
+/** The question of the open attention item that asks for this kind of judgment, if one does. */
+export const openQuestion = (kind: JudgmentKind, data: TicketData) =>
+	data.attention.find((item) => item.kind === ASKED_BY[kind] && item.status === "open")?.question;
+
+type Stopped = Pick<TicketBrief, "status" | "statusReason">;
 
 /** What happened, in words, with the open question or the status reason. */
-function happened(kind: JudgmentKind, data: TicketData): string {
-	const reason = data.ticket.statusReason ?? undefined;
-	const why = (text: string | undefined) => (text === undefined ? "" : `: ${quoted(text)}`);
+export function happened(kind: JudgmentKind, ticket: Stopped, question: string | undefined): string {
+	const text = question ?? ticket.statusReason ?? undefined;
+	const why = text === undefined ? "" : `: ${quoted(clipped(text))}`;
 	switch (kind) {
 		case "question":
-			return `an agent asks a question${why(open(data, "agent_question") ?? reason)}`;
+			return `an agent asks a question${why}`;
 		case "limit":
-			return `reached a limit${why(open(data, "policy_limit") ?? reason)}`;
+			return `reached a limit${why}`;
 		case "handoff":
-			return `is ready for handoff${why(open(data, "manual_approval") ?? reason)}`;
+			return `is ready for handoff${why}`;
 		case "failure":
-			return `failed (status ${data.ticket.status})${why(reason)}`;
+			return `failed (status ${ticket.status})${why}`;
 		default: {
 			const _exhaustive: never = kind;
 			return _exhaustive;
 		}
 	}
 }
+
+const happenedIn = ({ kind, data }: Pick<JudgmentEvent, "kind" | "data">) =>
+	happened(kind, data.ticket, openQuestion(kind, data));
 
 /** The ticket by its `owner/repo#n` ref, else its key. */
 const ticketName = (event: Pick<JudgmentEvent, "ticket" | "data">) => event.data.ticket.displayRef ?? event.ticket;
@@ -46,8 +64,16 @@ const ticketName = (event: Pick<JudgmentEvent, "ticket" | "data">) => event.data
  * is admitted.
  */
 export function judgmentHeadline(event: Pick<JudgmentEvent, "ticket" | "kind" | "data">): string {
-	return `[Ticket ${ticketName(event)} ${happened(event.kind, event.data)}.]`;
+	return headlineFor(ticketName(event), event.kind, event.data.ticket, openQuestion(event.kind, event.data));
 }
+
+/** The same line, from what a judgment event or a Factory view says of the ticket. */
+export const headlineFor = (name: string, kind: JudgmentKind, ticket: Stopped, question: string | undefined) =>
+	`[Ticket ${name} ${happened(kind, ticket, question)}.]`;
+
+/** What happened, from a headline that {@link headlineFor} made for `name`. */
+export const happenedOf = ({ name, headline }: { readonly name: string; readonly headline: string }) =>
+	headline.slice(`[Ticket ${name} `.length, -".]".length);
 
 /**
  * What the model is told: the event, and the ticket as quoted factory data. How far to go about it is in the `character`
@@ -56,15 +82,31 @@ export function judgmentHeadline(event: Pick<JudgmentEvent, "ticket" | "kind" | 
 export function judgmentPrompt(event: JudgmentEvent): string {
 	return [
 		`A judgment event from the factory on ticket ${ticketName(event)}: ${event.kind}.`,
-		`What happened: the ticket ${happened(event.kind, event.data)}.`,
+		`What happened: the ticket ${happenedIn(event)}.`,
 		ticketText(event.data),
 		"The owner hasn't asked anything: do what your current instructions say for a judgment event. Otto's post already " +
 			"starts with the ticket and what happened, so don't repeat it as a heading.",
 	].join("\n");
 }
 
-/** The data a judgment entry keeps: the event's identity, and the post's headline. */
-export type JudgmentEntryData = { revision: number; ticket: string; kind: JudgmentKind; headline: string };
+/**
+ * The data a judgment entry keeps: the event's identity, the post's headline, and what ends the post (the next step and
+ * the link, see `awareness.ts`; none in an entry kept before there was one).
+ */
+export type JudgmentEntryData = {
+	revision: number;
+	ticket: string;
+	kind: JudgmentKind;
+	headline: string;
+	footer?: string;
+};
+
+/** What ends the post of a judgment entry, held or not; undefined for any other entry, or with nothing to add. */
+export function judgmentFooterOf(entry: EntryRecord): string | undefined {
+	if (entry.kind !== JUDGMENT_ENTRY && entry.kind !== HELD_JUDGMENT_ENTRY) return undefined;
+	const footer = (entry.data as { footer?: unknown } | undefined)?.footer;
+	return typeof footer === "string" && footer !== "" ? footer : undefined;
+}
 
 /** The headline of a judgment entry, or undefined for any other entry. */
 export function judgmentHeadlineOf(entry: EntryRecord): string | undefined {
@@ -82,11 +124,11 @@ export const HELD_JUDGMENT_ENTRY = "otto.judgment-held";
 /** The note under a held judgment event's headline. */
 export const HELD_NOTE = "Held for today's budget: Otto didn't look into it. Ask about it if you want it looked into.";
 
-/** Otto's line for a held judgment entry: its headline and the note; undefined for any other entry. */
+/** Otto's line for a held judgment entry: its headline, the note, and its next step and link; undefined for any other entry. */
 export function heldJudgmentOf(entry: EntryRecord): string | undefined {
 	if (entry.kind !== HELD_JUDGMENT_ENTRY) return undefined;
 	const headline = (entry.data as { headline?: unknown } | undefined)?.headline;
-	return typeof headline === "string" ? posted(headline, HELD_NOTE) : undefined;
+	return typeof headline === "string" ? posted(headline, HELD_NOTE, judgmentFooterOf(entry)) : undefined;
 }
 
 /**
@@ -103,6 +145,6 @@ export const isInputEntry = (entry: EntryRecord) =>
 	entry.kind === DIGEST_RUN_ENTRY ||
 	entry.kind === NEEDS_YOU_RESUME_ENTRY;
 
-/** Otto's post as the owner sees it: the headline first, then what the model wrote (already labelled). */
-export const posted = (headline: string | undefined, text: string) =>
-	headline === undefined ? text : `${headline}\n${text}`;
+/** Otto's post as the owner sees it: the headline first, then what the model wrote (already labelled), then the footer. */
+export const posted = (headline: string | undefined, text: string | undefined, footer?: string) =>
+	[headline, text, footer].filter((part) => part !== undefined).join("\n");

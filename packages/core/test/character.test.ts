@@ -44,6 +44,7 @@ const question = (revision: number): JudgmentEvent => ({
 	revision,
 	ticket: KEY,
 	kind: "question",
+	identity: revision.toString(16).padStart(64, "0"),
 	data: {
 		ticket: {
 			key: KEY,
@@ -103,6 +104,14 @@ describe("a Dial's bands", () => {
 			return values[0];
 		});
 		expect(new Set(texts).size).toBe(5);
+	});
+
+	it.each([60, 79, 80, 100])("tell Otto at initiative %i to recommend a factory action, not to take it", (value) => {
+		expect(unpromptedText(value)).toMatch(/recommend [^.]*any factory reply, retry or start/i);
+		expect(unpromptedText(value)).toContain("theirs to decide");
+		// What it may do on its own is outside the factory.
+		expect(unpromptedText(value)).toMatch(/step outside the factory/);
+		expect(dialText("initiative", value)).toMatch(/Recommend a factory reply, retry or start [^.]*: don't take it\./);
 	});
 });
 

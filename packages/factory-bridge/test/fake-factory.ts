@@ -59,6 +59,11 @@ export type FakeFactory = {
 	 * updated first, `limit` at a time (at most `pageSize`), with a cursor to the next page.
 	 */
 	listTickets(tickets: ReadonlyArray<{ readonly updatedAt: string }>, pageSize?: number): void;
+	/**
+	 * The factory's open tickets from now on, on `GET /v1/tickets?status=open`, `limit` at a time (at most `pageSize`)
+	 * with a cursor to the next page. A ticket served by {@link setTicket} is best listed with the same fields.
+	 */
+	listOpen(tickets: ReadonlyArray<{ readonly updatedAt: string }>, pageSize?: number): void;
 	/** Answer `path` as the factory would again (for `/v1/events`, its stream). */
 	unset(path: string): void;
 	/**
@@ -346,16 +351,25 @@ export async function startFakeFactory(
 		tickets: [],
 		pageSize: 200,
 	};
+	/** The open tickets a test listed; until then, a `status=open` page of any size is the canned one. */
+	let listedOpen: typeof listed | undefined;
+	const pageOf = ({ tickets, pageSize }: typeof listed, query: URLSearchParams): CannedAnswer => {
+		const start = Number(query.get("cursor") ?? 0);
+		const end = start + Math.min(Number(query.get("limit") ?? 50), pageSize);
+		const sorted = tickets.toSorted((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+		return { body: { items: sorted.slice(start, end), nextCursor: end < sorted.length ? `${end}` : null } };
+	};
 	/** The answer to a GET whose exact path has none: the tickets list, and the stats summary for any window. */
 	const answerByRoute = (path: string): CannedAnswer | undefined => {
 		const { pathname, searchParams: query } = new URL(path, "http://factory.test");
 		if (pathname === "/v1/stats/summary") return answers.get(pathname);
 		if (pathname !== "/v1/tickets") return undefined;
-		if (query.get("status") !== "all" || query.has("ref")) return { body: { items: [], nextCursor: null } };
-		const start = Number(query.get("cursor") ?? 0);
-		const end = start + Math.min(Number(query.get("limit") ?? 50), listed.pageSize);
-		const sorted = listed.tickets.toSorted((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
-		return { body: { items: sorted.slice(start, end), nextCursor: end < sorted.length ? `${end}` : null } };
+		if (query.has("ref")) return { body: { items: [], nextCursor: null } };
+		if (query.get("status") === "open") {
+			return listedOpen === undefined ? answers.get("/v1/tickets?status=open") : pageOf(listedOpen, query);
+		}
+		if (query.get("status") !== "all") return { body: { items: [], nextCursor: null } };
+		return pageOf(listed, query);
 	};
 	const answers = new Map(Object.entries(options.answers ?? defaultAnswers()));
 	const requests: FactoryRequest[] = [];
@@ -458,6 +472,10 @@ export async function startFakeFactory(
 		listTickets: (tickets, pageSize = 200) => {
 			listed = { tickets, pageSize };
 		},
+		listOpen: (tickets, pageSize = 200) => {
+			listedOpen = { tickets, pageSize };
+			answers.delete("/v1/tickets?status=open");
+		},
 		unset: (path) => void answers.delete(path),
 		hold: (path) => {
 			const waiting: Array<() => void> = [];
@@ -516,12 +534,18 @@ export function setTicketUnreachable(factory: Pick<FakeFactory, "set">, key: str
 
 /**
  * Serve a ticket by key, as the factory does, in the given state: its detail (status, attention, `updatedAt`) and no
- * runs. The event follower refetches it to judge an event.
+ * runs; `fields` go over the rest. The event follower refetches it to judge an event.
  */
 export function setTicket(
 	factory: Pick<FakeFactory, "set">,
 	key: string,
-	state: { status: string; attention?: unknown[]; updatedAt?: string; title?: string },
+	state: {
+		status: string;
+		attention?: unknown[];
+		updatedAt?: string;
+		title?: string;
+		fields?: Record<string, unknown>;
+	},
 ): void {
 	factory.set(`/v1/tickets/${key}`, {
 		body: {
@@ -537,6 +561,7 @@ export function setTicket(
 			source: null,
 			tasks: [],
 			usage: null,
+			...state.fields,
 		},
 	});
 	factory.set(`/v1/tickets/${key}/runs?limit=200`, { body: { items: [], nextCursor: null } });

@@ -1,10 +1,10 @@
 // The gate every write tool of Otto's goes through (see the ticket's adr.md, #12). In order: the hard limits
 // (`hard-limits.ts`), which nothing overrides; the owner's go-ahead on this exact call, which lets it through once; and a
 // Second opinion, on a model other than Otto's. When it agrees, the tool runs. When it disagrees, or can't be had, the
-// tool doesn't run and the call goes to the owner as a Needs you with both views. Each call leaves an audit record
-// (`audit.ts`). A call the owner was already asked about isn't judged or asked about again: it waits on its Needs
-// you, and then goes by their answer, or by their dismissing it, which never lets it through. A tool is gated by being
-// registered through the gate: `tools: [gate(writeTool)]`.
+// tool doesn't run and the call goes to the owner as a Needs you with both views. Factory actions in judgment or image
+// runs require the owner's go-ahead, without a Second opinion. Each call leaves an audit record (`audit.ts`). A prior
+// answer to an unprompted call may be reconsidered on an owner's new text request; a dismissal still stands. A tool
+// is gated by being registered through the gate: `tools: [gate(writeTool)]`.
 import type { Context } from "@earendil-works/chord/context";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
@@ -42,9 +42,19 @@ import {
 import { runInput } from "./digest.ts";
 import type { FactoryReads } from "./factory.ts";
 import { brokenLimit, HARD_LIMITS, HardLimitBroken, NotStarted, type Touches } from "./hard-limits.ts";
+import { IMAGE_ENTRY } from "./image.ts";
 import type { ModelRef } from "./model.ts";
-import { findNeedsYou, NeedsYou, type NeedsYouValue, newNeedsYouId, raiseNeedsYou, toldAnswer } from "./needs-you.ts";
+import {
+	findNeedsYou,
+	NEEDS_YOU_RESUME_ENTRY,
+	NeedsYou,
+	type NeedsYouValue,
+	newNeedsYouId,
+	raiseNeedsYou,
+	toldAnswer,
+} from "./needs-you.ts";
 import { type BridgeRuns, Parked, type ParkedValue, releaseTask } from "./parked.ts";
+import { RUN_ACTIONS } from "./protocol.ts";
 import { mapStrings } from "./remote.ts";
 
 export type GateOptions = {
@@ -93,11 +103,13 @@ type Args<P extends object, D extends JsonValue, C extends JsonValue> = Paramete
 >[0];
 
 /**
- * The calls sent to the owner: a digest of each, its Needs you, and whether its go-ahead was used. They are
- * kept, as an answer or a dismissal stands for its call from then on. `last` is the tool task of the newest call that
- * ended its run to wait on the owner.
+ * The calls sent to the owner: a digest of each, its Needs you, whether its go-ahead was used, and whether it needed
+ * owner approval without Second opinion. `last` is the tool task of the newest call that ended its run to wait on the owner.
  */
-type AskedValue = { calls: Array<{ call: string; needsYou: string; used?: boolean }>; last?: string };
+type AskedValue = {
+	calls: Array<{ call: string; needsYou: string; used?: boolean; unprompted?: boolean }>;
+	last?: string;
+};
 const Asked = defineDoc<AskedValue>({
 	kind: "otto.gate",
 	version: 1,
@@ -105,6 +117,17 @@ const Asked = defineDoc<AskedValue>({
 	initial: () => ({ calls: [] }),
 	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 20,
 });
+
+/** The tools that change the factory: what the bridge may run, but for a laptop command. */
+const FACTORY_ACTIONS: ReadonlySet<string> = new Set(RUN_ACTIONS.filter((action) => action !== "command"));
+
+/** Whose run is under way: one that answers the owner's line, one their answer to a Needs you resumed, or neither. */
+const runOf = async (tx: Tx, conversation: ConversationId): Promise<"line" | "image" | "resumed" | "unprompted"> => {
+	const kind = (await runInput(tx, conversation))?.kind;
+	if (kind === "pi.user") return "line";
+	if (kind === IMAGE_ENTRY) return "image";
+	return kind === NEEDS_YOU_RESUME_ENTRY ? "resumed" : "unprompted";
+};
 
 /** Why the calls beside one sent to the owner don't go on. */
 const RUN_ENDED = "Another call of the same turn was sent to the owner, which ended the run.";
@@ -156,8 +179,11 @@ type Known =
 	/** They dismissed it without an answer, and that stands too. */
 	| { kind: "dismissed"; needsYou: string; dismissed: true };
 
-/** What the owner was already asked about `call`. A go-ahead is used up by it, unless `use` is false. */
-async function askedAbout(tx: Tx, call: string, use = true): Promise<Known | undefined> {
+/**
+ * What the owner was already asked about this call. A go-ahead is consumed unless `use` is false. An owner's text
+ * request may reconsider an answer to an unprompted call, but not a dismissal.
+ */
+async function askedAbout(tx: Tx, call: string, ownersLine: boolean, use = true): Promise<Known | undefined> {
 	const asked = await tx.doc(Asked);
 	const doc = (await tx.doc(NeedsYou)) as NeedsYouValue;
 	const known = asked.calls.flatMap((sent) => {
@@ -173,7 +199,9 @@ async function askedAbout(tx: Tx, call: string, use = true): Promise<Known | und
 	}
 	const open = known.find((sent) => sent.open);
 	if (open !== undefined) return { kind: "open", needsYou: open.item.id };
-	const last = known.findLast(({ answer, dismissed }) => answer !== undefined || dismissed);
+	const last = known.findLast(
+		({ sent, answer, dismissed }) => dismissed || (answer !== undefined && !(ownersLine && sent.unprompted)),
+	);
 	if (last?.dismissed) return { kind: "dismissed", needsYou: last.item.id, dismissed: true };
 	if (last?.answer === undefined) return undefined;
 	return { kind: "answered", needsYou: last.item.id, answer: last.answer };
@@ -270,7 +298,12 @@ function notRun(text: string, audit: string, gateNeedsYou?: string) {
 
 /** The answer to the model of a call sent to the owner as the Needs you `needsYou`. */
 function sentToOwner(tool: string, verdict: AuditVerdict, audit: string, needsYou: string) {
-	const why = verdict.kind === "disagreed" ? "the Second opinion disagreed" : "no Second opinion could be had";
+	const why =
+		verdict.kind === "disagreed"
+			? "the Second opinion disagreed"
+			: verdict.kind === "unprompted"
+				? "nobody asked for it"
+				: "no Second opinion could be had";
 	return notRun(
 		`${tool} didn't run: ${why}, so the owner decides. It was sent to them as Needs you ${needsYou}. ` +
 			"This run ends here. Don't do it another way. If they answer go ahead, make this " +
@@ -438,7 +471,7 @@ export function createGate({ secondOpinion, project, factory, runs, mayAsk, scru
 		if (limit !== undefined) {
 			return api.commit(async (tx) => {
 				// It doesn't run either way: a dismissal stands for good, while a limit may lift, so the model hears of that.
-				const known = await askedAbout(tx, call, false);
+				const known = await askedAbout(tx, call, false, false);
 				if (known?.kind === "dismissed") {
 					const { kind: _, ...said } = known;
 					return record(tx, { verdict: { kind: "already_asked", ...said }, outcome: { kind: "not_run" } });
@@ -458,9 +491,10 @@ export function createGate({ secondOpinion, project, factory, runs, mayAsk, scru
 				{ ownership: { kind: "conversation" }, conversationId: api.conversationId, background: true },
 			);
 		};
+		const run = await api.commit((tx) => runOf(tx, api.conversationId), context);
 		/** Decide by what the owner was already asked about this call; undefined when that is nothing. */
 		const byOwner = async (tx: Tx) => {
-			const known = await askedAbout(tx, call);
+			const known = await askedAbout(tx, call, run === "line");
 			if (known === undefined) return undefined;
 			const { kind, ...said } = known;
 			if (kind !== "approved") {
@@ -473,7 +507,10 @@ export function createGate({ secondOpinion, project, factory, runs, mayAsk, scru
 		const decided = await api.commit(byOwner, context);
 		if (decided !== undefined) return decided;
 
-		const { verdict: said, usage } = await ask(tool, args, why, api, context);
+		const unprompted = (run === "unprompted" || run === "image") && FACTORY_ACTIONS.has(tool.name);
+		const { verdict: said, usage }: Awaited<ReturnType<typeof ask>> = unprompted
+			? { verdict: { kind: "unprompted" } }
+			: await ask(tool, args, why, api, context);
 		// Its reasoning, or a provider's error, is as much the model's text as a call is.
 		const verdict = mapStrings(said, scrub) as AuditVerdict;
 		const conversation = await api.conversation(api.conversationId, context);
@@ -483,7 +520,11 @@ export function createGate({ secondOpinion, project, factory, runs, mayAsk, scru
 				? `Second opinion (${verdict.model}): ${verdict.reasoning}`
 				: verdict.kind === "unavailable"
 					? `No Second opinion: ${verdict.reasoning}`
-					: undefined;
+					: verdict.kind === "unprompted"
+						? run === "image"
+							? "Factory actions from an image or its caption need your go-ahead. No Second opinion was asked for."
+							: "You didn't ask for this: Otto came to it on its own, so you decide. No Second opinion was asked for."
+						: undefined;
 		const needsYou = newNeedsYouId();
 		return api.commit(async (tx) => {
 			// The same call beside this one may have gone to the owner while this one was judged: then they decide about both,
@@ -500,7 +541,7 @@ export function createGate({ secondOpinion, project, factory, runs, mayAsk, scru
 					audit: id,
 					call: { option: GO_AHEAD, tool: tool.name, args: JSON.stringify(args) },
 				});
-				(await tx.doc(Asked)).calls.push({ call, needsYou });
+				(await tx.doc(Asked)).calls.push({ call, needsYou, ...(unprompted ? { unprompted } : {}) });
 				await endRun(tx);
 			}
 			// A direct model call isn't counted by the Harness: its tokens go in the Conversation's usage here.

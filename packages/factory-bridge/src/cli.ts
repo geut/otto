@@ -6,14 +6,22 @@ import { literal } from "@otto/core/conversation";
 import { commandOf, runCommand } from "./command.ts";
 import { CREDENTIALS_FILE, resolveConfig } from "./config.ts";
 import { laptop } from "./daemon.ts";
-import { EventState } from "./event-state.ts";
-import { Factory, loadFactoryConfig, loadFactoryToken, MAKE_A_TOKEN, TOKEN_FILE } from "./factory.ts";
+import { EventState, EventStateError } from "./event-state.ts";
+import {
+	Factory,
+	loadFactoryConfig,
+	loadFactoryToken,
+	MAKE_A_TOKEN,
+	MAX_VIEW_DETAILS,
+	MAX_VIEW_PAGES,
+	TOKEN_FILE,
+} from "./factory.ts";
 import { EventFollower } from "./follower.ts";
 import { Journal } from "./journal.ts";
 import { Link } from "./link.ts";
 import { checkSocketPath, LinkNotRunning, linkStatus, sayThroughLink, serveLocal } from "./local.ts";
+import { RECONCILE_EVERY_MS, Reconciler, ROUTINE_EVERY_MS, VIEW_TRIES } from "./reconcile.ts";
 import { displayUrl, Redactor, redact, urlHoldsSecret } from "./redact.ts";
-import { ROUTINE_EVERY_MS, RoutineUpdates } from "./routine.ts";
 import { ensureTuiNode } from "./tui/node.ts";
 
 const USAGE = `Usage:
@@ -21,8 +29,8 @@ const USAGE = `Usage:
   otto say <text>    Say a line to Otto through the running link, and print its answer. With no link running, say it
                      straight to Otto's Chord endpoint (on OTTO_URL's origin) instead; nothing waits if Otto is down.
   otto status        Show whether the link is up, the factory and client the bridge reads it as, and whether it
-                     follows the factory's events: its last revision, how many judgment events wait, and when it
-                     last sent Otto a Snapshot update.
+                     follows the factory's events: its last revision, how many judgment events wait, when it
+                     last sent Otto a Factory view for its Snapshot, and why the last try sent none, if so.
   otto tui           Open the Conversation with Otto in this terminal. Needs Node 26.5.1 or later.
   otto tui --serve   Serve the TUI without opening it, for a Chord client with the owner token (any Node 24).
 
@@ -34,7 +42,8 @@ Environment:
   OTTO_HOME                  Where the bridge keeps its journal, event state, socket, credentials, factory token and
                              TUI data (default ~/.otto)
   OTTO_FACTORY_URL           The factory API's origin, no path (default http://127.0.0.1:7731)
-  OTTO_ROUTINE_EVERY_MS      At most one Snapshot update to Otto after routine events this often (default 60000)
+  OTTO_ROUTINE_EVERY_MS      At most one Factory view to Otto after routine events this often (default 60000)
+  OTTO_RECONCILE_EVERY_MS    A Factory view to Otto at least this often while linked, events or not (default 300000)
   OTTO_FACTORY_TOKEN         The bridge's act token for the factory. Or put it in $OTTO_HOME/${TOKEN_FILE}, a regular
                              file only you can read (mode 0600).
 
@@ -75,8 +84,16 @@ find the judgment events: an agent's question, a failure, a limit reached, a han
 handled and the judgment events waiting in $OTTO_HOME/events.json, and resumes after that revision when the stream
 drops, goes silent (the laptop slept) or \`otto link\` starts again. Each judgment event goes to Otto as soon as it is
 recorded (or once Otto can be reached), and waits there until Otto acknowledges it; Otto posts about it in the
-Conversation. Routine events wake no model: after them, at most once a minute (OTTO_ROUTINE_EVERY_MS), the bridge
-reads the factory's status and sends it to Otto for its Snapshot, while Otto is linked.
+Conversation.
+
+While Otto is linked, \`otto link\` also keeps Otto's Snapshot of the factory current, waking no model: it reads the
+Factory view (every open ticket with its links, what each waits on you for, and the running agents) and sends it after
+each time Otto welcomes it, once the event stream is back after trouble, after routine events (at most once a minute:
+OTTO_ROUTINE_EVERY_MS), and every five minutes anyway (OTTO_RECONCILE_EVERY_MS). A view is at most
+${2 * (MAX_VIEW_PAGES + 1) + MAX_VIEW_DETAILS} GETs: up to ${MAX_VIEW_PAGES} pages of 200 open tickets and the agents, both read twice to tell that they are of one moment,
+and the details of up to ${MAX_VIEW_DETAILS} tickets that need you (what the others wait for is marked unknown). A read that fails, or
+that the factory changed under, is tried up to ${VIEW_TRIES} times and then not sent: Otto keeps the view it has, and
+\`otto status\` says why.
 `;
 
 const home = process.env.OTTO_HOME || join(homedir(), ".otto");
@@ -156,6 +173,8 @@ async function link(): Promise<number> {
 			if (status === "online") {
 				log(`linked to Otto at ${url}`);
 				reachable = true;
+				// Without a token there is nothing to read.
+				if (factory.hasToken) reconciler.welcomed();
 			}
 			if (status === "offline" && reachable) {
 				log("Otto can't be reached; trying again until it can");
@@ -170,15 +189,31 @@ async function link(): Promise<number> {
 		redact: link.redact,
 		// What the bridge's reads and its follower learn of the factory goes to Otto: now if linked, else after the welcome.
 		onReach: (reachable) => link.factoryReach(reachable),
+		stampedAt: state.stampedAt,
 	});
 	// Otto's URL as it may be shown: no credentials in it.
 	const url = link.url;
-	// Routine events refresh Otto's Snapshot of the factory's status, at most once an interval.
-	const routine = new RoutineUpdates({
-		read: () => factory.read("status", undefined),
+	const reconcileEveryMs = everyMs(process.env.OTTO_RECONCILE_EVERY_MS, RECONCILE_EVERY_MS);
+	// Otto's Factory view, kept current whether events come or not.
+	const reconciler = new Reconciler({
+		read: async (signal) => {
+			const got = await factory.view(() => (events.status === "following" ? events.revision : undefined), signal);
+			if (!got.ok || signal.aborted) return got;
+			try {
+				// On disk before Otto has it, so a later `otto link` gives only later times.
+				state.stamped(got.view.readAt);
+			} catch (error) {
+				if (!(error instanceof EventStateError)) throw error;
+				return { ok: false, retry: false, why: error.message };
+			}
+			return got;
+		},
 		online: () => link.status === "online",
-		send: (data) => link.statusUpdate(data),
-		everyMs: routineEveryMs(process.env.OTTO_ROUTINE_EVERY_MS),
+		// With how often one comes at least, so Otto can tell when they stopped.
+		send: (view) => link.view({ ...view, everyMs: reconcileEveryMs }),
+		failed: () => link.viewFailed(),
+		routineEveryMs: everyMs(process.env.OTTO_ROUTINE_EVERY_MS, ROUTINE_EVERY_MS),
+		reconcileEveryMs,
 		log,
 	});
 	const events = new EventFollower({
@@ -188,9 +223,10 @@ async function link(): Promise<number> {
 		redact: link.redact,
 		// Sent at once while Otto is linked; otherwise after the next welcome.
 		onJudgment: (judgment) => link.judgment(judgment),
-		onRoutine: () => routine.routine(),
+		onRoutine: () => reconciler.changed(),
+		onReopened: () => reconciler.changed(),
 	});
-	const server = await serveLocal(link, socketPath, { factory, events, routine, redact: redactor.redact, log });
+	const server = await serveLocal(link, socketPath, { factory, events, reconciler, redact: redactor.redact, log });
 	log(`reading the factory at ${factory.url}`);
 	link.start();
 	events.start();
@@ -198,7 +234,7 @@ async function link(): Promise<number> {
 	// The event state's lock goes last: until this one is done writing, a new `otto link` is refused at the lock, before
 	// it touches the socket. (Taken first, above, so only its holder ever clears a stale socket.)
 	const stop = () => {
-		routine.stop();
+		reconciler.stop();
 		link.stop();
 		server.close();
 		void events.stop().finally(() => process.exit(0));
@@ -212,10 +248,10 @@ const refusedRun = (reason: string) => ({
 	result: Promise.resolve({ ok: false as const, failure: { kind: "refused" as const, reason } }),
 });
 
-/** The routine update interval: `OTTO_ROUTINE_EVERY_MS` when it is a positive whole number, else a minute. */
-function routineEveryMs(value: string | undefined): number {
+/** An interval from the environment: `value` when it is a positive whole number, else `otherwise`. */
+function everyMs(value: string | undefined, otherwise: number): number {
 	const ms = Number(value);
-	return value !== undefined && /^[1-9][0-9]*$/.test(value) && Number.isSafeInteger(ms) ? ms : ROUTINE_EVERY_MS;
+	return value !== undefined && /^[1-9][0-9]*$/.test(value) && Number.isSafeInteger(ms) ? ms : otherwise;
 }
 
 async function say(text: string): Promise<number> {
@@ -283,10 +319,13 @@ async function status(): Promise<number> {
 		const state = events.status === "no_token" ? "not followed (no factory token)" : events.status.replace("_", " ");
 		const revision = events.revision === null ? "no revision yet" : `last revision ${events.revision}`;
 		text += `events ${state}, ${revision}, ${events.waiting} judgment ${events.waiting === 1 ? "event waits" : "events wait"}\n`;
-		// Without a factory token no routine event comes, and no Snapshot update goes.
-		const sent = events.snapshotSentAt;
-		if (events.status !== "no_token" && sent !== undefined) {
-			text += `snapshot ${sent === null ? "not updated yet" : `last updated ${new Date(sent).toISOString()}`}\n`;
+		// Without a factory token there is no view to send.
+		if (events.status !== "no_token" && events.view !== undefined) {
+			const { sentAt, triedAt, problem } = events.view;
+			const time = (at: number) => new Date(at).toISOString();
+			text += `snapshot ${sentAt === null ? "not updated yet" : `last updated ${time(sentAt)}`}`;
+			if (triedAt !== null && problem !== null) text += `; not updated at ${time(triedAt)}: ${problem}`;
+			text += "\n";
 		}
 	}
 	print(process.stdout, text);

@@ -21,6 +21,7 @@ const QUESTION: JudgmentEvent = {
 	revision: 1,
 	ticket: KEY,
 	kind: "question",
+	identity: "0".repeat(64),
 	data: {
 		ticket: {
 			key: KEY,

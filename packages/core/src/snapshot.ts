@@ -4,7 +4,7 @@
 // Session-log text never enters it.
 import { defineDoc, type EntryRecord, type JsonObject } from "@earendil-works/pi-durable";
 import { asOfText } from "./age.ts";
-import { isoTime, type StatsData, type StatusData, type TicketData } from "./protocol.ts";
+import { type FactoryView, isoTime, type StatsData, type StatusData, type TicketData, viewStatus } from "./protocol.ts";
 
 /** How many ticket details the Snapshot keeps: the most recently read ones. */
 export const SNAPSHOT_TICKETS = 10;
@@ -107,6 +107,13 @@ export type SnapshotValue = {
 	stats: (Stamped<StatsData> & { readonly window: StatsWindow }) | null;
 	/** Ticket details, the most recently read first, at most {@link SNAPSHOT_TICKETS}. */
 	tickets: Array<Stamped<TicketData>>;
+	/**
+	 * The last Factory view the bridge sent, and when it came (Otto's clock); `status` is refreshed from it. None in a
+	 * Snapshot stored before views.
+	 */
+	view?: Stamped<FactoryView> & { readonly receivedAt: number };
+	/** Whether the bridge has since tried to read a view and got none: `view` can't be taken for how the factory is now. */
+	viewFailed?: boolean;
 };
 
 /** The Snapshot document. Small and bounded; every few changes it is stored whole. */
@@ -131,6 +138,20 @@ export function withTicket(tickets: ReadonlyArray<Stamped<TicketData>>, ticket: 
 	return [ticket, ...tickets.filter((other) => other.data.ticket.key !== key)]
 		.sort((a, b) => b.at - a.at)
 		.slice(0, SNAPSHOT_TICKETS);
+}
+
+/**
+ * Keep a Factory view, and the status it gives, stamped with when the bridge read it. Its clock may run ahead: never
+ * newer than `now`. Neither goes over one read later (a view that came late, a status Otto read itself meanwhile).
+ * Whether the view was kept.
+ */
+export function keepView(snapshot: SnapshotValue, view: FactoryView, now: number): boolean {
+	const at = Math.min(view.readAt, now);
+	if (snapshot.view !== undefined && snapshot.view.at > at) return false;
+	snapshot.view = { at, receivedAt: now, data: view };
+	snapshot.viewFailed = false;
+	if (snapshot.status === null || snapshot.status.at <= at) snapshot.status = { at, data: viewStatus(view) };
+	return true;
 }
 
 /** The details of the ticket named by its key or its `owner/repo#n` ref, if the Snapshot has them. */

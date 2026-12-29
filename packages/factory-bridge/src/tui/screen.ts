@@ -2,7 +2,14 @@
 // output of the tools Otto is running, the open Needs you items, and the prompt. Pure, so it is tested without a terminal.
 
 import { DEFAULT_NAME } from "@otto/core/character";
-import { JUDGMENT_HEADLINE, literal, NEEDS_YOU_HEADLINE, needsYouText, SNAPSHOT_LABEL } from "@otto/core/conversation";
+import {
+	FACTORY_HEADING,
+	JUDGMENT_HEADLINE,
+	literal,
+	NEEDS_YOU_HEADLINE,
+	needsYouText,
+	SNAPSHOT_LABEL,
+} from "@otto/core/conversation";
 import stringWidth from "string-width";
 
 export type ScreenLine = { readonly id: string; readonly who: "owner" | "otto"; readonly text: string };
@@ -20,7 +27,8 @@ export type ScreenTool = { readonly name: string; readonly output: string };
 
 /**
  * What shows in place of the Conversation, from `page` (each page the rows the Conversation would have): the open Needs
- * you items in full (`/show`: one, by its ID, or all), or `reply`, Otto's reply to an `/audit` line.
+ * you items in full (`/show`: one, by its ID, or all), or `reply`, Otto's reply to an `/audit` or
+ * `/factory` line.
  */
 export type ScreenShow = { readonly page: number } & ({ readonly id?: string } | { readonly reply: string });
 
@@ -152,6 +160,11 @@ function block(line: ScreenLine, width: number, labels: Labels): Block {
 	if (NEEDS_YOU_HEADLINE.test(first)) {
 		const head = said("otto", first, width, labels);
 		return { rows, label: Math.min(head.length, rows.length - 1), compact: head.slice(0, 1) };
+	}
+	// A live `/factory` reply keeps when its view was read, as a stale one keeps its label.
+	if (FACTORY_HEADING.test(first)) {
+		const head = said("otto", first, width, labels);
+		return { rows, label: Math.min(head.length, rows.length - 1), compact: head };
 	}
 	const headed = JUDGMENT_HEADLINE.test(first) && SNAPSHOT_LABEL.test(second);
 	const label = headed ? second : first;
@@ -329,8 +342,10 @@ function needsYouRows(
 /**
  * What `show` shows in the Conversation's rows: the reply it holds, or the open Needs you items it names (one, or all),
  * each whole with its decision, numbered options, Otto's reasoning and how to answer. It shows a page of `room` rows at
- * a time from the top. The last row of each page says where it is and what Enter does. Undefined once past the last page: the Conversation
- * shows again.
+ * a time from the top. A reply that starts with how fresh it is (a Snapshot label, or when a Factory view was read) keeps
+ * that at the top of every page, whole or compacted. The last row of each page says where it is and what Enter does.
+ * Undefined once past the last page, or when the pane is too short for how fresh the reply is and a row of it: the
+ * Conversation shows, which never shows such a reply without its label.
  */
 function showing(
 	show: ScreenShow,
@@ -340,14 +355,20 @@ function showing(
 	labels: Labels,
 	muted: (text: string) => string,
 ): string[] | undefined {
-	const rows = "reply" in show ? said("otto", show.reply, width, labels) : needsYouRows(show.id, open, width, labels);
+	const reply = "reply" in show ? block({ id: "reply", who: "otto", text: show.reply }, width, labels) : undefined;
+	const all = "reply" in show ? (reply?.rows ?? []) : needsYouRows(show.id, open, width, labels);
+	const label = reply?.label ?? 0;
+	const rows = all.slice(label);
 	// A row of each page says where it is, when the pane has a row to spare for it.
-	const per = Math.max(1, room > 1 ? room - 1 : room);
+	const space = Math.max(1, room > 1 ? room - 1 : room);
+	const head = label < space ? all.slice(0, label) : (reply?.compact ?? []);
+	if (head.length >= space) return undefined;
+	const per = space - head.length;
 	const pages = Math.ceil(rows.length / per);
 	if (show.page >= pages) return undefined;
 	const body = rows.slice(show.page * per, (show.page + 1) * per);
 	if (room <= 1) return body.slice(0, room);
 	const next = show.page + 1 < pages ? "Enter for more" : "Enter goes back";
 	const where = pages > 1 ? `Page ${show.page + 1} of ${pages} · ${next}` : next;
-	return [...body, muted(wrap(where, width)[0] ?? "")];
+	return [...head, ...body, muted(wrap(where, width)[0] ?? "")];
 }

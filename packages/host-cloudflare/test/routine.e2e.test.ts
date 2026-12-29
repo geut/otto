@@ -1,6 +1,6 @@
 // End to end for routine events: a real workerd under `wrangler dev` hosts Otto (scripted model), and the real
 // `otto link` follows the fake factory's event stream with a short routine interval. A burst of routine events brings
-// one Snapshot update and no model run; the object hibernates between events with the stream followed; an answer from
+// one Factory view for the Snapshot and no model run; the object hibernates between events with the stream followed; an answer from
 // the Snapshot shows the status the update carried; and a judgment event still reaches Otto within seconds while
 // routine updates are held back.
 import { execFile } from "node:child_process";
@@ -59,7 +59,7 @@ describe("routine events refresh Otto's Snapshot, at most once an interval", () 
 		}
 	};
 	/** The Snapshot updates among what Otto received, which `/debug` keeps across hibernation. */
-	const updates = (received: string[]) => received.filter((frame) => typeOf(frame) === "status");
+	const updates = (received: string[]) => received.filter((frame) => typeOf(frame) === "view");
 	const lines = () => conversation?.entries.value ?? [];
 	const until = async (check: () => boolean | Promise<boolean>, what: string, timeoutMs = 20_000) => {
 		const deadline = Date.now() + timeoutMs;
@@ -138,22 +138,24 @@ describe("routine events refresh Otto's Snapshot, at most once an interval", () 
 	});
 
 	it("sends one Snapshot update for a burst of routine events, then the events inside the interval in one more, with no model call", async () => {
-		expect((await otto("status")).stdout).toMatch(/^snapshot not updated yet$/m);
+		// The welcome's own view, with no event; then its interval passes, so the next one goes at once.
+		await until(async () => updates((await debug()).received).length === 1, "the welcome's view");
+		await sleep(EVERY_MS);
 		factory.set(OPEN, openTickets("First status"));
 		const startedAt = Date.now();
 		await handled(routineBurst(10));
-		await until(async () => updates((await debug()).received).length === 1, "the first update");
+		await until(async () => updates((await debug()).received).length === 2, "the first update");
 		// The burst's later events, and more, come inside the interval: held back.
 		factory.set(OPEN, openTickets("Second status"));
 		await handled(routineBurst(10));
 		expect(Date.now() - startedAt).toBeLessThan(EVERY_MS - 2_000);
-		expect(updates((await debug()).received)).toHaveLength(1);
+		expect(updates((await debug()).received)).toHaveLength(2);
 		// Once the interval is up, one update brings them all.
-		await until(async () => updates((await debug()).received).length === 2, "the second update", EVERY_MS + 5_000);
+		await until(async () => updates((await debug()).received).length === 3, "the second update", EVERY_MS + 5_000);
 		expect(Date.now() - startedAt).toBeGreaterThanOrEqual(EVERY_MS - 500);
-		const [first, second] = updates((await debug()).received).map((frame) => JSON.parse(frame));
-		expect(first.data.tickets[0].title).toBe("First status");
-		expect(second.data.tickets[0].title).toBe("Second status");
+		const [, first, second] = updates((await debug()).received).map((frame) => JSON.parse(frame));
+		expect(first.view.tickets[0].title).toBe("First status");
+		expect(second.view.tickets[0].title).toBe("Second status");
 		// No model ran, no work is due, and nothing else crossed for the routine events.
 		const after = await debug();
 		expect(after).toMatchObject({ modelCalls: 0, alarm: idleAlarm(), bridges: 1 });
@@ -162,13 +164,14 @@ describe("routine events refresh Otto's Snapshot, at most once an interval", () 
 		expect(after.received.map(typeOf).filter((type) => type !== "factory_reach")).toEqual([
 			"hello",
 			"project",
-			"status",
-			"status",
+			"view",
+			"view",
+			"view",
 		]);
 		expect((await otto("status")).stdout).toMatch(/^snapshot last updated \d{4}-\d\d-\d\dT[\d:.]+Z$/m);
 		// No events, no updates. Otto may hibernate meanwhile (idle for about 10 s, `otto status` above included).
 		await sleep(EVERY_MS + 1_000);
-		expect(updates((await debug()).received)).toHaveLength(2);
+		expect(updates((await debug()).received)).toHaveLength(3);
 	});
 
 	it("hibernates between events while `otto link` follows the event stream", async () => {
@@ -182,7 +185,7 @@ describe("routine events refresh Otto's Snapshot, at most once an interval", () 
 		expect(after).toMatchObject({ bridges: 1, alarm: idleAlarm() });
 		expect(factory.streams).toBe(1);
 		// Hibernating lost none of the updates received before it, and no update came without an event.
-		expect(updates(before.received)).toHaveLength(2);
+		expect(updates(before.received)).toHaveLength(3);
 		expect(updates(after.received)).toEqual(updates(before.received));
 	});
 

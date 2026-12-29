@@ -201,7 +201,7 @@ describe("Otto's laptop tools", () => {
 	it("start a new session after the bridge linked again", async () => {
 		const { call, opened, link, bridge } = await openOtto();
 		await call("bash", { command: "true" });
-		await link.receive(encode({ type: "hello", protocol: 6 }), bridge);
+		await link.receive(encode({ type: "hello", protocol: 7 }), bridge);
 		expect(await call("bash", { command: "echo again" })).toContain("again");
 		expect(opened()).toBe(2);
 	});

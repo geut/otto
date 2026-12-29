@@ -298,6 +298,9 @@ export function literal(text: string): string {
  */
 export const SNAPSHOT_LABEL = /^\[(?:Not live|Partly live): [^\n]*\]$/;
 
+/** What starts a live `/factory` reply, as its whole first line: when the view it shows was read. A stale one starts with a {@link SNAPSHOT_LABEL}. */
+export const FACTORY_HEADING = /^The factory as of [^\n]*:$/;
+
 /**
  * The headline that starts Otto's post about a judgment event, as its whole first line: the ticket and what happened.
  * A Snapshot label, when the post has one, is its second line; a client keeps both in view with any of the post's text.

@@ -49,14 +49,14 @@ function start(
 	return { link, fake, statuses, journal };
 }
 
-const welcome = { type: "welcome", protocol: 6 };
+const welcome = { type: "welcome", protocol: 7 };
 
 describe("Link", () => {
 	it("says hello on connect, and is online once welcomed", () => {
 		const { fake, statuses } = start({ headers: { "CF-Access-Client-Id": "id" } });
 		expect(fake.last.headers).toEqual({ "CF-Access-Client-Id": "id" });
 		fake.last.open();
-		expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 6 }]);
+		expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 7 }]);
 		expect(statuses).toEqual(["connecting"]);
 		fake.last.receive(welcome);
 		expect(statuses).toEqual(["connecting", "online"]);
@@ -85,7 +85,7 @@ describe("Link", () => {
 		await vi.advanceTimersByTimeAsync(1_000);
 		expect(fake.sockets).toHaveLength(2);
 		fake.last.open();
-		expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 6 }]);
+		expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 7 }]);
 		fake.last.receive(welcome);
 		expect(fake.last.messages().at(-1)).toEqual({ type: "say", sayId, text: "hello" });
 
@@ -98,6 +98,7 @@ describe("Link", () => {
 			revision,
 			ticket: "geut-otto-8-3e8e6d10",
 			kind: "question" as const,
+			identity: "0".repeat(64),
 			data: {
 				ticket: {
 					key: "geut-otto-8-3e8e6d10",
@@ -119,9 +120,9 @@ describe("Link", () => {
 		const TOKEN = "fct_otto-test-token-0123456789abcdef";
 		/** A queue as the event state keeps it: events with their identity, until delivered. */
 		const queue = (revisions: number[]) => {
-			const waiting = revisions.map((revision) => ({ identity: "0".repeat(64), ...event(revision) }));
+			const waiting = revisions.map((revision) => ({ ...event(revision), kept: "on the bridge" }));
 			return {
-				add: (revision: number) => void waiting.push({ identity: "1".repeat(64), ...event(revision) }),
+				add: (revision: number) => void waiting.push({ ...event(revision), kept: "on the bridge" }),
 				pending: () => [...waiting],
 				delivered: (revision: number) => {
 					const at = waiting.findIndex((judgment) => judgment.revision === revision);
@@ -146,8 +147,8 @@ describe("Link", () => {
 			fake.last.receive(welcome);
 			const sent = (socket = fake.last) => socket.messages().filter((message) => message?.type === "judgment");
 			expect(sent()).toEqual([{ type: "judgment", ...event(1), data: expect.anything() }]);
-			// Only the event's fields cross: the identity stays on the bridge, and the token is scrubbed.
-			expect(fake.last.sent.join("\n")).not.toContain("identity");
+			// Only the event's fields cross: whatever else the queue keeps stays on the bridge, and the token is scrubbed.
+			expect(fake.last.sent.join("\n")).not.toContain("on the bridge");
 			expect(fake.last.sent.join("\n")).not.toContain(TOKEN);
 			expect(fake.last.sent.join("\n")).toContain("asked with [redacted]");
 
@@ -199,10 +200,10 @@ describe("Link", () => {
 			link.start();
 			fake.last.open();
 			link.judgment(event(3));
-			expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 6 }]);
+			expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 7 }]);
 		});
 
-		it("sends a status update only while Otto is linked, with every string redacted", () => {
+		it("sends a Factory view only while Otto is linked, with every string redacted", () => {
 			const fake = fakeSockets();
 			link = new Link({
 				url: "ws://otto.test/bridge",
@@ -211,6 +212,7 @@ describe("Link", () => {
 				redact: (text) => text.replaceAll("fct_secret", "[redacted]"),
 			});
 			const data = {
+				readAt: 1,
 				tickets: [
 					{
 						key: "geut-otto-7-ab6b5d15",
@@ -221,17 +223,18 @@ describe("Link", () => {
 						needsUser: false,
 						progress: { done: 0, total: 1, current: null },
 						updatedAt: "t",
+						issue: "https://github.com/geut/otto/issues/7",
+						waiting: "unknown" as const,
 					},
 				],
-				more: false,
 				agents: [],
 			};
 			link.start();
 			fake.last.open();
-			expect(link.statusUpdate(data)).toBe(false);
+			expect(link.view(data)).toBe(false);
 			fake.last.receive(welcome);
-			expect(link.statusUpdate(data)).toBe(true);
-			const updates = fake.last.messages().filter((message) => message?.type === "status");
+			expect(link.view(data)).toBe(true);
+			const updates = fake.last.messages().filter((message) => message?.type === "view");
 			expect(updates).toHaveLength(1);
 			expect(JSON.stringify(updates)).toContain("Leaked [redacted]");
 			expect(JSON.stringify(updates)).not.toContain("fct_secret");
@@ -368,7 +371,7 @@ describe("Link", () => {
 		const { link, fake } = start();
 		fake.last.open();
 		const { sayId } = link.say("early");
-		expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 6 }]);
+		expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 7 }]);
 		fake.last.receive(welcome);
 		expect(fake.last.messages().at(-1)).toEqual({ type: "say", sayId, text: "early" });
 	});
@@ -442,7 +445,7 @@ describe("Link", () => {
 		fake.last.receive({ type: "welcome", protocol: 3 });
 		expect(statuses).not.toContain("online");
 		expect(fake.last.closedWith).toBe(4001);
-		expect(lines.join("\n")).toMatch(/Otto speaks protocol 3; this bridge speaks 6/);
+		expect(lines.join("\n")).toMatch(/Otto speaks protocol 3; this bridge speaks 7/);
 	});
 
 	it("drops and redials when a protocol-3 Otto refuses its hello, as a real one does", async () => {
@@ -578,7 +581,7 @@ describe("Link reads", () => {
 		fake.last.receive({ type: "read", requestId: "r2", read: "status" });
 		await vi.advanceTimersByTimeAsync(0);
 		expect(calls).toEqual([]);
-		expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 6 }]);
+		expect(fake.last.messages()).toEqual([{ type: "hello", protocol: 7 }]);
 	});
 
 	it("drops a read's result when the connection that asked is gone", async () => {

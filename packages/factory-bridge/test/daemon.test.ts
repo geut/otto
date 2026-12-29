@@ -14,7 +14,7 @@ import { type FakeSocket, fakeSockets } from "./fake-socket.ts";
 
 const noMask = (bytes: Uint8Array) => bytes;
 const TOKEN = "0123456789abcdef".repeat(2);
-const welcome = { type: "welcome", protocol: 6 };
+const welcome = { type: "welcome", protocol: 7 };
 const dir = () => realpathSync(mkdtempSync(join(tmpdir(), "otto-daemon-")));
 
 const cleanup: Array<() => void> = [];

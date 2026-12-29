@@ -16,6 +16,7 @@ import {
 	sayThroughLink,
 	serveLocal,
 } from "../src/local.ts";
+import { Reconciler } from "../src/reconcile.ts";
 import { Redactor } from "../src/redact.ts";
 import { setTicket, startFakeFactory } from "./fake-factory.ts";
 import { fakeSockets } from "./fake-socket.ts";
@@ -48,7 +49,7 @@ describe("otto say through the running link", () => {
 	it("says a line and gets Otto's answer", async () => {
 		const { fake, socketPath } = await serve();
 		fake.last.open();
-		fake.last.receive({ type: "welcome", protocol: 6 });
+		fake.last.receive({ type: "welcome", protocol: 7 });
 
 		const events: SayEvent[] = [];
 		const outcome = sayThroughLink({ socketPath, text: "hello", onEvent: (event) => events.push(event) });
@@ -143,6 +144,36 @@ describe("otto status with the factory's events", () => {
 		fake.emit("card", null);
 		await vi.waitFor(async () =>
 			expect((await linkStatus(socketPath)).events).toEqual({ status: "following", revision: 2, waiting: 1 }),
+		);
+	});
+
+	it("shows when a Factory view last went to Otto, and why the last try sent none", async () => {
+		const fake = await startFakeFactory();
+		cleanup.push(() => void fake.stop());
+		const home = mkdtempSync(join(tmpdir(), "otto-local-"));
+		const factory = new Factory({ url: new URL(fake.url), token: fake.token });
+		const events = new EventFollower({ factory, state: new EventState(join(home, "events.json")) });
+		const reconciler = new Reconciler({
+			read: () => factory.view(() => events.revision),
+			online: () => true,
+			send: () => true,
+			retryMs: 1,
+		});
+		cleanup.push(() => reconciler.stop());
+		const { socketPath } = await serve({ factory, events, reconciler });
+		const view = async () => (await linkStatus(socketPath)).events?.view;
+		expect(await view()).toEqual({ sentAt: null, triedAt: null, problem: null });
+		reconciler.welcomed();
+		await vi.waitFor(async () => expect((await view())?.sentAt).not.toBeNull());
+		const sentAt = (await view())?.sentAt;
+		fake.set("/v1/agents", { destroy: true });
+		reconciler.welcomed();
+		await vi.waitFor(async () =>
+			expect(await view()).toEqual({
+				sentAt,
+				triedAt: expect.any(Number),
+				problem: "the factory can't be reached",
+			}),
 		);
 	});
 

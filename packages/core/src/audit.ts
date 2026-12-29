@@ -21,6 +21,8 @@ export type AuditVerdict =
 	| { kind: "agreed" | "disagreed"; reasoning: string; model: string }
 	/** No Second opinion could be had, and why. */
 	| { kind: "unavailable"; reasoning: string; model?: string }
+	/** A factory action in a run nobody asked for: the owner decides, and no Second opinion was asked for. */
+	| { kind: "unprompted" }
 	/** A hard limit refused it. */
 	| { kind: "refused"; limit: string }
 	/** The owner's go-ahead on the Needs you `needsYou` let it through. */
@@ -242,6 +244,8 @@ function verdictText(verdict: AuditVerdict): string {
 			return "Second opinion disagreed";
 		case "unavailable":
 			return "no Second opinion";
+		case "unprompted":
+			return "nobody asked for it, so the owner decides";
 		case "refused":
 			return "refused by a hard limit";
 		case "owner_approved":

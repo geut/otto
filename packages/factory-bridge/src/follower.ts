@@ -5,9 +5,10 @@
 // Misses none, repeats none: the revision on disk advances only once its event is handled (judged routine, or its
 // judgment written), and a stream that drops, stalls or comes back after a restart resumes after it.
 import { compile, nullable, obj, str } from "@earendil-works/pi-schema";
-import { parseJson, type ReadFailure, type TicketData } from "@otto/core/protocol";
+import { type JudgmentEvent, parseJson, type TicketData } from "@otto/core/protocol";
 import { type EventState, EventStateError, type JudgmentKind } from "./event-state.ts";
-import type { Factory, TicketState } from "./factory.ts";
+import type { AttentionState, Factory } from "./factory.ts";
+import { failureText } from "./failure.ts";
 import { redactStrings } from "./redact.ts";
 import { SseParser } from "./sse.ts";
 
@@ -39,6 +40,14 @@ const revisionOf = (text: string | undefined): number | undefined => {
 /** What a ticket's current state asks of the owner, if anything, and what makes this state one judgment. */
 export type Judgment = { readonly kind: JudgmentKind; readonly identity: string };
 
+/** The attention item that, while open, makes each kind of judgment; a failure is told by the ticket's status alone. */
+export const ASKED_BY = {
+	question: "agent_question",
+	limit: "policy_limit",
+	handoff: "manual_approval",
+	failure: undefined,
+} as const satisfies Record<JudgmentKind, string | undefined>;
+
 const FAILED = new Set(["failed", "resume_failed", "paused"]);
 
 /**
@@ -47,7 +56,10 @@ const FAILED = new Set(["failed", "resume_failed", "paused"]);
  * failure; anything else is routine (undefined). The identity is the ticket key, the kind, and the open attention
  * item's ID, else the status and the ticket's `updatedAt`: a later event on the same state finds the same identity.
  */
-export function judge(state: TicketState): Judgment | undefined {
+export function judge(state: {
+	readonly data: { readonly ticket: Pick<TicketData["ticket"], "key" | "status" | "updatedAt"> };
+	readonly attention: readonly AttentionState[];
+}): Judgment | undefined {
 	const { ticket } = state.data;
 	const open = (kind: string) => state.attention.find((item) => item.kind === kind && item.status === "open");
 	const byState = `${ticket.status}@${ticket.updatedAt}`;
@@ -55,11 +67,11 @@ export function judge(state: TicketState): Judgment | undefined {
 		kind,
 		identity: `${ticket.key} ${kind} ${item?.id === undefined ? byState : `attention:${item.id}`}`,
 	});
-	const question = open("agent_question");
+	const question = open(ASKED_BY.question);
 	if (question !== undefined) return made("question", question);
-	const limit = open("policy_limit");
+	const limit = open(ASKED_BY.limit);
 	if (limit !== undefined) return made("limit", limit);
-	const approval = open("manual_approval");
+	const approval = open(ASKED_BY.handoff);
 	if (approval !== undefined) return made("handoff", approval);
 	if (ticket.status === "ready_for_handoff") return made("handoff");
 	if (FAILED.has(ticket.status)) return made("failure");
@@ -82,15 +94,11 @@ export type FollowerOptions = {
 	readonly retryMinMs?: number;
 	readonly retryMaxMs?: number;
 	/** Each judgment event once it is kept. */
-	readonly onJudgment?: (judgment: {
-		revision: number;
-		ticket: string;
-		kind: JudgmentKind;
-		data: TicketData;
-		readAt: number;
-	}) => void;
+	readonly onJudgment?: (judgment: JudgmentEvent) => void;
 	/** Each routine event once it is handled: an event that names no ticket, or one whose ticket asks nothing. */
 	readonly onRoutine?: () => void;
+	/** The stream is open again after trouble: events may have been missed on the way, or none may follow. */
+	readonly onReopened?: () => void;
 };
 
 /**
@@ -118,6 +126,7 @@ export class EventFollower {
 	readonly #retryMaxMs: number;
 	readonly #onJudgment: FollowerOptions["onJudgment"];
 	readonly #onRoutine: () => void;
+	readonly #onReopened: () => void;
 	#status: FollowStatus = "stopped";
 	#stopped = new AbortController();
 	#running: Promise<void> | undefined;
@@ -134,6 +143,7 @@ export class EventFollower {
 		this.#retryMaxMs = options.retryMaxMs ?? 30_000;
 		this.#onJudgment = options.onJudgment;
 		this.#onRoutine = options.onRoutine ?? (() => {});
+		this.#onReopened = options.onReopened ?? (() => {});
 	}
 
 	get status(): FollowStatus {
@@ -200,14 +210,16 @@ export class EventFollower {
 		try {
 			const opened = await this.#factory.events(this.#state.revision, connection.signal, this.#silenceMs);
 			if (!opened.ok) {
-				this.#trouble(`can't follow the factory's events: ${describe(opened.failure)}; trying again`);
+				this.#trouble(`can't follow the factory's events: ${failureText(opened.failure)}; trying again`);
 				return false;
 			}
 			if (this.#status !== "following") {
+				const reopened = this.#status === "reconnecting";
 				this.#status = "following";
 				this.#lastTrouble = undefined;
 				const from = this.#state.revision;
 				this.#log(`following the factory's events${from === undefined ? "" : ` after revision ${from}`}`);
+				if (reopened) this.#onReopened();
 			}
 			return await this.#read(opened.body, connection);
 		} catch (error) {
@@ -311,7 +323,6 @@ export class EventFollower {
 		const key = payload.ticket;
 		const stopped = this.#stopped.signal;
 		const got = await this.#factory.ticketState(key, stopped);
-		const readAt = Date.now();
 		// Stopped meanwhile: nothing more is written, so another `otto link` can take the state over from here.
 		if (stopped.aborted) return;
 		if (!got.ok) {
@@ -322,7 +333,7 @@ export class EventFollower {
 				return;
 			}
 			// Not handled: reconnect after the last revision handled, and judge it then.
-			throw new Reconnect(`can't read a ticket to judge an event: ${describe(failure)}; trying again`, false);
+			throw new Reconnect(`can't read a ticket to judge an event: ${failureText(failure)}; trying again`, false);
 		}
 		const judgment = judge(got.data);
 		if (judgment === undefined) {
@@ -330,10 +341,12 @@ export class EventFollower {
 			return;
 		}
 		const ticket = redactStrings(got.data.data, this.#redact);
-		const pending = { revision, ticket: key, kind: judgment.kind, data: ticket, readAt };
-		if (this.#state.judged(judgment.identity, pending)) {
+		const { links, readAt, answeredAt } = got.data;
+		const pending = { revision, ticket: key, kind: judgment.kind, data: ticket, readAt, answeredAt, ...links };
+		const observed = this.#state.judged(judgment.identity, pending);
+		if (observed !== undefined) {
 			this.#log(`judgment event at revision ${revision}: ${judgment.kind} on ${key}`);
-			this.#onJudgment?.(pending);
+			this.#onJudgment?.(observed);
 		}
 	}
 
@@ -349,18 +362,8 @@ export class EventFollower {
 	}
 }
 
-function describe(failure: ReadFailure): string {
-	switch (failure.kind) {
-		case "factory_error":
-			return `the factory answered ${failure.status} ${failure.type}`;
-		case "refused":
-			return failure.reason;
-		default:
-			return "the factory can't be reached";
-	}
-}
-
-function sleep(ms: number, signal: AbortSignal): Promise<void> {
+/** Wait `ms`, or until `signal` aborts. */
+export function sleep(ms: number, signal: AbortSignal): Promise<void> {
 	return new Promise((resolve) => {
 		if (signal.aborted) return resolve();
 		const done = () => {

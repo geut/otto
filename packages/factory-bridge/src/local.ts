@@ -6,11 +6,12 @@ import { dirname } from "node:path";
 import { compile, int, lit, nullable, obj, oneOf, opt, type Static, str, union } from "@earendil-works/pi-schema";
 import { parseJson, SayId, SayOutcome } from "@otto/core/protocol";
 import type { Factory } from "./factory.ts";
+import { failureText } from "./failure.ts";
 import type { EventFollower, FollowStatus } from "./follower.ts";
 import { JournalError } from "./journal.ts";
 import type { Link, LinkStatus } from "./link.ts";
+import type { Reconciler } from "./reconcile.ts";
 import { redactStrings } from "./redact.ts";
-import type { RoutineUpdates } from "./routine.ts";
 
 const Status = oneOf(["connecting", "online", "offline", "stopped"] as const satisfies readonly LinkStatus[]);
 
@@ -47,8 +48,17 @@ const LinkReport = obj({
 			] as const satisfies readonly FollowStatus[]),
 			revision: nullable(int({ minimum: 0 })),
 			waiting: int({ minimum: 0 }),
-			/** When the bridge last sent Otto a Snapshot update (epoch milliseconds), null before any. */
-			snapshotSentAt: opt(nullable(int({ minimum: 0 }))),
+			/**
+			 * The Factory views for Otto's Snapshot: when the last one was sent, and when the bridge last tried and why
+			 * nothing was sent (`problem`, null when it was). Epoch milliseconds, null before any.
+			 */
+			view: opt(
+				obj({
+					sentAt: nullable(int({ minimum: 0 })),
+					triedAt: nullable(int({ minimum: 0 })),
+					problem: nullable(str()),
+				}),
+			),
 		}),
 	),
 });
@@ -71,8 +81,8 @@ export type LocalOptions = {
 	readonly factory?: Factory;
 	/** The bridge's follower of the factory's events, for `otto status`. */
 	readonly events?: EventFollower;
-	/** The bridge's routine Snapshot updates, for `otto status`. */
-	readonly routine?: RoutineUpdates;
+	/** What keeps Otto's Factory view current, for `otto status`. */
+	readonly reconciler?: Reconciler;
 	/** Scrubs secrets from one string value. Applied to every string sent over the socket, before serializing it. */
 	readonly redact?: (text: string) => string;
 	/** Where the server reports its own trouble. */
@@ -90,7 +100,7 @@ export async function serveLocal(link: Link, socketPath: string, options: LocalO
 	}
 	const server = createServer((req, res) => {
 		if (req.method === "GET" && req.url === "/status") {
-			void statusReport(link, options.factory, options.events, options.routine).then((report) => {
+			void statusReport(link, options.factory, options.events, options.reconciler).then((report) => {
 				res.writeHead(200, { "content-type": "application/json" });
 				// The whole report, the factory's answers included, crosses this socket: scrub every string in it, and only
 				// then serialize, so the report stays valid JSON.
@@ -145,7 +155,7 @@ async function statusReport(
 	link: Link,
 	factory: Factory | undefined,
 	events: EventFollower | undefined,
-	routine: RoutineUpdates | undefined,
+	reconciler: Reconciler | undefined,
 ): Promise<LinkReport> {
 	const report: LinkReport = {
 		status: link.status,
@@ -158,7 +168,7 @@ async function statusReport(
 						status: events.status,
 						revision: events.revision ?? null,
 						waiting: events.waiting,
-						...(routine === undefined ? {} : { snapshotSentAt: routine.sentAt ?? null }),
+						...(reconciler === undefined ? {} : { view: reconciler.report }),
 					},
 				}),
 	};
@@ -168,14 +178,7 @@ async function statusReport(
 	}
 	const me = await factory.me();
 	if (me.ok) return { ...report, factory: { url: factory.url, client: me.data } };
-	const { failure } = me;
-	const problem =
-		failure.kind === "factory_error"
-			? `the factory answered ${failure.status} ${failure.type}`
-			: failure.kind === "refused"
-				? failure.reason
-				: "the factory can't be reached";
-	return { ...report, factory: { url: factory.url, client: null, problem } };
+	return { ...report, factory: { url: factory.url, client: null, problem: failureText(me.failure) } };
 }
 
 /** Unix sockets take a short path: 104 bytes on macOS, 108 on Linux, the terminating NUL included. */
