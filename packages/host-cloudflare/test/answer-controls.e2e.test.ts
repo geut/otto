@@ -114,7 +114,11 @@ describe("a Needs you's controls in the phone app", () => {
 		expect(JSON.parse(args ?? "")).toEqual({ path: "yes.txt", content });
 		expect(await controls(page, yes).locator("img").count()).toBe(0);
 		expect(await controls(page, yes).locator(".decision").textContent()).toBe("Let Otto run write with exactly:");
-		expect(await controls(page, yes).locator("button:visible").allTextContents()).toEqual(["Go ahead", "Don't"]);
+		expect(await controls(page, yes).locator("button:visible").allTextContents()).toEqual([
+			"Go ahead",
+			"Don't",
+			"Dismiss",
+		]);
 		// The line's own preview of the call shows that character too.
 		const preview = page.locator("#log .line.otto").filter({ hasText: `[Needs you ${yes}:` });
 		expect(await preview.locator(".text").textContent()).toContain("\\u202e");
@@ -441,6 +445,622 @@ describe("a Needs you's controls in the phone app", () => {
 		expect(await landed.locator("button").count()).toBe(0);
 	}, 180_000);
 
+	describe("dismissing one", () => {
+		const DISMISSED = "Dismissed. Nothing was answered or run.";
+		const dismiss = (within: ReturnType<Page["locator"]>) => within.getByRole("button", { name: /^Dismiss: / });
+		/** Dismisses `ids` from the CLI, so a failed test leaves none open for the next. */
+		const closeAll = (...ids: string[]) => say(`/dismiss ${ids.join(" ")}`);
+		const linesWith = async (page: Page, text: string) =>
+			(await page.locator("#log .line > .text").allTextContents()).filter((line) => line.startsWith(text)).length;
+
+		it("closes a gated write on its line and a question in the picker, here and on another phone, and runs nothing", async () => {
+			const gated = await raise("write dismissed.txt: [disagree]");
+			const question = await raise("unsure PR 51");
+			const elsewhere = await browser.newContext({ viewport: { width: 360, height: 640 } });
+			try {
+				const page = await open();
+				const other = await elsewhere.newPage();
+				await other.goto(appUrl());
+				const count = (on: Page) => on.locator("#answer-count").textContent();
+				for (const each of [page, other]) await eventually(async () => expect(await count(each)).toBe("(2)"));
+
+				await dismiss(controls(page, gated)).click();
+				for (const each of [page, other]) {
+					await stateIs(each, gated, "dismissed", DISMISSED);
+					expect(await controls(each, gated).locator("button").count()).toBe(0);
+					await eventually(async () => expect(await count(each)).toBe("(1)"));
+				}
+
+				await page.locator("#answer-one").click();
+				await page.locator("#picker-list button").click();
+				const picked = page.locator("#picker-item .controls");
+				await dismiss(picked).click();
+				await eventually(async () => expect(await picked.locator(".state").textContent()).toBe(DISMISSED));
+				expect(await picked.locator("button").count()).toBe(0);
+				expect(await page.locator("#picker-answered").textContent()).toBe(
+					`${DISMISSED} Needs you: What to do about PR 51?`,
+				);
+				await page.locator("#picker-back").click();
+				await eventually(async () => expect(await page.locator("#picker-list button").count()).toBe(0));
+				await page.locator("#picker-close").click();
+				for (const each of [page, other]) {
+					await stateIs(each, question, "dismissed", DISMISSED);
+					await eventually(async () => expect(await each.locator("#answer-one").isVisible()).toBe(false));
+				}
+				expect(await say("/needs")).toBe("No Needs you is open.\n");
+
+				// Its old notification, while its line is shown and once it is older than the lines shown.
+				const says = `Dismissed: Needs you ${gated} was closed without an answer. Here is the Conversation.`;
+				for (const older of [false, true]) {
+					if (older) for (let i = 0; i < 52; i++) await say("/needs");
+					const landed = await open(`?needs-you=${gated}`);
+					await eventually(async () => expect(await landed.locator("#opened").textContent()).toBe(says));
+					if (older) expect(await controls(landed, gated).count()).toBe(0);
+					else await stateIs(landed, gated, "dismissed", DISMISSED);
+					expect(await landed.locator(".controls button").count()).toBe(0);
+					// What was closed before the page opened is no news.
+					expect(await landed.locator("#answered").textContent()).toBe("");
+					await landed.close();
+				}
+				expect(existsSync(inProject("dismissed.txt"))).toBe(false);
+			} finally {
+				await elsewhere.close();
+				await closeAll(gated, question);
+			}
+		}, 180_000);
+
+		it("works by keyboard alone where a notification lands, also above the lines shown, and tells a screen reader", async () => {
+			const near = await raise("unsure PR 52");
+			const older = await raise("unsure PR 53");
+			try {
+				const press = async (page: Page, name: string, key: string) => {
+					const focused = () => page.evaluate(() => document.activeElement?.getAttribute("aria-label"));
+					await eventually(async () => expect(await focused()).toMatch(/^Needs you: /));
+					for (let i = 0; i < 6 && (await focused()) !== name; i++) await page.keyboard.press("Tab");
+					expect(await focused()).toBe(name);
+					await page.keyboard.press(key);
+				};
+				const page = await open(`?needs-you=${near}`);
+				await press(page, "Dismiss: What to do about PR 52?", "Enter");
+				await stateIs(page, near, "dismissed", DISMISSED);
+				expect(await controls(page, near).evaluate((node) => node === document.activeElement)).toBe(true);
+				expect(await page.locator("#answered").textContent()).toBe(`${DISMISSED} Needs you: What to do about PR 52?`);
+
+				for (let i = 0; i < 52; i++) await say("/needs");
+				const above = await open(`?needs-you=${older}`);
+				await press(above, "Dismiss: What to do about PR 53?", "Space");
+				const landed = above.locator("#opened-controls .controls");
+				await eventually(async () => expect(await landed.locator(".state").textContent()).toBe(DISMISSED));
+				expect(await landed.locator("button").count()).toBe(0);
+				expect(await landed.evaluate((node) => node === document.activeElement)).toBe(true);
+				expect(await above.locator("#opened").textContent()).toBe(
+					`Needs you ${older} is older than the lines shown here.`,
+				);
+			} finally {
+				await closeAll(near, older);
+			}
+		}, 120_000);
+
+		it("sends one at a time, is not confirmed when the link drops, and trying again dismisses nothing twice", async () => {
+			const id = await raise("unsure PR 54");
+			try {
+				let swallow = true;
+				const sent: string[] = [];
+				let socket: WebSocketRoute | undefined;
+				await context.routeWebSocket(/\/chord$/, (ws) => {
+					socket = ws;
+					const server = ws.connectToServer();
+					ws.onMessage((message) => {
+						const requestId = /"requestId":"([^"]+)"/.exec(String(message))?.[1];
+						if (requestId !== undefined) sent.push(requestId);
+						if (!(swallow && requestId !== undefined)) server.send(message);
+					});
+					server.onMessage((message) => ws.send(message));
+				});
+				const page = await open();
+				await dismiss(controls(page, id)).click();
+				await stateIs(page, id, "dismissing", "Dismissing…");
+				const buttons = controls(page, id).locator("button:visible");
+				expect(await buttons.evaluateAll((all) => all.map((node) => node.ariaDisabled))).toEqual(Array(4).fill("true"));
+				await dismiss(controls(page, id)).click({ force: true });
+				await controls(page, id)
+					.getByRole("button", { name: /^Merge PR 54: / })
+					.click({ force: true });
+				await sleep(300);
+				expect(sent).toHaveLength(1);
+
+				swallow = false;
+				await socket?.close();
+				await eventually(async () => expect(await page.evaluate(() => document.body.dataset.reach)).toBe("up"));
+				await stateIs(page, id, "unconfirmed", /^Not confirmed: .* can't dismiss twice\.$/);
+				await controls(page, id)
+					.getByRole("button", { name: /^Try again: / })
+					.click();
+				await stateIs(page, id, "dismissed", DISMISSED);
+				expect(sent).toHaveLength(2);
+				expect(sent[1]).toBe(sent[0]);
+				await eventually(async () => expect(await linesWith(page, `Dismissed Needs you ${id}`)).toBe(1));
+			} finally {
+				await closeAll(id);
+			}
+		}, 60_000);
+
+		it("shows one Otto dismissed, whose word was lost, as not confirmed until Otto says so on reconnecting", async () => {
+			const id = await raise("unsure PR 55");
+			try {
+				let losing = false;
+				let socket: WebSocketRoute | undefined;
+				await context.routeWebSocket(/\/chord$/, (ws) => {
+					socket = ws;
+					const server = ws.connectToServer();
+					ws.onMessage((message) => server.send(message));
+					server.onMessage((message) => {
+						if (!losing) ws.send(message);
+					});
+				});
+				const page = await open();
+				await stateIs(page, id, "pending", /^$/);
+				losing = true;
+				await dismiss(controls(page, id)).click();
+				await eventually(async () => expect(await say("/needs")).toBe("No Needs you is open.\n"));
+				await stateIs(page, id, "dismissing", "Dismissing…");
+				await context.unrouteAll();
+				await context.routeWebSocket(/\/chord$/, (ws) => ws.close());
+				await socket?.close();
+				await stateIs(page, id, "unconfirmed", /^Not confirmed: the link to Otto dropped/);
+				await context.routeWebSocket(/\/chord$/, (ws) => void ws.connectToServer());
+				await stateIs(page, id, "dismissed", DISMISSED);
+			} finally {
+				await closeAll(id);
+			}
+		}, 60_000);
+
+		it("shows one answered elsewhere meanwhile as already answered, with that answer", async () => {
+			const id = await raise("unsure PR 56");
+			try {
+				let holding = false;
+				const held: Array<() => void> = [];
+				await context.routeWebSocket(/\/chord$/, (ws) => {
+					const server = ws.connectToServer();
+					ws.onMessage((message) => server.send(message));
+					server.onMessage((message) => {
+						if (holding) held.push(() => ws.send(message));
+						else ws.send(message);
+					});
+				});
+				const page = await open();
+				await stateIs(page, id, "pending", /^$/);
+				// The phone doesn't hear of the answer before it dismisses.
+				holding = true;
+				await say(`/answer ${id} 2`);
+				await dismiss(controls(page, id)).click();
+				await stateIs(page, id, "dismissing", "Dismissing…");
+				holding = false;
+				for (const send of held) send();
+				await stateIs(page, id, "already_answered", "Already answered: “Wait on PR 56”.");
+				expect(await linesWith(page, `Dismissed Needs you ${id}`)).toBe(0);
+			} finally {
+				await closeAll(id);
+			}
+		}, 60_000);
+
+		it("shows that answer also when Otto's word was lost and its lines are older than those shown", async () => {
+			const id = await raise("unsure PR 57");
+			try {
+				const pastTheWindow = async () => {
+					for (let i = 0; i < 52; i++) await say("/needs");
+				};
+				await pastTheWindow();
+				let losing = false;
+				let socket: WebSocketRoute | undefined;
+				await context.routeWebSocket(/\/chord$/, (ws) => {
+					socket = ws;
+					const server = ws.connectToServer();
+					ws.onMessage((message) => server.send(message));
+					server.onMessage((message) => {
+						if (!losing) ws.send(message);
+					});
+				});
+				const page = await open(`?needs-you=${id}`);
+				const landed = page.locator("#opened-controls .controls");
+				const landedIs = (state: string, status: RegExp) =>
+					eventually(async () => {
+						expect(await landed.getAttribute("data-state")).toBe(state);
+						expect(await landed.locator(".state").textContent()).toMatch(status);
+					});
+				await landedIs("pending", /^$/);
+				losing = true;
+				await say(`/answer ${id} 2`);
+				await dismiss(landed).click();
+				await landedIs("dismissing", /^Dismissing…$/);
+				await eventually(async () => expect(await say("/needs")).toBe("No Needs you is open.\n"));
+				await pastTheWindow();
+				await context.unrouteAll();
+				await context.routeWebSocket(/\/chord$/, (ws) => ws.close());
+				await socket?.close();
+				await landedIs("unconfirmed", /^Not confirmed: the link to Otto dropped/);
+				await context.routeWebSocket(/\/chord$/, (ws) => void ws.connectToServer());
+				await landedIs("already_answered", /^Already answered: “Wait on PR 57”\.$/);
+				expect(await landed.locator("button").count()).toBe(0);
+				expect(await linesWith(page, `Answered Needs you ${id}`)).toBe(0);
+			} finally {
+				await closeAll(id);
+			}
+		}, 180_000);
+	});
+
+	describe("dismissing all from the picker", () => {
+		const EFFECT = "They won't be answered or run, and nothing changes in Factory.";
+		const picker = (page: Page) => page.getByRole("dialog", { name: "Answer a Needs you" });
+		const confirmation = (page: Page) => page.getByRole("dialog", { name: "Dismiss all open Needs you items" });
+		const says = (page: Page, text: string | RegExp) =>
+			eventually(async () => expect(await confirmation(page).locator("#dismiss-all-text").textContent()).toMatch(text));
+		const button = (within: ReturnType<Page["locator"]>, name: string) =>
+			within.getByRole("button", { name, exact: true });
+		const isFocused = (locator: ReturnType<Page["locator"]>) =>
+			eventually(async () => expect(await locator.evaluate((node) => node === document.activeElement)).toBe(true));
+		const listed = (page: Page, count: number) =>
+			eventually(async () => expect(await page.locator("#picker-list button").count()).toBe(count));
+		/** The Conversation's lines that dismissed `id`. */
+		const dismissals = async (page: Page, id: string) =>
+			(await page.locator("#log .line > .text").allTextContents()).join("\n").split(`Dismissed Needs you ${id}`)
+				.length - 1;
+		/** Leaves none open for the next test. */
+		const closeAll = (...ids: string[]) => say(`/dismiss ${ids.join(" ")}`);
+		const openPicker = async (page: Page, count: number) => {
+			await page.getByRole("button", { name: `Answer a Needs you (${count})` }).click();
+			await listed(page, count);
+		};
+
+		it("closes exactly those counted, by keyboard alone, here and on another phone, and cancelling changes nothing", async () => {
+			const gated = await raise("write all.txt: [disagree]");
+			const question = await raise("unsure PR 61");
+			const ids = [gated, question];
+			const elsewhere = await browser.newContext({ viewport: { width: 360, height: 640 } });
+			try {
+				const other = await elsewhere.newPage();
+				await other.goto(appUrl());
+				const page = await open();
+				await eventually(async () => expect(await page.locator("#answer-count").textContent()).toBe("(2)"));
+				await page.locator("#answer-one").focus();
+				await page.keyboard.press("Enter");
+				await listed(page, 2);
+				const all = button(picker(page), "Dismiss all");
+				await isFocused(page.locator("#picker-list button").first());
+				await page.keyboard.press("Shift+Tab");
+				await isFocused(all);
+
+				// Escape, then Cancel.
+				for (const leave of ["Escape", "Enter"]) {
+					await page.keyboard.press("Enter");
+					await says(page, `2 Needs you items will close. ${EFFECT}`);
+					await isFocused(button(confirmation(page), "Cancel"));
+					expect(
+						await confirmation(page).evaluate((node) => (node as HTMLDialogElement).ariaDescribedByElements?.[0]?.id),
+					).toBe("dismiss-all-text");
+					await page.keyboard.press(leave);
+					await isFocused(all);
+					expect(await confirmation(page).count()).toBe(0);
+				}
+				await listed(page, 2);
+				for (const id of ids) expect(await say("/needs")).toContain(id);
+
+				await page.keyboard.press("Enter");
+				await says(page, /^2 Needs you items will close/);
+				const box = await confirmation(page).boundingBox();
+				expect((box?.x ?? -1) >= 0 && (box?.x ?? 0) + (box?.width ?? 999) <= 360).toBe(true);
+				// Raised while the owner decides: not one of those.
+				const later = await raise("unsure PR 62");
+				ids.push(later);
+				await listed(page, 3);
+				await says(page, /^2 Needs you items will close/);
+				await page.keyboard.press("Tab");
+				await isFocused(button(confirmation(page), "Dismiss 2 items"));
+				await page.keyboard.press("Enter");
+				await says(page, /^Dismissed 2 Needs you items\. Nothing was answered or run\.$/);
+				await isFocused(button(confirmation(page), "Close"));
+				await page.keyboard.press("Enter");
+				await isFocused(all);
+				await listed(page, 1);
+				expect(await page.locator("#picker-list").textContent()).toContain(later);
+				for (const each of [page, other]) {
+					for (const id of [gated, question]) {
+						await stateIs(each, id, "dismissed", /^Dismissed\. Nothing was answered or run\.$/);
+					}
+					await stateIs(each, later, "pending", /^$/);
+				}
+				const stillOpen = await say("/needs");
+				expect([gated, question, later].map((id) => stillOpen.includes(id))).toEqual([false, false, true]);
+
+				// With the last one closed elsewhere, there is nothing to dismiss.
+				await closeAll(later);
+				await listed(page, 0);
+				expect(await all.count()).toBe(0);
+				await isFocused(button(picker(page), "Close"));
+				expect(existsSync(inProject("all.txt"))).toBe(false);
+			} finally {
+				await elsewhere.close();
+				await closeAll(...ids);
+			}
+		}, 120_000);
+
+		it("leaves one answered elsewhere while confirming as answered, and says so", async () => {
+			const answered = await raise("unsure PR 63");
+			const left = await raise("unsure PR 64");
+			try {
+				const page = await open();
+				await openPicker(page, 2);
+				await button(picker(page), "Dismiss all").click();
+				await says(page, /^2 Needs you items will close/);
+				await button(confirmation(page), "Cancel").click();
+				// A double tap doesn't confirm what it opened.
+				await button(picker(page), "Dismiss all").dblclick();
+				await sleep(300);
+				await page.keyboard.press("Escape");
+				await page.locator("#picker").evaluate((node) => (node as HTMLDialogElement).close());
+				await openPicker(page, 2);
+				await button(picker(page), "Dismiss all").click();
+				await says(page, /^2 Needs you items will close/);
+				await say(`/answer ${answered} 2`);
+				// Nor does a double tap here close what it came to.
+				await button(confirmation(page), "Dismiss 2 items").dblclick();
+				await sleep(300);
+				await says(
+					page,
+					/^Dismissed 1 Needs you\. Nothing was answered or run\. 1 was already answered, and left as answered\.$/,
+				);
+				await button(confirmation(page), "Close").click();
+				await isFocused(button(picker(page), "Close"));
+				await stateIs(page, answered, "already_answered", "Already answered: “Wait on PR 63”.");
+				await stateIs(page, left, "dismissed", /^Dismissed/);
+			} finally {
+				await closeAll(answered, left);
+			}
+		}, 60_000);
+
+		it.each([
+			["Otto never got it", 65, "request"],
+			["Otto's word on it was lost", 67, "result"],
+		] as const)(
+			"isn't confirmed when the link drops and %s, and trying again dismisses nothing twice",
+			async (_, pr, lost) => {
+				const ids = [await raise(`unsure PR ${pr}`), await raise(`unsure PR ${pr + 1}`)];
+				try {
+					let losing = false;
+					const sent: string[] = [];
+					let socket: WebSocketRoute | undefined;
+					await context.routeWebSocket(/\/chord$/, (ws) => {
+						socket = ws;
+						const server = ws.connectToServer();
+						ws.onMessage((message) => {
+							const requestId = /"requestId":"([^"]+)"/.exec(String(message))?.[1];
+							if (requestId !== undefined) sent.push(requestId);
+							if (!(losing && lost === "request" && requestId !== undefined)) server.send(message);
+						});
+						server.onMessage((message) => {
+							if (!(losing && lost === "result")) ws.send(message);
+						});
+					});
+					const page = await open();
+					await openPicker(page, 2);
+					await button(picker(page), "Dismiss all").click();
+					losing = true;
+					await button(confirmation(page), "Dismiss 2 items").click();
+					await says(page, /^Dismissing these 2 Needs you items…$/);
+					const sending = button(confirmation(page), "Dismissing…");
+					expect(await sending.getAttribute("aria-disabled")).toBe("true");
+					await sending.click({ force: true });
+					await sleep(300);
+					expect(sent).toHaveLength(1);
+					if (lost === "result") {
+						await eventually(async () => expect(await say("/needs")).toBe("No Needs you is open.\n"));
+					}
+
+					losing = false;
+					await socket?.close();
+					await says(page, /^Not confirmed: the link to Otto dropped .* can't dismiss twice\./);
+					await eventually(async () => expect(await page.evaluate(() => document.body.dataset.reach)).toBe("up"));
+					await button(confirmation(page), "Try again").click();
+					await says(page, /^Dismissed 2 Needs you items\. Nothing was answered or run\.$/);
+					expect(sent).toHaveLength(2);
+					expect(sent[1]).toBe(sent[0]);
+					for (const id of ids) {
+						await stateIs(page, id, "dismissed", /^Dismissed/);
+						await eventually(async () => expect(await dismissals(page, id)).toBe(1));
+					}
+				} finally {
+					await closeAll(...ids);
+				}
+			},
+			60_000,
+		);
+
+		it.each([
+			["before the link drops", 71],
+			["once it says not confirmed", 73],
+		] as const)(
+			"keeps one Otto never confirmed to try again when its dialog is left %s",
+			async (when, pr) => {
+				const answered = await raise(`unsure PR ${pr}`);
+				const left = await raise(`unsure PR ${pr + 1}`);
+				let later: string | undefined;
+				try {
+					let losing = false;
+					const sent: string[] = [];
+					let socket: WebSocketRoute | undefined;
+					await context.routeWebSocket(/\/chord$/, (ws) => {
+						socket = ws;
+						const server = ws.connectToServer();
+						ws.onMessage((message) => {
+							const requestId = /"requestId":"([^"]+)"/.exec(String(message))?.[1];
+							if (requestId !== undefined) sent.push(requestId);
+							server.send(message);
+						});
+						server.onMessage((message) => {
+							if (!losing) ws.send(message);
+						});
+					});
+					const page = await open();
+					await openPicker(page, 2);
+					await button(picker(page), "Dismiss all").click();
+					losing = true;
+					await say(`/answer ${answered} 2`);
+					await button(confirmation(page), "Dismiss 2 items").click();
+					await says(page, /^Dismissing/);
+					await eventually(async () => expect(await say("/needs")).toBe("No Needs you is open.\n"));
+					const drop = async () => {
+						losing = false;
+						await socket?.close();
+					};
+					if (when === "before the link drops") {
+						await page.keyboard.press("Escape");
+						await drop();
+						await eventually(async () =>
+							expect(await page.locator("#picker-answered").textContent()).toMatch(/^Not confirmed: /),
+						);
+					} else {
+						await drop();
+						await says(page, /^Not confirmed: /);
+						await button(confirmation(page), "Close").click();
+					}
+
+					// Linked again, nothing is open any more: it is still there to try again, from the composer too.
+					const all = button(picker(page), "Dismiss all");
+					const kept = button(picker(page), "Not confirmed: dismissing 2 items");
+					await listed(page, 0);
+					await isFocused(kept);
+					expect(await all.count()).toBe(0);
+
+					// With another open, "Dismiss all" is about that one, and the one not confirmed stays beside it.
+					later = await raise(`unsure PR ${pr + 10}`);
+					await listed(page, 1);
+					await all.click();
+					await says(page, /^1 Needs you will close\./);
+					await button(confirmation(page), "Cancel").click();
+					await isFocused(all);
+					expect(await kept.isVisible()).toBe(true);
+					await closeAll(later);
+					await listed(page, 0);
+					await isFocused(kept);
+					expect(await all.count()).toBe(0);
+					await page.keyboard.press("Escape");
+					await page.getByRole("button", { name: "Answer a Needs you (0) · not confirmed" }).click();
+					expect(await all.count()).toBe(0);
+					await kept.click();
+					await says(page, /^Not confirmed: .* these 2 Needs you items\./);
+					await button(confirmation(page), "Try again").click();
+					await says(
+						page,
+						/^Dismissed 1 Needs you\. Nothing was answered or run\. 1 was already answered, and left as answered\.$/,
+					);
+					expect(sent).toHaveLength(2);
+					expect(sent[1]).toBe(sent[0]);
+					expect(await dismissals(page, left)).toBe(1);
+
+					// Settled, it is gone.
+					await button(confirmation(page), "Close").click();
+					await isFocused(button(picker(page), "Close"));
+					for (const id of ["#dismiss-all", "#dismiss-all-kept"]) {
+						expect(await page.locator(id).isVisible()).toBe(false);
+					}
+					await page.keyboard.press("Escape");
+					await eventually(async () => expect(await page.locator("#answer-one").isVisible()).toBe(false));
+				} finally {
+					await closeAll(answered, left, ...(later === undefined ? [] : [later]));
+				}
+			},
+			60_000,
+		);
+
+		it("tells what came of one left on its way while another is being confirmed, in that dialog", async () => {
+			const ids = [await raise("unsure PR 91"), await raise("unsure PR 92")];
+			try {
+				let holding = true;
+				const held: Array<() => void> = [];
+				await context.routeWebSocket(/\/chord$/, (ws) => {
+					const server = ws.connectToServer();
+					ws.onMessage((message) => server.send(message));
+					// Only Otto's reply to the dismissal waits: the list goes on changing.
+					server.onMessage((message) => {
+						if (holding && String(message).includes('"result":"dismissed"')) held.push(() => ws.send(message));
+						else ws.send(message);
+					});
+				});
+				const page = await open();
+				await openPicker(page, 2);
+				await button(picker(page), "Dismiss all").click();
+				await button(confirmation(page), "Dismiss 2 items").click();
+				await says(page, /^Dismissing/);
+				await eventually(() => expect(held).toHaveLength(1));
+				await page.keyboard.press("Escape");
+				await isFocused(button(picker(page), "Dismissing 2 items…"));
+
+				ids.push(await raise("unsure PR 93"));
+				await listed(page, 1);
+				await button(picker(page), "Dismiss all").click();
+				await says(page, /^1 Needs you will close\./);
+				// By its role, so only where the open modal lets a screen reader reach.
+				const told = confirmation(page).getByRole("status").filter({ hasText: "Dismissed 2 Needs you items." });
+				expect(await told.count()).toBe(0);
+				holding = false;
+				for (const send of held) send();
+				await eventually(async () =>
+					expect(await told.textContent()).toBe("Dismissed 2 Needs you items. Nothing was answered or run."),
+				);
+				// The new confirmation is as it was, and still for its own item.
+				await says(page, /^1 Needs you will close\. It won't be answered or run, and nothing changes in Factory\.$/);
+				await isFocused(button(confirmation(page), "Cancel"));
+				await button(confirmation(page), "Dismiss 1 item").click();
+				await says(page, /^Dismissed 1 Needs you\. Nothing was answered or run\.$/);
+				await button(confirmation(page), "Close").click();
+				await listed(page, 0);
+				expect(await page.locator("#dismiss-all-kept").isVisible()).toBe(false);
+			} finally {
+				await closeAll(...ids);
+			}
+		}, 60_000);
+
+		it("goes on when its dialog is left while on its way, and is told where the owner is then", async () => {
+			const ids = [await raise("unsure PR 69"), await raise("unsure PR 70")];
+			try {
+				let holding = false;
+				const held: Array<() => void> = [];
+				await context.routeWebSocket(/\/chord$/, (ws) => {
+					const server = ws.connectToServer();
+					ws.onMessage((message) => server.send(message));
+					server.onMessage((message) => {
+						if (holding) held.push(() => ws.send(message));
+						else ws.send(message);
+					});
+				});
+				const page = await open();
+				await openPicker(page, 2);
+				await button(picker(page), "Dismiss all").click();
+				holding = true;
+				await button(confirmation(page), "Dismiss 2 items").click();
+				await says(page, /^Dismissing/);
+				await page.keyboard.press("Escape");
+				await isFocused(button(picker(page), "Dismissing 2 items…"));
+				expect(await page.locator("#picker-list").textContent()).toContain("dismissing it");
+				// Opened again, it is the same one.
+				await page.keyboard.press("Enter");
+				await says(page, /^Dismissing/);
+				await page.keyboard.press("Escape");
+				holding = false;
+				for (const send of held) send();
+				await eventually(async () =>
+					expect(await page.locator("#picker-answered").textContent()).toBe(
+						"Dismissed 2 Needs you items. Nothing was answered or run.",
+					),
+				);
+				await listed(page, 0);
+				await isFocused(button(picker(page), "Close"));
+			} finally {
+				await closeAll(...ids);
+			}
+		}, 60_000);
+	});
+
 	describe("picking one from the composer", () => {
 		const picker = (page: Page) => page.getByRole("dialog", { name: "Answer a Needs you" });
 		const entries = (page: Page) => picker(page).getByRole("listitem").getByRole("button");
@@ -488,7 +1108,7 @@ describe("a Needs you's controls in the phone app", () => {
 				path: "picked.txt",
 				content: "[disagree]",
 			});
-			expect(await picked.locator("button:visible").allTextContents()).toEqual(["Go ahead", "Don't"]);
+			expect(await picked.locator("button:visible").allTextContents()).toEqual(["Go ahead", "Don't", "Dismiss"]);
 			await picked.getByRole("button", { name: /^Don't: / }).click();
 			await pickedIs(page, "answered", "Answered: “don't”.");
 			await picker(page).getByRole("button", { name: "Back to the list" }).click();

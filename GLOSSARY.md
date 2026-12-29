@@ -36,6 +36,10 @@ _Avoid_: review (a factory stage), approval, check
 A decision Otto hands to its owner because it is unsure or the Second opinion disagreed. It comes with the options and Otto's reasoning.
 _Avoid_: escalation, alert, handoff (a ticket's handoff to its owner), pause (a ticket stopped for an answer)
 
+**Dismiss**:
+To close a Needs you without answering it, because the owner handled it elsewhere or no longer cares. Otto does nothing with a **Dismissed** one, and doesn't ask it again.
+_Avoid_: resolve, decline (that is an answer), delete, clear
+
 **Judgment event**:
 A factory event that may call for a decision, such as an agent's question, a failure, a limit reached, or a handoff. Only these wake Otto; every other event is routine and only updates the snapshot.
 _Avoid_: alert, notification, trigger

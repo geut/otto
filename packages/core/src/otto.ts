@@ -48,7 +48,15 @@ import {
 } from "./budget.ts";
 import { applyCharacter, type CharacterCommand, CharacterDoc, characterCommand, nameIn } from "./character.ts";
 import { DEFAULT_NAME } from "./character-contract.ts";
-import { type AnswerOutcome, type AnswerRequest, needsYouText, type OttoPrincipal } from "./conversation.ts";
+import {
+	type AnswerOutcome,
+	type AnswerRequest,
+	type Dismissal,
+	type DismissRequest,
+	type NeedsYouStatus,
+	needsYouText,
+	type OttoPrincipal,
+} from "./conversation.ts";
 import {
 	applyDigest,
 	composeDigest,
@@ -103,7 +111,8 @@ import {
 	answerNeedsYou,
 	answerText,
 	checkAnswer,
-	deliverAnswer,
+	dismissNeedsYou,
+	dismissText,
 	markChecked,
 	NeedsYou,
 	type NeedsYouCommand,
@@ -116,9 +125,11 @@ import {
 	needsYouUsage,
 	openNeedsYou,
 	outcomeOf,
-	pendingAnswers,
+	pendingWaiters,
+	statusesOf,
 	takeAnswer,
 	uncheckedResumes,
+	wakeWaiter,
 	whichText,
 } from "./needs-you.ts";
 import { NO_NOTION, type NotionReads, notionExtension } from "./notion.ts";
@@ -409,8 +420,9 @@ export class Otto {
 			// Today's spend counts from here when Otto has no day yet, or from now when its day is past.
 			await otto.#startDay();
 			harness.resume();
-			// An `/answer` whose reply was stored before the last process stopped, and not delivered to its waiter yet.
-			await otto.#deliverAnswers();
+			// An `/answer` or `/dismiss` whose reply was stored before the last process stopped, and not delivered to its
+			// waiter yet.
+			await otto.#wakeWaiters();
 			// Resumed runs a stopped process delivered, whose budget check it never ran.
 			await otto.#checkResumes();
 			// Digests posted whose proposal run a stopped process never admitted, or never saw end.
@@ -435,8 +447,8 @@ export class Otto {
 			await this.#wakeHost({ ...this.#harness.wake(), active: true });
 			this.#harness.resume();
 		});
-		// An `/answer` recorded before this process stopped (or failed) and not delivered to its waiter yet.
-		await this.#deliverAnswers();
+		// An `/answer` or `/dismiss` recorded before this process stopped (or failed) and not delivered to its waiter yet.
+		await this.#wakeWaiters();
 		await this.#proposeForDigests();
 	}
 
@@ -496,7 +508,7 @@ export class Otto {
 			}, context);
 			if (id !== undefined) return this.#harness.submission(id, context);
 			// Nothing started here: the host's wake-up goes back to what is due, unless an answer is still to be delivered.
-			if ((await this.#pendingAnswers()).length === 0) this.#restore = true;
+			if ((await this.#pendingWaiters()).length === 0) this.#restore = true;
 			return undefined;
 		});
 		if (submission === undefined) {
@@ -690,6 +702,8 @@ export class Otto {
 				// As a say through the bridge, under a fresh say ID: its outcome is this submission's own answer.
 				ask: (text) => this.say({ sayId: newSayId(), text }),
 				answerNeedsYou: (request) => this.answerRequest(request),
+				dismissNeedsYou: (request) => this.dismissRequest(request),
+				needsYouStatus: (ids) => this.needsYouStatus(ids),
 				onError: options.onError,
 				reach: this.#reach,
 				subscribe: async (subscription) => {
@@ -1096,17 +1110,19 @@ export class Otto {
 	}
 
 	/**
-	 * Answer an owner command (`/audit`, `/budget`, `/character`, `/digest`, `/memory`, `/needs`, `/answer`, or a plain
-	 * reply to a Needs you, see `#plainReply`) without the model: the line and
-	 * Otto's reply go in the Conversation as one entry (an owner line and Otto's), in the commit that reads or changes what it is about. A
-	 * `requestId` seen before finds the line and reply stored then instead, or undefined when the model got that line, and
-	 * nothing is done here. Only an answer starts work: the answer it takes is
-	 * delivered to the Needs you's waiter after the reply is stored, with the host's wake-up armed first.
+	 * Answer an owner command (`/audit`, `/budget`, `/character`, `/digest`, `/memory`, `/needs`, `/answer`, `/dismiss`, or
+	 * a plain reply to a Needs you, see `#plainReply`) without the model: the line and Otto's reply go in the Conversation
+	 * as one entry (an owner line and Otto's), in the commit that reads or changes what it is about. A `requestId` seen before finds the line and reply stored then instead, or undefined when the model got that line, and
+	 * nothing is done here. Only an answer or a dismissal starts anything: the waiter of each Needs you it closes is woken
+	 * after the reply is stored, with the host's wake-up armed first, to resume the work or, dismissed, only to end.
+	 * With `unlessDismissed`, an answer the write finds its Needs you dismissed for stores nothing: only its outcome is
+	 * returned.
 	 */
 	async #ownerCommand(
 		command: OwnerCommand,
 		text: string,
 		requestId: string | undefined,
+		{ unlessDismissed = false } = {},
 	): Promise<OwnerCommandData | undefined> {
 		const needs = command.kind === "needs" ? command.command : undefined;
 		// Read committed Memory, or the audit log, before opening the Conversation write transaction.
@@ -1139,6 +1155,7 @@ export class Otto {
 												? await applyCharacter(tx, command.command)
 												: (read ?? ""),
 								};
+				if (unlessDismissed && data.outcome?.result === "dismissed") return data;
 				await this.#root.admit(tx, {
 					type: "write",
 					entry: { kind: OWNER_COMMAND_ENTRY, data },
@@ -1146,23 +1163,29 @@ export class Otto {
 				});
 				return data;
 			}, context);
-		if (needs?.kind !== "answer") return write();
-		// An answer that takes nothing (unknown, already answered, invalid, or this say's own, stored before) starts no work:
-		// the host's wake-up is left as it is. One that will take it arms the host before the commit that records it, so a
-		// process that stops between that commit and the delivery comes back (`resume`, `open`) and delivers it.
-		const valid = await this.#root.commit(
-			async (tx) => "record" in checkAnswer((await tx.doc(NeedsYou)) as NeedsYouValue, needs.id, needs.answer),
-			context,
-		);
+		if (needs?.kind !== "answer" && needs?.kind !== "dismiss") return write();
+		// An answer that takes nothing (unknown, already answered, dismissed, invalid, or this say's own, stored before), or a
+		// dismissal that closes nothing, starts no work: the host's wake-up is left as it is. One that will close a Needs you
+		// arms the host before the commit that records it, so a process that stops between that commit and the delivery
+		// comes back (`resume`, `open`) and delivers it.
+		const closes = await this.#root.commit(async (tx) => {
+			const doc = (await tx.doc(NeedsYou)) as NeedsYouValue;
+			if (needs.kind === "answer") return "record" in checkAnswer(doc, needs.id, needs.answer);
+			return openNeedsYou(doc).some(({ id }) => needs.ids.includes(id));
+		}, context);
 		// Only a request whose own answer was recorded delivers: any other leaves the answers still pending to theirs, or to
 		// `resume`. An `/answer` stored before outcomes were kept has none, and may be one that was recorded; a plain reply
 		// without one was asked which it means.
-		const recorded = ({ outcome }: OwnerCommandData) =>
-			outcome === undefined ? !("line" in needs) : outcome.result === "answered";
-		/** Deliver the answer `data` recorded, and no other. Whether it did. */
+		const closedBy = ({ outcome, dismissals = [], needsYou }: OwnerCommandData): string[] => {
+			if (needs.kind === "dismiss")
+				return dismissals.filter(({ result }) => result === "dismissed").map((dismissal) => dismissal.needsYou);
+			const recorded = outcome === undefined ? !("line" in needs) : outcome.result === "answered";
+			return recorded ? [needsYou ?? needs.id] : [];
+		};
+		/** Wake the waiters of the Needs you items `data` closed, and no other. Whether it did. */
 		const deliver = async (data: OwnerCommandData | undefined) =>
-			data !== undefined && recorded(data) && (await this.#deliverAnswers(data.needsYou ?? needs.id));
-		if (!valid) {
+			data !== undefined && (await this.#wakeWaiters(closedBy(data)));
+		if (!closes) {
 			const data = await write();
 			// The same say before a restart may have taken an answer it never delivered.
 			await deliver(data);
@@ -1171,11 +1194,11 @@ export class Otto {
 		return this.#admission(async () => {
 			await this.#wakeHost({ ...this.#harness.wake(), active: true });
 			const data = await write();
-			// The answer taken above resumes the work now. Taken meanwhile by another caller, or by another copy of this
-			// request: nothing started here, so the host's wake-up goes back to what is due once no other call is in flight
-			// (see `answer`). While another answer is still pending, the host stays armed instead: its wake-up delivers that
-			// one (`resume`).
-			if (!(await deliver(data)) && (await this.#pendingAnswers()).length === 0) this.#restore = true;
+			// The answer taken above resumes the work now, and a dismissed item's waiter ends. Closed
+			// meanwhile by another caller, or by another copy of this request: nothing started here, so the host's wake-up goes
+			// back to what is due once no other call is in flight (see `answer`). While another waiter is still to be woken, the
+			// host stays armed instead: its wake-up sees to that one (`resume`).
+			if (!(await deliver(data)) && (await this.#pendingWaiters()).length === 0) this.#restore = true;
 			return data;
 		});
 	}
@@ -1197,7 +1220,7 @@ export class Otto {
 		}, context);
 		if (known) {
 			// Before a restart, it may have taken an answer it never delivered.
-			if (stored?.needsYou !== undefined) await this.#deliverAnswers(stored.needsYou);
+			if (stored?.needsYou !== undefined) await this.#wakeWaiters([stored.needsYou]);
 			return stored;
 		}
 		if (reply === undefined) return undefined;
@@ -1228,11 +1251,14 @@ export class Otto {
 		return { text, reply, ...(notify ? { notice: budgetNotice(today, spent, limit) } : {}) };
 	}
 
-	/** The reply to a `/needs` or `/answer` line, or a plain reply, in `tx`: the open items, or what the answer came to. */
+	/**
+	 * The reply to a `/needs`, `/answer` or `/dismiss` line, or a plain reply, in `tx`: the open items, or what the answer
+	 * or each dismissal came to.
+	 */
 	async #needsYouReply(
 		tx: Tx,
 		command: Extract<OwnerCommand, { kind: "needs" }>["command"],
-	): Promise<Pick<OwnerCommandData, "reply" | "outcome" | "needsYou">> {
+	): Promise<Pick<OwnerCommandData, "reply" | "outcome" | "dismissals" | "needsYou">> {
 		switch (command.kind) {
 			case "list":
 				return { reply: needsYouListText(openNeedsYou((await tx.doc(NeedsYou)) as NeedsYouValue)) };
@@ -1251,6 +1277,11 @@ export class Otto {
 					...(result.result === "answered" ? { needsYou: result.item.id } : {}),
 				};
 			}
+			case "dismiss": {
+				const dismissals: Dismissal[] = [];
+				for (const id of command.ids) dismissals.push(await dismissNeedsYou(tx, id));
+				return { reply: dismissText(dismissals), dismissals };
+			}
 			case "malformed":
 				return { reply: needsYouUsage(command.command) };
 			default: {
@@ -1260,19 +1291,21 @@ export class Otto {
 		}
 	}
 
-	/** The Needs you items whose recorded answer is not delivered to its waiter yet. */
-	#pendingAnswers(): Promise<string[]> {
-		return this.#root.commit(async (tx) => pendingAnswers((await tx.doc(NeedsYou)) as NeedsYouValue), context);
+	/** The Needs you items whose recorded answer or dismissal is not delivered to its waiter yet. */
+	#pendingWaiters(): Promise<string[]> {
+		return this.#root.commit(async (tx) => pendingWaiters((await tx.doc(NeedsYou)) as NeedsYouValue), context);
 	}
 
 	/**
-	 * Deliver the answers owner commands took and haven't delivered yet (see `takeAnswer`), each to its waiter in a commit
-	 * of its own, with the host's wake-up armed first: each wakes its waiter, which resumes the work, and the budget is
-	 * checked once that run is answered, as after an owner's line. Nothing pending leaves the host's wake-up as it is.
-	 * Whether it delivered any. With `only`, it sees to that Needs you's answer and leaves the others as they are.
+	 * Wake the waiters of the Needs you items owner commands closed and haven't told them yet (see `takeAnswer`,
+	 * `dismissNeedsYou`), each in a commit of its own, with the host's wake-up armed first. An answered one's resumes the
+	 * work, and the budget is checked once that run is answered, as after an owner's line; a dismissed one's only ends.
+	 * Nothing pending leaves the host's wake-up as it is. Whether it woke any. With `only`, it sees to those Needs you
+	 * items and leaves the others as they are.
 	 */
-	async #deliverAnswers(only?: string): Promise<boolean> {
-		const pending = (await this.#pendingAnswers()).filter((id) => only === undefined || id === only);
+	async #wakeWaiters(only?: readonly string[]): Promise<boolean> {
+		if (only?.length === 0) return false;
+		const pending = (await this.#pendingWaiters()).filter((id) => only === undefined || only.includes(id));
 		if (pending.length === 0) return false;
 		return this.#admission(async () => {
 			await this.#wakeHost({ ...this.#harness.wake(), active: true });
@@ -1280,14 +1313,14 @@ export class Otto {
 			await this.#startDay();
 			let delivered = false;
 			for (const id of pending) {
-				const waiter = await this.#root.commit((tx) => deliverAnswer(tx, id), context);
+				const waiter = await this.#root.commit((tx) => wakeWaiter(tx, id), context);
 				if (waiter === undefined) continue;
 				delivered = true;
 			}
 			await this.#checkResumes();
 			// Delivered meanwhile by another caller: nothing started here (see `answer`). The host stays armed for an answer
 			// still pending.
-			if (!delivered && (await this.#pendingAnswers()).length === 0) this.#restore = true;
+			if (!delivered && (await this.#pendingWaiters()).length === 0) this.#restore = true;
 			return delivered;
 		});
 	}
@@ -1326,7 +1359,8 @@ export class Otto {
 	/**
 	 * Answer one Needs you as the owner's `/answer` line does, for a client that needs to know what it came to: the line
 	 * and Otto's reply go in the Conversation, and a recorded answer resumes the work. The same `requestId` again for the
-	 * same Needs you, also after a restart, resolves to the first outcome, writes nothing and resumes nothing more.
+	 * same Needs you, also after a restart, resolves to the first outcome, writes nothing and resumes nothing more. An
+	 * answer to a dismissed Needs you resolves to `dismissed` and writes nothing at all.
 	 */
 	async answerRequest(request: AnswerRequest): Promise<AnswerOutcome> {
 		const id = this.#scrub(request.needsYou);
@@ -1335,22 +1369,39 @@ export class Otto {
 			{ kind: "needs", command: { kind: "answer", id, answer } },
 			`/answer ${id} ${answer}`.trimEnd(),
 			`answer:${JSON.stringify([id, request.requestId])}`,
+			{ unlessDismissed: true },
 		);
 		if (answered?.outcome === undefined) throw new Error("an /answer was stored without its outcome");
 		return answered.outcome;
 	}
 
 	/**
+	 * Dismiss the named Needs you items as the owner's `/dismiss` line does, for a client that needs to know what each came
+	 * to, each ID once: the line and Otto's reply go in the Conversation, and nothing resumes. The same `requestId` again
+	 * for the same set of items, in any order and also after a restart, resolves to the first results and writes nothing.
+	 */
+	async dismissRequest(request: DismissRequest): Promise<Dismissal[]> {
+		const ids = [...new Set(request.needsYou.map((id) => this.#scrub(id)))];
+		const dismissed = await this.#ownerCommand(
+			{ kind: "needs", command: { kind: "dismiss", ids } },
+			`/dismiss ${ids.join(" ")}`,
+			`dismiss:${JSON.stringify([ids.toSorted(), request.requestId])}`,
+		);
+		if (dismissed?.dismissals === undefined) throw new Error("a /dismiss was stored without its results");
+		return dismissed.dismissals;
+	}
+
+	/**
 	 * Answer the Needs you `id` with an option's number (1-based) or the owner's own words. The answer wakes its waiter,
 	 * which admits a follow-up input carrying the decision, the options, Otto's reasoning and the answer, and Otto
 	 * carries on with that choice in a new run. That run is the owner's own work: it runs whatever the daily budget says.
-	 * Resolves once the answer is stored: `already_answered` for one answered before, `not_found` for an unknown ID,
-	 * `invalid` for an empty answer or an option number out of range.
+	 * Resolves once the answer is stored: `already_answered` for one answered before, `dismissed` for a dismissed one,
+	 * `not_found` for an unknown ID, `invalid` for an empty answer or an option number out of range.
 	 */
 	async answer(id: string, said: string): Promise<AnswerResult> {
 		const answer = this.#scrub(said);
-		// An answer that delivers nothing (unknown, already answered, invalid) starts no work: the host's wake-up is left
-		// as it is, so an idle Otto stays idle.
+		// An answer that delivers nothing (unknown, already answered, dismissed, invalid) starts no work: the host's
+		// wake-up is left as it is, so an idle Otto stays idle.
 		const checked = await this.#root.commit(
 			async (tx) => checkAnswer((await tx.doc(NeedsYou)) as NeedsYouValue, id, answer),
 			context,
@@ -1450,6 +1501,11 @@ export class Otto {
 	/** The open Needs you items, oldest first, with their decision, options and Otto's reasoning. */
 	async needsYou(): Promise<NeedsYouItem[]> {
 		return this.#root.commit(async (tx) => openNeedsYou((await tx.doc(NeedsYou)) as NeedsYouValue), context);
+	}
+
+	/** Where each Needs you in `ids` stands, in that order: open, answered, dismissed or not found. */
+	async needsYouStatus(ids: readonly string[]): Promise<NeedsYouStatus[]> {
+		return this.#root.commit(async (tx) => statusesOf((await tx.doc(NeedsYou)) as NeedsYouValue, ids), context);
 	}
 
 	/** The audit log's newest `limit` records, newest first; those older than the record `before`, when given. */

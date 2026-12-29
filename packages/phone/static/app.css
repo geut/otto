@@ -461,6 +461,23 @@ ol {
 	margin-top: 0.5rem;
 }
 
+/*
+ * Closes the Needs you unanswered: apart from the answers, and quieter. Without a border, the room around its words sets
+ * it apart, so it takes little of a phone's height: a question's line still fits the view a notification lands in.
+ */
+.line .controls .apart {
+	margin: -0.25rem 0 -0.5rem;
+}
+
+.controls button.dismiss,
+#picker .controls button.dismiss {
+	padding: 0.25rem 0.75rem 0.25rem 0;
+	border-color: transparent;
+	font-size: 0.875rem;
+	text-decoration: underline;
+	text-underline-offset: 0.2em;
+}
+
 .controls:focus,
 .controls :focus-visible {
 	outline: 2px solid var(--accent);
@@ -538,7 +555,8 @@ ol {
 }
 
 #answer-one,
-#picker button {
+#picker button,
+#dismiss-all-dialog button {
 	font: inherit;
 	font-size: 0.9375rem;
 	min-height: 2.75rem;
@@ -572,12 +590,14 @@ ol {
 }
 
 #answer-one[hidden],
-#picker [hidden] {
+#picker [hidden],
+#dismiss-all-dialog [hidden] {
 	display: none;
 }
 
-/* The picker, within what is visible above an open on-screen keyboard. */
-#picker {
+/* The picker, and its "Dismiss all" confirmation over it, within what is visible above an open on-screen keyboard. */
+#picker,
+#dismiss-all-dialog {
 	position: fixed;
 	top: calc(var(--visible-top) + env(safe-area-inset-top) + 0.5rem);
 	bottom: auto;
@@ -595,7 +615,8 @@ ol {
 	color: var(--fg);
 }
 
-#picker::backdrop {
+#picker::backdrop,
+#dismiss-all-dialog::backdrop {
 	background: rgb(0 0 0 / 50%);
 }
 
@@ -606,7 +627,8 @@ ol {
 	gap: 0.75rem;
 }
 
-#picker h2 {
+#picker h2,
+#dismiss-all-dialog h2 {
 	margin: 0;
 	font-size: 1.125rem;
 }
@@ -627,7 +649,8 @@ ol {
 	list-style: none;
 }
 
-#picker button:focus-visible {
+#picker button:focus-visible,
+#dismiss-all-dialog button:focus-visible {
 	outline: 2px solid var(--accent);
 	outline-offset: 2px;
 }
@@ -653,6 +676,41 @@ ol {
 	margin-top: 0.25rem;
 	color: var(--muted);
 	font-size: 0.875rem;
+}
+
+#dismiss-all-kept {
+	display: block;
+	margin-top: 0.5rem;
+}
+
+/* Quieter than the entries below them. */
+#picker #dismiss-all,
+#picker #dismiss-all-kept {
+	border-color: var(--muted);
+	font-size: 0.875rem;
+}
+
+#dismiss-all-text {
+	margin: 0.5rem 0 0.75rem;
+	overflow-wrap: anywhere;
+}
+
+#dismiss-all-dialog .buttons {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.5rem;
+}
+
+/*
+ * At the other end from "Cancel", which is where "Dismiss all" was: a double tap on that never confirms, and one on this
+ * never closes what came of it.
+ */
+#dismiss-all-send {
+	margin-left: auto;
+}
+
+#dismiss-all-dialog button[aria-disabled="true"] {
+	opacity: 0.5;
 }
 
 #picker-back {

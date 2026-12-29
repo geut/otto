@@ -292,12 +292,52 @@ describe("the owner's answer to a Needs you from the phone", () => {
 		expect(texts(phone.state).filter((line) => line.startsWith(`otto: Answered Needs you ${id}`))).toHaveLength(1);
 	});
 
+	it("may be a dismissal, which closes that one on every phone and says how each one was closed", async () => {
+		const session = await linked(ASK);
+		const { phone } = session;
+		const other = await session.open();
+		const one = await raised(session, "unsure PR 5");
+		const two = await raised(session, "unsure PR 6");
+		await until(() => other.state.needsYou?.length === 2);
+		expect(await phone.dismiss([one], "r1")).toEqual([{ needsYou: one, result: "dismissed" }]);
+		for (const each of [phone, other]) await until(() => each.state.needsYou?.length === 1);
+		expect(other.state.needsYou?.[0]?.id).toBe(two);
+		await phone.answer(two, "2");
+		expect(await other.dismiss([two], "r2")).toEqual([
+			{ needsYou: two, result: "already_answered", answer: { option: 2, text: "Wait" } },
+		]);
+		expect(await other.needsYouStatus([one, two, "ffff0000"])).toEqual([
+			{ needsYou: one, status: "dismissed" },
+			{ needsYou: two, status: "answered", answer: { option: 2, text: "Wait" } },
+			{ needsYou: "ffff0000", status: "not_found" },
+		]);
+	});
+
+	it("doesn't know a dismissal was taken when the link drops first; the same request again gets the first result", async () => {
+		const session = await linked(ASK);
+		const { otto, phone, drop, deaf } = session;
+		const id = await raised(session, "unsure PR 7");
+		deaf.on = true;
+		const failed = phone.dismiss([id], "r1").catch((error: unknown) => error);
+		const deadline = Date.now() + 5_000;
+		while ((await otto.needsYou()).length > 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10));
+		drop();
+		deaf.on = false;
+		expect(await failed).toMatchObject({ name: "AnswerFailure", outcome: "unconfirmed" });
+		await until(() => phone.state.reach === "up");
+		expect(await phone.dismiss([id], "r1")).toEqual([{ needsYou: id, result: "dismissed" }]);
+		await until(() => texts(phone.state).some((line) => line.startsWith(`otto: Dismissed Needs you ${id}`)));
+		expect(texts(phone.state).filter((line) => line.includes("Dismissed Needs you"))).toHaveLength(1);
+	});
+
 	it("isn't sent when Otto can't be reached", async () => {
 		const session = await linked(ASK);
 		const id = await raised(session, "unsure PR 4");
 		session.phone.unlink();
 		await until(() => session.phone.state.reach === "down");
 		await expect(session.phone.answer(id, "1")).rejects.toMatchObject({ outcome: "not_sent" });
+		await expect(session.phone.dismiss([id], "r1")).rejects.toMatchObject({ outcome: "not_sent" });
+		await expect(session.phone.needsYouStatus([id])).rejects.toThrow("Otto can't be reached");
 		expect(await session.otto.needsYou()).toHaveLength(1);
 	});
 });

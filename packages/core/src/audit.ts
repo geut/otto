@@ -32,9 +32,9 @@ export type AuditVerdict =
 	  }
 	/**
 	 * The owner was already asked about this same call, as the Needs you `needsYou`, so it wasn't sent to them again:
-	 * it was still open, or had this answer, which stands for that call.
+	 * it was still open, or had this answer, or was dismissed without one; either stands for that call.
 	 */
-	| { kind: "already_asked"; needsYou: string; answer?: { option?: number; text: string } };
+	| { kind: "already_asked"; needsYou: string; answer?: { option?: number; text: string }; dismissed?: true };
 
 /** What happened next. */
 export type AuditOutcome =
@@ -54,6 +54,8 @@ export type AuditOutcome =
 			id: string;
 			/** The owner's answer, once given: an option (by its 1-based number) or their own words; cut when long. */
 			answer?: { option?: number; text: string };
+			/** The owner dismissed it without an answer: the call never ran. */
+			dismissed?: true;
 			/** The record of the later call that the owner's go-ahead let through. */
 			ranAs?: string;
 	  };
@@ -126,17 +128,18 @@ export async function updateRecord(
 	Object.assign((await tx.doc(Entry, id, null)) as AuditRecord, change);
 }
 
-/** Note in `tx`, on the record `id` of a call sent to the owner, their answer or the call that ran on it. */
+/** Note in `tx`, on the record `id` of a call sent to the owner, their answer, their dismissal, or the call that ran on it. */
 export async function noteOnAsked(
 	tx: Tx,
 	id: string,
-	note: Pick<Extract<AuditOutcome, { kind: "needs_you" }>, "answer" | "ranAs">,
+	note: Pick<Extract<AuditOutcome, { kind: "needs_you" }>, "answer" | "dismissed" | "ranAs">,
 ): Promise<void> {
 	const { outcome } = (await tx.doc(Entry, id, null)) as AuditRecord;
 	if (outcome.kind !== "needs_you") return;
 	if (note.answer !== undefined) {
 		outcome.answer = { ...note.answer, text: cut(note.answer.text, AUDIT_TEXT_LIMIT) };
 	}
+	if (note.dismissed) outcome.dismissed = true;
 	if (note.ranAs !== undefined) outcome.ranAs = note.ranAs;
 }
 
@@ -223,6 +226,9 @@ const timeText = (at: number) => `${new Date(at).toISOString().slice(0, 19).repl
 const answerText = ({ option, text }: { option?: number; text: string }) =>
 	option === undefined ? `in their own words, ${quoted(text)}` : `option ${option}, ${quoted(text)}`;
 
+/** What became of a call whose Needs you was dismissed. */
+const DISMISSED = "dismissed by the owner, so it never ran";
+
 /** A verdict in a few words. */
 function verdictText(verdict: AuditVerdict): string {
 	switch (verdict.kind) {
@@ -241,6 +247,7 @@ function verdictText(verdict: AuditVerdict): string {
 		case "owner_approved":
 			return `owner said go ahead (Needs you ${verdict.needsYou})`;
 		case "already_asked":
+			if (verdict.dismissed) return `already dismissed by the owner (Needs you ${verdict.needsYou})`;
 			return verdict.answer === undefined
 				? `already waiting on Needs you ${verdict.needsYou}`
 				: `owner already answered (Needs you ${verdict.needsYou})`;
@@ -267,9 +274,10 @@ function outcomeText(outcome: AuditOutcome): string {
 		case "unknown":
 			return "outcome unknown";
 		case "needs_you": {
-			const { id, answer, ranAs } = outcome;
-			const answered =
-				answer === undefined
+			const { id, answer, dismissed, ranAs } = outcome;
+			const answered = dismissed
+				? DISMISSED
+				: answer === undefined
 					? "not answered yet"
 					: `answered ${answerText({ ...answer, text: cut(answer.text, LISTED_ANSWER_LIMIT) })}`;
 			return `sent to the owner as Needs you ${id}, ${answered}${ranAs === undefined ? "" : `, then made again as ${ranAs}`}`;
@@ -312,7 +320,7 @@ function outcomeLines(outcome: AuditOutcome, ran: AuditRecord | undefined): stri
 	if (outcome.kind !== "needs_you") return [`What happened next: ${outcomeText(outcome)}`];
 	return [
 		`What happened next: sent to the owner as Needs you ${outcome.id}`,
-		`Owner's answer: ${outcome.answer === undefined ? "none yet" : answerText(outcome.answer)}`,
+		`Owner's answer: ${outcome.dismissed ? `none, ${DISMISSED}` : outcome.answer === undefined ? "none yet" : answerText(outcome.answer)}`,
 		...(ran === undefined
 			? []
 			: [`Later call on the go-ahead: ${ran.id}, ${timeText(ran.at)}, ${outcomeText(ran.outcome)}`]),

@@ -12,7 +12,7 @@ import { fitBodies, keepSource } from "./fit.ts";
 import { linkInForeground, reachText } from "./foreground.ts";
 import { drawnParts } from "./links.ts";
 import { isIos, type NotificationState, notificationState, notificationText } from "./notify.ts";
-import { pickerEntries, pickerText, type Suggestion, step, suggestionsFor } from "./picker.ts";
+import { DismissAll, pickerEntries, pickerText, type Suggestion, step, suggestionsFor } from "./picker.ts";
 import { checkSession, START_URL } from "./session.ts";
 import { bodyParts, type LineView, lineView, Outbox, type Said, toolViews, visible } from "./view.ts";
 
@@ -46,6 +46,13 @@ const pickerItem = $<HTMLElement>("picker-item");
 const pickerBack = $<HTMLButtonElement>("picker-back");
 const pickerClose = $<HTMLButtonElement>("picker-close");
 const pickerAnswered = $<HTMLParagraphElement>("picker-answered");
+const dismissAll = $<HTMLButtonElement>("dismiss-all");
+const dismissAllKept = $<HTMLButtonElement>("dismiss-all-kept");
+const dismissAllDialog = $<HTMLDialogElement>("dismiss-all-dialog");
+const dismissAllSays = $<HTMLParagraphElement>("dismiss-all-text");
+const dismissAllAnswered = $<HTMLParagraphElement>("dismiss-all-answered");
+const dismissAllSend = $<HTMLButtonElement>("dismiss-all-send");
+const dismissAllLeave = $<HTMLButtonElement>("dismiss-all-leave");
 
 const said = new Outbox();
 const answers = new Answers();
@@ -229,7 +236,12 @@ function mark(item: HTMLLIElement): void {
 function openAt(state: PhoneState): void {
 	if (opening === undefined) return;
 	const id = opening;
-	const action = deepLinkAction(id, { live: state.reach === "up", entries: state.entries, open: state.needsYou });
+	const action = deepLinkAction(id, {
+		live: state.reach === "up",
+		entries: state.entries,
+		open: state.needsYou,
+		closed: answers.closed(id),
+	});
 	if (action.kind === "wait") return;
 	opening = undefined;
 	history.replaceState(history.state, "", withoutDeepLink(location.href));
@@ -261,8 +273,13 @@ let landed: string | undefined;
 function drawLanded(state: PhoneState): Controls | undefined {
 	const { needsYou: open } = state;
 	const controls = landed === undefined ? undefined : controlsOf(landed, { open }, answers.of(landed));
-	drawControls(openedControls, controls, { up: state.reach === "up", reasoning: true, send: answerNeedsYou });
+	drawControls(openedControls, controls, { up: state.reach === "up", reasoning: true, ...acts });
 	openedControls.hidden = controls === undefined;
+	// Closed since the page said it was still open.
+	if (landed !== undefined && controls !== undefined && !("item" in controls)) {
+		const text = `Needs you ${landed} is older than the lines shown here.`;
+		if (opened.textContent !== text) opened.textContent = text;
+	}
 	return controls;
 }
 
@@ -274,13 +291,15 @@ function dismissOpened(): void {
 	drawLanded(phone.state);
 }
 
-/** What was last said of each Needs you's answer, and the decision it is about, kept once it is no longer open. */
+/** What was last said of what became of each Needs you, and the decision it is about, kept once it is no longer open. */
 const told = new Map<string, { readonly status: string; readonly decision: string }>();
 
 /** Tells a screen reader what changed since the last render; what a Needs you shows when first drawn is no change. */
 function announce(shown: readonly Controls[]): void {
 	const news: string[] = [];
 	for (const controls of shown) {
+		// Otto is about to say how it was closed: that is the news.
+		if (controls.state === "closed") continue;
 		const last = told.get(controls.id);
 		const decision = "item" in controls ? controls.item.decision : (last?.decision ?? controls.id);
 		if (last?.status === controls.status) continue;
@@ -324,14 +343,20 @@ function drawPicker(state: PhoneState): Controls | undefined {
 	const entries = open === undefined ? undefined : pickerEntries(open, answers, Date.now());
 	const count = entries?.length ?? 0;
 	const hadFocus = document.activeElement === answerOne;
-	answerCount.textContent = `(${count})`;
-	answerOne.hidden = count === 0;
+	// Not confirmed, a "Dismiss all" stays within reach, though nothing may be left open.
+	const unconfirmed = dismissingAll?.unconfirmed === true || [...keptDismissals].some((each) => each.unconfirmed);
+	answerCount.textContent = `(${count})${unconfirmed ? " · not confirmed" : ""}`;
+	answerOne.hidden = count === 0 && !unconfirmed;
 	if (hadFocus && answerOne.hidden) input.focus();
 	if (!picker.open) return undefined;
 
 	const controls = picked === undefined ? undefined : controlsOf(picked, { open }, answers.of(picked));
 	const listed = picked === undefined;
-	const text = listed ? pickerText(entries, up) : up ? "" : "Otto can't be reached now, so it can't take an answer.";
+	const text = listed
+		? pickerText(entries, up)
+		: up
+			? ""
+			: "Otto can't be reached now, so it can't take an answer or a dismissal.";
 	if (pickerSays.textContent !== text) pickerSays.textContent = text;
 
 	const focused = entryButtons().indexOf(document.activeElement as HTMLButtonElement);
@@ -345,13 +370,19 @@ function drawPicker(state: PhoneState): Controls | undefined {
 	});
 	place(pickerList, nodes);
 	pickerList.hidden = !listed;
-	// The entry with the focus was answered elsewhere: the focus goes to the one now in its place.
+	const [kept] = keptDismissals;
+	const had = [dismissAll, dismissAllKept].find((each) => each === document.activeElement);
+	dismissAll.hidden = !listed || count === 0;
+	dismissAllKept.hidden = !listed || kept === undefined;
+	if (kept !== undefined && dismissAllKept.textContent !== kept.keptText) dismissAllKept.textContent = kept.keptText;
+	if (had?.hidden) ([dismissAll, dismissAllKept].find((each) => !each.hidden) ?? pickerClose).focus();
+	// The entry with the focus was closed elsewhere: the focus goes to the one now in its place.
 	if (listed && focused >= 0 && !pickerList.contains(document.activeElement)) {
 		const left = entryButtons();
 		(left[Math.min(focused, left.length - 1)] ?? pickerClose).focus();
 	}
 
-	drawControls(pickerItem, controls, { up, reasoning: true, send: answerNeedsYou });
+	drawControls(pickerItem, controls, { up, reasoning: true, ...acts });
 	pickerItem.hidden = listed;
 	pickerBack.hidden = listed;
 	return controls;
@@ -382,7 +413,7 @@ pickerBack.addEventListener("click", () => {
 picker.addEventListener("close", () => {
 	clearInterval(pickerTick);
 	picked = undefined;
-	drawControls(pickerItem, undefined, { up: false, send: answerNeedsYou });
+	drawControls(pickerItem, undefined, { up: false, ...acts });
 	pickerNodes.clear();
 	pickerList.replaceChildren();
 	input.focus();
@@ -409,6 +440,140 @@ async function answerNeedsYou(item: OpenNeedsYou, choice: Choice): Promise<void>
 		answers.failed(item.id, outcome, error instanceof Error ? error.message : String(error));
 	}
 	render();
+}
+
+/** Dismisses `item`, unless an answer or a dismissal of it is on its way or settled. */
+async function dismissNeedsYou(item: OpenNeedsYou): Promise<void> {
+	const requestId = answers.beginDismissal(item);
+	if (requestId === undefined) return;
+	render();
+	try {
+		const [dismissal] = await phone.dismiss([item.id], requestId);
+		if (dismissal === undefined) throw new Error("Otto didn't say what became of it");
+		answers.dismissed(item.id, dismissal);
+	} catch (error) {
+		const outcome = error instanceof AnswerFailure ? error.outcome : "unconfirmed";
+		answers.failed(item.id, outcome, error instanceof Error ? error.message : String(error));
+	}
+	render();
+}
+
+/** The "Dismiss all" its dialog shows. */
+let dismissingAll: DismissAll | undefined;
+/** Those whose dialog was left while on their way or not confirmed, oldest first: kept to be tried again as they are. */
+const keptDismissals = new Set<DismissAll>();
+
+function drawDismissAll(state: PhoneState): void {
+	if (dismissingAll === undefined || !dismissAllDialog.open) return;
+	const { text, send, off, leave } = dismissingAll.view(state.reach === "up");
+	if (dismissAllSays.textContent !== text) dismissAllSays.textContent = text;
+	if (send !== undefined && dismissAllSend.textContent !== send) dismissAllSend.textContent = send;
+	// Not `disabled`, which would drop the keyboard's focus: `sendDismissAll` checks it.
+	dismissAllSend.setAttribute("aria-disabled", String(off));
+	dismissAllLeave.textContent = leave;
+	const hadFocus = document.activeElement === dismissAllSend;
+	dismissAllSend.hidden = send === undefined;
+	if (hadFocus && dismissAllSend.hidden) dismissAllLeave.focus();
+}
+
+/** Asks before dismissing what the picker lists now: one raised from here on isn't part of it. */
+function confirmDismissAll(): void {
+	if (dismissAllDialog.open) return;
+	const open = phone.state.needsYou ?? [];
+	const listed = new Set(pickerEntries(open, answers, Date.now()).map(({ id }) => id));
+	if (listed.size === 0) return;
+	showDismissAll(new DismissAll(open.filter(({ id }) => listed.has(id))));
+}
+
+function showDismissAll(all: DismissAll): void {
+	dismissingAll = all;
+	dismissAllAnswered.textContent = "";
+	dismissAllDialog.showModal();
+	drawDismissAll(phone.state);
+	// Not the button that dismisses, which a stray Enter would press.
+	dismissAllLeave.focus();
+}
+
+async function sendDismissAll(): Promise<void> {
+	const all = dismissingAll;
+	if (all === undefined || all.view(phone.state.reach === "up").off || !all.begin()) return;
+	const begun = answers.beginDismissals(all.items, all.requestId);
+	render();
+	try {
+		const results = await phone.dismiss(all.ids, all.requestId);
+		answers.dismissedTogether(results);
+		all.settled(results);
+	} catch (error) {
+		const outcome = error instanceof AnswerFailure ? error.outcome : "unconfirmed";
+		const why = error instanceof Error ? error.message : String(error);
+		for (const id of begun) answers.failed(id, outcome, why);
+		all.failed(outcome, why);
+	}
+	// Left meanwhile: said where the owner is now.
+	const left = dismissingAll !== all || !dismissAllDialog.open;
+	if (!all.unconfirmed) keptDismissals.delete(all);
+	render();
+	if (!left) return;
+	const { text } = all.view(true);
+	if (dismissAllDialog.open) {
+		// Another's confirmation: beside its own text, and after what was said there of any other.
+		dismissAllAnswered.textContent = [dismissAllAnswered.textContent, text].filter(Boolean).join("\n");
+	} else (picker.open ? pickerAnswered : answered).textContent = text;
+}
+dismissAll.addEventListener("click", confirmDismissAll);
+dismissAllKept.addEventListener("click", () => {
+	const [kept] = keptDismissals;
+	if (kept === undefined || dismissAllDialog.open) return;
+	keptDismissals.delete(kept);
+	showDismissAll(kept);
+});
+dismissAllSend.addEventListener("click", () => void sendDismissAll());
+dismissAllLeave.addEventListener("click", () => dismissAllDialog.close());
+// Escape closes it too: before it is sent, that changes nothing.
+dismissAllDialog.addEventListener("close", () => {
+	const all = dismissingAll;
+	dismissingAll = undefined;
+	const keep = all !== undefined && (all.sending || all.unconfirmed);
+	if (keep) keptDismissals.add(all);
+	drawPicker(phone.state);
+	const back = [keep ? dismissAllKept : dismissAll, dismissAll, dismissAllKept].find((each) => !each.hidden);
+	(back ?? entryButtons()[0] ?? pickerClose).focus();
+});
+
+/** What a Needs you's controls do, wherever they are drawn. */
+const acts = { send: answerNeedsYou, dismiss: dismissNeedsYou };
+
+/** The link and the open items each Needs you was last asked about under: asked again only once either changed. */
+const askedUnder = new Map<string, Pick<PhoneState, "since" | "needsYou">>();
+
+/** Asks Otto how each of `ids`, which aren't open, was closed, then shows it. */
+async function askHowClosed(state: PhoneState, ids: readonly string[]): Promise<void> {
+	if (state.reach !== "up") return;
+	const { since, needsYou } = state;
+	const asking = ids.filter((id) => {
+		const last = askedUnder.get(id);
+		return last?.since !== since || last.needsYou !== needsYou;
+	});
+	if (asking.length === 0) return;
+	const under = { since, needsYou };
+	for (const id of asking) askedUnder.set(id, under);
+	try {
+		answers.told(await phone.needsYouStatus(asking));
+	} catch (error) {
+		console.error("otto: Needs you status", error);
+		// The next render asks again.
+		for (const id of asking) if (askedUnder.get(id) === under) askedUnder.delete(id);
+		return;
+	}
+	render();
+}
+
+/** The Needs you items that aren't open, of those shown and the one the app opens at, and Otto hasn't said how they closed. */
+function unexplained({ needsYou: open }: PhoneState, shown: readonly Controls[]): string[] {
+	if (open === undefined) return [];
+	const ids = shown.filter(({ state }) => state === "closed" || state === "unconfirmed").map(({ id }) => id);
+	if (opening !== undefined && answers.closed(opening) === undefined) ids.push(opening);
+	return [...new Set(ids)].filter((id) => !open.some((item) => item.id === id));
 }
 
 /** Makes `nodes` the children of `list`, moving none that is in its place already: a moved node loses the focus. */
@@ -445,13 +610,14 @@ function render(state: PhoneState = phone.state): void {
 	const shown: Controls[] = [];
 	for (const [i, entry] of state.entries.entries()) {
 		const controls = lineControls(entry, known, answers);
-		drawControls(nodes[i] as HTMLLIElement, controls, { up: state.reach === "up", send: answerNeedsYou });
+		drawControls(nodes[i] as HTMLLIElement, controls, { up: state.reach === "up", ...acts });
 		if (controls !== undefined) shown.push(controls);
 	}
 	const older = drawLanded(state);
 	if (older !== undefined) shown.push(older);
 	const inPicker = drawPicker(state);
 	if (inPicker !== undefined) shown.push(inPicker);
+	drawDismissAll(state);
 	announce(shown);
 
 	const writing = state.answering && state.answer !== "";
@@ -478,6 +644,7 @@ function render(state: PhoneState = phone.state): void {
 	send.disabled = state.reach !== "up";
 	if (pinned !== undefined) toMarked();
 	else if (follow) toEnd();
+	void askHowClosed(state, unexplained(state, shown));
 	openAt(state);
 }
 

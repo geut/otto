@@ -181,6 +181,38 @@ describe("Needs you, through `otto say`, in the real object", () => {
 		await conversationUntil((seen) => seen.includes(carryingOn(id, '"ask Ana first"')));
 	});
 
+	it("dismisses one with `/dismiss`, for good: nothing resumes, also after workerd restarts", async () => {
+		const id = idIn(await otto("say", "unsure PR 12"));
+		const { modelCalls } = await debugCalls();
+		const dismissed = `Dismissed Needs you ${id}. Nothing was answered or run.`;
+		expect(await otto("say", `/dismiss ${id} ${first} nope`)).toBe(
+			[
+				dismissed,
+				`Needs you ${first} was already answered, with option 2, "Wait on PR 7": it wasn't dismissed, and the answer stands.`,
+				'No Needs you "nope". /needs lists the open ones.\n',
+			].join("\n"),
+		);
+		expect(await otto("say", "/needs")).toBe("No Needs you is open.\n");
+		await sleep(1_000);
+		expect((await debugCalls()).modelCalls).toBe(modelCalls);
+
+		await stopHost();
+		await startHost();
+		await bridge.until("linked to Otto");
+		const restarted = (await debugCalls()).modelCalls;
+		expect(await otto("say", `/answer ${id} 1`)).toBe(`Needs you ${id} was dismissed: this answer changes nothing.\n`);
+		expect(await otto("say", `/dismiss ${id}`)).toBe(`Needs you ${id} was already dismissed: nothing changed.\n`);
+		await sleep(1_000);
+		expect((await debugCalls()).modelCalls).toBe(restarted);
+		const lines = await conversationUntil((seen) => seen.includes(`owner: /dismiss ${id}`));
+		expect(lines.some((line) => line.startsWith(`otto: [Needs you ${id}: `))).toBe(true);
+		expect(lines.some((line) => line.startsWith(`otto: Carrying on with Needs you ${id}`))).toBe(false);
+
+		// The same question again raises nothing.
+		expect(await otto("say", "unsure PR 12")).toContain(`dismissed this without answering it, as Needs you ${id}`);
+		expect(await otto("say", "/needs")).toBe("No Needs you is open.\n");
+	});
+
 	it("shows a Needs you and the open items in `otto tui`, and answering there resumes the work", async () => {
 		const tui = start({ name: "otto tui --serve", args: [cli, "tui", "--serve"], env });
 		children.push(tui);

@@ -245,4 +245,48 @@ describe("Otto's writes, through the Second opinion and the hard limits", () => 
 		expect(await secondOpinions()).toBe(opinions + 1);
 		expect(await say("/needs")).toBe("No Needs you is open.\n");
 	});
+
+	it("closes a dismissed write for good: it never runs, isn't asked again, and the factory hears nothing", async () => {
+		const line = "write dropped.txt: [disagree]";
+		const id = /Needs you ([0-9a-f]{8})\b/.exec(await say(line))?.[1] ?? "";
+		const opinions = await secondOpinions();
+		const reads = factory.reads.length;
+		expect(await say(`/dismiss ${id}`)).toBe(`Dismissed Needs you ${id}. Nothing was answered or run.\n`);
+		expect(factory.reads).toHaveLength(reads);
+		// With nothing open, a plain yes is chat.
+		expect(await say("go ahead")).toMatch(/^heard "go ahead"/);
+		expect(await say(line)).toContain(`Needs you ${id}, about this same call, was dismissed by the owner`);
+		expect(await secondOpinions()).toBe(opinions);
+		expect(await say("/needs")).toBe("No Needs you is open.\n");
+		expect(existsSync(inProject("dropped.txt"))).toBe(false);
+		expect(factory.requests.filter(({ method }) => method !== "GET")).toEqual([]);
+		const log = await say("/audit");
+		expect(log).toContain(`write: already dismissed by the owner (Needs you ${id}); not run`);
+		expect(log).toContain(`sent to the owner as Needs you ${id}, dismissed by the owner, so it never ran`);
+	});
+
+	it("takes a Chord client's dismissal, and gives its first results again on a new link", async () => {
+		const id = /Needs you ([0-9a-f]{8})\b/.exec(await say("write swiped.txt: [disagree]"))?.[1] ?? "";
+		const request = { needsYou: [id, "nope"], requestId: "swipe-1" };
+		const results = [
+			{ needsYou: id, result: "dismissed" },
+			{ needsYou: "nope", result: "not_found" },
+		];
+		await overChord(async (conversation) => {
+			const status = () => conversation.needsYouStatus({ needsYou: [id] }, BACKGROUND_CONTEXT);
+			expect(await status()).toEqual([{ needsYou: id, status: "open" }]);
+			expect(await conversation.dismissNeedsYou(request, BACKGROUND_CONTEXT)).toEqual(results);
+			expect(await status()).toEqual([{ needsYou: id, status: "dismissed" }]);
+		});
+		await overChord(async (conversation) => {
+			expect(await conversation.dismissNeedsYou(request, BACKGROUND_CONTEXT)).toEqual(results);
+			const late = { needsYou: id, answer: "1", requestId: "tap-late" };
+			expect(await conversation.answerNeedsYou(late, BACKGROUND_CONTEXT)).toEqual({ result: "dismissed" });
+			expect(conversation.needsYou.value).toEqual([]);
+			expect(conversation.gatedCalls.value).toEqual([]);
+		});
+		const lines = await conversationLines();
+		expect(lines.filter((line) => line === `/dismiss ${id} nope`)).toHaveLength(1);
+		expect(existsSync(inProject("swiped.txt"))).toBe(false);
+	});
 });

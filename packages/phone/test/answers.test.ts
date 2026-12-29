@@ -24,6 +24,7 @@ const ENTRIES = [lineOf(QUESTION), lineOf(GATED)];
 const OPEN = { open: [QUESTION, GATED], entries: ENTRIES };
 const GO = { answer: "1", label: "Go ahead" };
 const DONT = { answer: "2", label: "Don't" };
+const DISMISSED = { id: GATED.id, state: "dismissed", status: "Dismissed. Nothing was answered or run." };
 const show = (answers: Answers, item = GATED, known: { open?: OpenNeedsYou[]; entries: Line[] } = OPEN) => {
 	answers.saw(known.entries);
 	return controlsOf(item.id, known, answers.of(item.id));
@@ -77,12 +78,46 @@ describe("a Needs you's controls", () => {
 			{ id: "e9", who: "otto", text },
 			{ id: "e9:reply", who: "owner", text },
 		] as const) {
-			expect(show(new Answers(), GATED, known(line))).toMatchObject({ status: "Already answered." });
+			expect(show(new Answers(), GATED, known(line))).toMatchObject({ state: "closed", status: "No longer open." });
 		}
 		const late = new Answers();
 		late.begin(GATED, GO);
 		late.settled(GATED.id, { result: "already_answered" });
 		expect(show(late)).toMatchObject({ state: "already_answered" });
+	});
+
+	it("stop sending an answer to a dismissed one, and never say it was answered", () => {
+		const answers = new Answers();
+		answers.begin(GATED, GO);
+		answers.settled(GATED.id, { result: "dismissed" });
+		expect(show(answers)).toEqual(DISMISSED);
+		expect(answers.begin(GATED, GO)).toBe(false);
+	});
+
+	it("say how one that isn't open was closed only once Otto said it, for good", () => {
+		const answers = new Answers();
+		const gone = { open: [], entries: ENTRIES };
+		answers.told([{ needsYou: GATED.id, status: "open" }]);
+		expect(show(answers, GATED, gone)).toEqual({ id: GATED.id, state: "closed", status: "No longer open." });
+		answers.told([
+			{ needsYou: GATED.id, status: "dismissed" },
+			{ needsYou: QUESTION.id, status: "answered" },
+		]);
+		// Also when an old list still holds them as open.
+		for (const known of [gone, OPEN]) {
+			expect(show(answers, GATED, known)).toEqual(DISMISSED);
+			expect(show(answers, QUESTION, known)).toMatchObject({ state: "already_answered", status: "Already answered." });
+		}
+		expect([answers.closed(GATED.id), answers.closed(QUESTION.id)]).toEqual(["dismissed", "answered"]);
+		// The answer seen in Otto's reply isn't lost to a word that doesn't say it.
+		answers.saw([
+			{ id: "e9:reply", who: "otto", text: needsYouAnsweredText(QUESTION.id, { option: 1, text: "Merge" }) },
+		]);
+		answers.told([{ needsYou: QUESTION.id, status: "answered" }]);
+		expect(show(answers, QUESTION, gone)).toMatchObject({ status: "Already answered: “Merge”." });
+		// One Otto doesn't know has none.
+		answers.told([{ needsYou: "ffff0000", status: "not_found" }]);
+		expect(controlsOf("ffff0000", gone, answers.of("ffff0000"))).toBeUndefined();
 	});
 
 	it("say an answer isn't confirmed, never that it is answered, and take it again", () => {
@@ -144,6 +179,88 @@ describe("a Needs you's controls", () => {
 	});
 });
 
+describe("dismissing a Needs you", () => {
+	const send = (answers: Answers) => answers.beginDismissal(GATED) ?? "";
+
+	it("is one at a time, and never beside an answer", () => {
+		const answers = new Answers();
+		expect(send(answers)).not.toBe("");
+		expect(show(answers)).toEqual({ id: GATED.id, state: "dismissing", status: "Dismissing…", item: GATED });
+		expect(answers.beginDismissal(GATED)).toBeUndefined();
+		expect(answers.begin(GATED, GO)).toBe(false);
+		expect(answers.begin(QUESTION, GO)).toBe(true);
+		expect(answers.beginDismissal(QUESTION)).toBeUndefined();
+	});
+
+	it("closes it for good once Otto said so, whoever dismissed it", () => {
+		for (const result of ["dismissed", "already_dismissed"] as const) {
+			const answers = new Answers();
+			send(answers);
+			answers.dismissed(GATED.id, { needsYou: GATED.id, result });
+			expect(show(answers)).toEqual(DISMISSED);
+			expect(answers.begin(GATED, GO)).toBe(false);
+			expect(answers.beginDismissal(GATED)).toBeUndefined();
+		}
+	});
+
+	it("shows one answered meanwhile as answered, with the recorded answer", () => {
+		const answers = new Answers();
+		send(answers);
+		answers.dismissed(GATED.id, {
+			needsYou: GATED.id,
+			result: "already_answered",
+			answer: { option: 1, text: "go ahead" },
+		});
+		expect(show(answers)).toEqual({
+			id: GATED.id,
+			state: "already_answered",
+			status: "Already answered: “go ahead”.",
+		});
+	});
+
+	it("isn't confirmed when the link drops, never dismissed, and is tried again under the same request ID", () => {
+		const answers = new Answers();
+		const requestId = send(answers);
+		answers.failed(GATED.id, "unconfirmed", "the link to Otto dropped");
+		for (const known of [OPEN, { open: [], entries: ENTRIES }]) {
+			const shown = show(answers, GATED, known);
+			expect(shown).toMatchObject({ state: "unconfirmed", retry: "dismiss", item: GATED });
+			expect(shown?.status).toMatch(/^Not confirmed: the link to Otto dropped\. .* can't dismiss twice\.$/);
+		}
+		expect(send(answers)).toBe(requestId);
+		// A retry that never left the phone leaves the first as it was.
+		answers.failed(GATED.id, "not_sent", "Otto can't be reached");
+		expect(show(answers)).toMatchObject({ state: "unconfirmed", retry: "dismiss" });
+		expect(send(answers)).toBe(requestId);
+		answers.failed(GATED.id, "unconfirmed", "the link to Otto dropped");
+		// Otto's word on where it stands settles it too.
+		answers.told([{ needsYou: GATED.id, status: "dismissed" }]);
+		expect(show(answers)).toEqual(DISMISSED);
+	});
+
+	it("whose result was lost shows the answer Otto recorded first, with no line that says it", () => {
+		const answers = new Answers();
+		send(answers);
+		answers.failed(GATED.id, "unconfirmed", "the link to Otto dropped");
+		answers.told([{ needsYou: GATED.id, status: "answered", answer: { option: 2, text: "don't" } }]);
+		expect(show(answers, GATED, { open: [], entries: [] })).toEqual({
+			id: GATED.id,
+			state: "already_answered",
+			status: "Already answered: “don't”.",
+		});
+	});
+
+	it("leaves it open, saying why, when it was never sent or Otto refused it", () => {
+		const answers = new Answers();
+		send(answers);
+		answers.failed(GATED.id, "not_sent", "Otto can't be reached");
+		expect(show(answers)).toMatchObject({ state: "pending", status: "Not sent: Otto can't be reached." });
+		send(answers);
+		answers.dismissed(GATED.id, { needsYou: GATED.id, result: "not_found" });
+		expect(show(answers)).toMatchObject({ state: "pending", status: expect.stringMatching(/^Not dismissed/) });
+	});
+});
+
 describe("the line a Needs you's controls are on", () => {
 	it("is the one Otto wrote for it, not other text headed like it", () => {
 		const answers = new Answers();
@@ -161,5 +278,32 @@ describe("a gated call's arguments as shown", () => {
 		const shown = visibleArgs(args);
 		expect(shown).toBe('{"command":"<b>echo</b> \\u202e\\u200bsafe\\u0007 é 👍"}');
 		expect(JSON.parse(shown)).toEqual(JSON.parse(args));
+	});
+});
+
+describe("dismissing several together", () => {
+	it("shows each as being dismissed, then what Otto said of it, one with an answer on its way included", () => {
+		const answers = new Answers();
+		answers.begin(QUESTION, { answer: "2", label: "Wait" });
+		expect(answers.beginDismissals([QUESTION, GATED], "all-1")).toEqual([GATED.id]);
+		expect(show(answers, QUESTION)).toMatchObject({ state: "sending" });
+		expect(show(answers)).toMatchObject({ state: "dismissing" });
+		answers.dismissedTogether([
+			{ needsYou: QUESTION.id, result: "dismissed" },
+			{ needsYou: GATED.id, result: "already_answered", answer: { option: 1, text: "go ahead" } },
+		]);
+		expect(show(answers)).toMatchObject({ state: "already_answered", status: "Already answered: “go ahead”." });
+		answers.settled(QUESTION.id, { result: "dismissed" });
+		expect(show(answers, QUESTION)).toMatchObject({ state: "dismissed" });
+	});
+
+	it("leaves each not confirmed when the link drops, to try again together or one by one", () => {
+		const answers = new Answers();
+		for (const id of answers.beginDismissals([QUESTION, GATED], "all-1")) {
+			answers.failed(id, "unconfirmed", "the link to Otto dropped");
+		}
+		expect(show(answers)).toMatchObject({ state: "unconfirmed", retry: "dismiss" });
+		answers.told([{ needsYou: QUESTION.id, status: "dismissed" }]);
+		expect(answers.beginDismissals([QUESTION, GATED], "all-1")).toEqual([GATED.id]);
 	});
 });

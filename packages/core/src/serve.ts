@@ -18,9 +18,13 @@ import { Character } from "./character-contract.ts";
 import {
 	type AnswerOutcome,
 	type AnswerRequest,
+	answerOutcomeV4,
 	COMMAND_REPLY_ID_SUFFIX,
 	Conversation,
+	type Dismissal,
+	type DismissRequest,
 	type NeedsYouOpen,
+	type NeedsYouStatus,
 	needsYouText,
 	OttoHost,
 	type OttoPrincipal,
@@ -46,6 +50,10 @@ export type ServeOptions = {
 	readonly ask: (text: string) => Promise<SayOutcome>;
 	/** Answer one Needs you, once per request ID (`Otto.answerRequest`). */
 	readonly answerNeedsYou: (request: AnswerRequest) => Promise<AnswerOutcome>;
+	/** Dismiss the named Needs you items, once per request ID (`Otto.dismissRequest`). */
+	readonly dismissNeedsYou: (request: DismissRequest) => Promise<Dismissal[]>;
+	/** Where each named Needs you stands (`Otto.needsYouStatus`). */
+	readonly needsYouStatus: (ids: readonly string[]) => Promise<NeedsYouStatus[]>;
 	readonly onError: (error: HostError) => void;
 	/** Whether the factory can be reached, as the host last said: the `FactoryReach` contract's `reachable`. */
 	readonly reach: Reach;
@@ -232,9 +240,12 @@ const runningTools = (live: Live): RunningTool[] =>
 
 /**
  * Clients built before `needsYou` (version 1), `runningTools` (2) or `gatedCalls`, `needsYouAsked` and
- * `answerNeedsYou` (3) still bind: an added member needs no mapping.
+ * `answerNeedsYou` (3) still bind: an added member needs no mapping. So does version 4, whose `answerNeedsYou` has no
+ * `dismissed`.
  */
-const ACCEPTS = { accepts: { 1: {}, 2: {}, 3: {} } } as const;
+const ACCEPTS = {
+	accepts: { 1: {}, 2: {}, 3: {}, 4: { methods: { answerNeedsYou: { result: answerOutcomeV4 } } } },
+} as const;
 
 /** A Chord host at Otto's address serving its Conversation. The host takes Chord links with `accept`. */
 export async function serveConversation(options: ServeOptions, context: Context): Promise<Host<OttoPrincipal>> {
@@ -312,6 +323,8 @@ export async function serveConversation(options: ServeOptions, context: Context)
 					},
 					ask: ({ text }) => options.ask(text),
 					answerNeedsYou: (request) => options.answerNeedsYou(request),
+					dismissNeedsYou: (request) => options.dismissNeedsYou(request),
+					needsYouStatus: ({ needsYou }) => options.needsYouStatus(needsYou),
 				};
 			},
 			ACCEPTS,

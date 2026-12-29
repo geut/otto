@@ -1,6 +1,13 @@
 import { needsYouText, needsYouUrl } from "@otto/core/conversation";
 import { describe, expect, it } from "vitest";
-import { deepLinkAction, deepLinkOf, deepLinkText, needsYouLineId, withoutDeepLink } from "../src/deeplink.ts";
+import {
+	type ClosedAs,
+	deepLinkAction,
+	deepLinkOf,
+	deepLinkText,
+	needsYouLineId,
+	withoutDeepLink,
+} from "../src/deeplink.ts";
 import type { Line } from "../src/view.ts";
 
 const ITEM = { id: "1a2b3c4d", decision: "Merge PR 7?", options: ["Merge", "Wait"], reasoning: "Green." };
@@ -67,9 +74,20 @@ describe("what the app does with the Needs you it opened at", () => {
 	});
 
 	it("says it was already answered when it is no longer open, and shows the Conversation", () => {
-		const action = deepLinkAction("1a2b3c4d", { live: true, entries: LINES, open: [] });
+		const action = deepLinkAction("1a2b3c4d", { live: true, entries: LINES, open: [], closed: "answered" });
 		expect(action).toEqual({ kind: "answered" });
 		expect(deepLinkText("1a2b3c4d", action)).toBe("Needs you 1a2b3c4d was already answered. Here is the Conversation.");
+	});
+
+	it("says it was dismissed, or that Otto doesn't know it, and waits until Otto said which, whatever lines are shown", () => {
+		const at = (closed?: ClosedAs) =>
+			deepLinkAction("1a2b3c4d", { live: true, entries: [], open: [], ...(closed === undefined ? {} : { closed }) });
+		expect(at()).toEqual({ kind: "wait" });
+		expect(at("dismissed")).toEqual({ kind: "dismissed" });
+		expect(deepLinkText("1a2b3c4d", at("dismissed"))).toBe(
+			"Dismissed: Needs you 1a2b3c4d was closed without an answer. Here is the Conversation.",
+		);
+		expect(deepLinkText("1a2b3c4d", at("not_found"))).toMatch(/^Otto doesn't know a Needs you 1a2b3c4d\./);
 	});
 
 	it("says it is still open when its line is older than the lines shown", () => {

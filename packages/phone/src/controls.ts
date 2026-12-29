@@ -1,16 +1,18 @@
 // Draws a Needs you's controls (`answers.ts` decides them): the exact gated call with "Go ahead" and "Don't", or a
-// question with a button per option and a field for the owner's own words. All text goes in as text (`textContent`).
+// question with a button per option and a field for the owner's own words; and "Dismiss", apart from them. All text goes in as text (`textContent`).
 // Controls already drawn are updated in place, so typed words and the keyboard's focus survive every change around them.
 import { type Choice, type Controls, choicesOf, visibleArgs } from "./answers.ts";
 import type { OpenNeedsYou } from "./client.ts";
 import { visible } from "./view.ts";
 
 export type DrawOptions = {
-	/** Whether Otto can take an answer now. */
+	/** Whether Otto can take an answer or a dismissal now. */
 	readonly up: boolean;
 	/** Whether to show Otto's reasoning too: where the Needs you's own line isn't shown. */
 	readonly reasoning?: boolean;
 	readonly send: (item: OpenNeedsYou, choice: Choice) => void;
+	/** Closes it without an answer. */
+	readonly dismiss: (item: OpenNeedsYou) => void;
 };
 
 type Drawn = { readonly shape: string; controls: Controls; options: DrawOptions };
@@ -45,6 +47,9 @@ export function reveal(view: HTMLElement, line: HTMLElement): void {
 	else actions.scrollIntoView({ block: actions.offsetHeight <= room ? "end" : "start" });
 }
 
+/** Whether an answer or a dismissal is on its way: nothing else can be sent. */
+const busy = ({ state }: Controls) => state === "sending" || state === "dismissing";
+
 /** Draws `controls` in `host`, or removes the ones there when undefined. */
 export function drawControls(host: HTMLElement, controls: Controls | undefined, options: DrawOptions): void {
 	let block = controlsIn(host);
@@ -74,11 +79,11 @@ export function drawControls(host: HTMLElement, controls: Controls | undefined, 
 	block.dataset.state = controls.state;
 	const status = block.querySelector(".state") as HTMLElement;
 	if (status.textContent !== visible(controls.status)) status.textContent = visible(controls.status);
-	const off = controls.state === "sending" || !options.up;
+	const off = busy(controls) || !options.up;
 	// Not `disabled`, which would drop the keyboard's focus: `press` checks it.
 	for (const button of block.querySelectorAll("button")) button.setAttribute("aria-disabled", String(off));
 	const words = block.querySelector("input");
-	if (words !== null) words.readOnly = controls.state === "sending";
+	if (words !== null) words.readOnly = busy(controls);
 	const retry = block.querySelector<HTMLButtonElement>(".retry");
 	if (retry !== null) {
 		retry.hidden = controls.state !== "unconfirmed";
@@ -92,20 +97,21 @@ export function drawControls(host: HTMLElement, controls: Controls | undefined, 
 /** An accessible name: what is seen, then the decision it is about. */
 const named = (label: string, item: OpenNeedsYou) => visible(`${label}: ${item.decision}`);
 
-/** What is decided, and the controls to answer it. */
+/** What is decided, and the controls to answer or dismiss it. */
 function parts(block: HTMLElement, item: OpenNeedsYou, { reasoning }: DrawOptions): HTMLElement[] {
-	const press = (choice: Choice) => {
+	const press = (act: Choice | "dismiss") => {
 		const now = drawn.get(block);
-		if (now === undefined || !("item" in now.controls) || now.controls.state === "sending" || !now.options.up) return;
-		now.options.send(now.controls.item, choice);
+		if (now === undefined || !("item" in now.controls) || busy(now.controls) || !now.options.up) return;
+		if (act === "dismiss") now.options.dismiss(now.controls.item);
+		else now.options.send(now.controls.item, act);
 	};
-	const button = (label: string, className: string, name: string, choice?: () => Choice | undefined) => {
+	const button = (label: string, className: string, name: string, act?: () => Choice | "dismiss" | undefined) => {
 		const node = element("button", className, label);
-		node.type = choice === undefined ? "submit" : "button";
+		node.type = act === undefined ? "submit" : "button";
 		node.setAttribute("aria-label", name);
-		if (choice !== undefined) {
+		if (act !== undefined) {
 			node.addEventListener("click", () => {
-				const chosen = choice();
+				const chosen = act();
 				if (chosen !== undefined) press(chosen);
 			});
 		}
@@ -151,5 +157,7 @@ function parts(block: HTMLElement, item: OpenNeedsYou, { reasoning }: DrawOption
 	retry.hidden = true;
 	const again = element("div", "again");
 	again.append(retry);
-	return [...shown, again];
+	const apart = element("div", "apart");
+	apart.append(button("Dismiss", "dismiss", named("Dismiss", item), () => "dismiss"));
+	return [...shown, again, apart];
 }

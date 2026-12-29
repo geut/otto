@@ -85,17 +85,54 @@ export const AnswerRequest = obj({
 });
 export type AnswerRequest = Static<typeof AnswerRequest>;
 
-/**
- * What an answer came to: recorded (with the option's number when it picked one, and its text or the owner's words), or
- * why it changed nothing. `invalid` is an empty answer or an option number out of range: the item is still open.
- */
-export const AnswerOutcome = union([
+const answerOutcomesV4 = [
 	obj({ result: lit("answered"), option: opt(int()), text: str() }),
 	obj({ result: lit("already_answered") }),
 	obj({ result: lit("not_found") }),
 	obj({ result: lit("invalid") }),
-]);
+] as const;
+
+/** What an answer came to in version 4 of the Conversation, which has no `dismissed`. */
+const AnswerOutcomeV4 = union(answerOutcomesV4);
+
+/**
+ * What an answer came to: recorded (with the option's number when it picked one, and its text or the owner's words), or
+ * why it changed nothing. `invalid` is an empty answer or an option number out of range: the item is still open.
+ * `dismissed`, added in version 5, is an item the owner had dismissed.
+ */
+export const AnswerOutcome = union([...answerOutcomesV4, obj({ result: lit("dismissed") })]);
 export type AnswerOutcome = Static<typeof AnswerOutcome>;
+
+/** An outcome as a version 4 client gets it: a dismissed item is closed to it, like one answered before. */
+export const answerOutcomeV4 = (outcome: AnswerOutcome): Static<typeof AnswerOutcomeV4> =>
+	outcome.result === "dismissed" ? { result: "already_answered" } : outcome;
+
+/** The Needs you items to dismiss, by ID: exactly these, never "all that are open". */
+export const DismissRequest = obj({
+	needsYou: arr(str({ min: 1 }), { min: 1 }),
+	/** The client's own ID for this dismissal: the same one again, for the same items, gets the first results. */
+	requestId: str({ min: 1 }),
+});
+export type DismissRequest = Static<typeof DismissRequest>;
+
+/**
+ * What dismissing one Needs you came to: closed without an answer, or why it changed nothing. `answer` is the one
+ * recorded before, for an item `already_answered`.
+ */
+export const Dismissal = obj({
+	needsYou: str(),
+	result: oneOf("dismissed", "already_dismissed", "already_answered", "not_found"),
+	answer: opt(obj({ option: opt(int()), text: str() })),
+});
+export type Dismissal = Static<typeof Dismissal>;
+
+/** Where one Needs you stands. `answered` and `dismissed` are final. `answer` is the one recorded, for `answered`. */
+export const NeedsYouStatus = obj({
+	needsYou: str(),
+	status: oneOf("open", "answered", "dismissed", "not_found"),
+	answer: opt(obj({ option: opt(int()), text: str() })),
+});
+export type NeedsYouStatus = Static<typeof NeedsYouStatus>;
 
 const ConversationV1 = remote("otto.conversation", {
 	version: 1,
@@ -123,20 +160,33 @@ const ConversationV2 = evolve(ConversationV1, (e) => e.addState("needsYou", need
 
 const ConversationV3 = evolve(ConversationV2, (e) => e.addState("runningTools", runningToolsState));
 
-/**
- * Otto's Conversation with its owner, served by Otto's object. Version 2 adds `needsYou`, the open Needs you items,
- * version 3 `runningTools`, the tools Otto is running with their live output, and version 4 `gatedCalls`, the calls the
- * open Needs you items would let through, `needsYouAsked`, when each was asked, and `answerNeedsYou`. An added member needs no mapping: the object still binds
- * clients of the earlier versions (`accepts`), which never see it.
- *
- * `answerNeedsYou` answers one Needs you, as the owner's `/answer` line does (the line and Otto's reply show in
- * `entries`), and resolves to what it came to. A call whose result was lost is made again with the same `requestId`.
- */
-export const Conversation = evolve(ConversationV3, (e) =>
+const ConversationV4 = evolve(ConversationV3, (e) =>
 	e
 		.addState("gatedCalls", gatedCallsState)
 		.addState("needsYouAsked", needsYouAskedState)
-		.addMethod("answerNeedsYou", AnswerRequest, AnswerOutcome),
+		.addMethod("answerNeedsYou", AnswerRequest, AnswerOutcomeV4),
+);
+
+/**
+ * Otto's Conversation with its owner, served by Otto's object. Version 2 adds `needsYou`, the open Needs you items,
+ * version 3 `runningTools`, the tools Otto is running with their live output, version 4 `gatedCalls`, the calls the
+ * open Needs you items would let through, `needsYouAsked`, when each was asked, and `answerNeedsYou`, and version 5
+ * `dismissNeedsYou`, `needsYouStatus` and the `dismissed` outcome of `answerNeedsYou`. The object still binds clients of
+ * the earlier versions (`accepts`): they never see an added member, and version 4 gets `dismissed` as `already_answered`.
+ *
+ * `answerNeedsYou` answers one Needs you, as the owner's `/answer` line does (the line and Otto's reply show in
+ * `entries`), and resolves to what it came to. A call whose result was lost is made again with the same `requestId`.
+ *
+ * `dismissNeedsYou` closes the named items without an answer, as the owner's `/dismiss` line does, and resolves to what
+ * each came to, each ID once, in the order named; it is made again in the same way. `needsYouStatus` says where each named
+ * item stands, with the answer recorded for an answered one, in the order named, also when its lines are no longer in
+ * `entries`.
+ */
+export const Conversation = evolve(ConversationV4, (e) =>
+	e
+		.result("answerNeedsYou", AnswerOutcome)
+		.addMethod("dismissNeedsYou", DismissRequest, arr(Dismissal))
+		.addMethod("needsYouStatus", obj({ needsYou: arr(str({ min: 1 })) }), arr(NeedsYouStatus)),
 );
 
 /**
