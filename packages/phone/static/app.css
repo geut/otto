@@ -663,7 +663,6 @@ ol {
 /* A short screen, or little of it visible above an open keyboard, has no height for that row: beside the text, in fewer words (a screen reader has them all). */
 body[data-short] #answer-one {
 	flex: none;
-	padding-inline: 0.75rem;
 }
 
 body[data-short] #answer-one .what {
@@ -885,10 +884,6 @@ body[data-short] #input {
 }
 
 /* The composer on a short screen, or with little of it visible above an open keyboard. */
-body[data-short] #attach {
-	padding: 0;
-}
-
 body[data-short] #attach svg {
 	display: block;
 }
@@ -901,17 +896,37 @@ body[data-short] #attachment-picture img {
 	height: 2.75rem;
 }
 
-/* Room for the text on a narrow one, between these three buttons. */
+/*
+ * Room for the text on a narrow one, between these three buttons: their widths are set, not taken from their labels, as
+ * a label's width depends on the system's font. Each is at least 2.75rem both ways, for a finger.
+ */
 body[data-short] #composer {
 	column-gap: 0.25rem;
 }
 
-body[data-short] #answer-one {
-	padding-inline: 0.5rem;
+body[data-short] :is(#answer-one, #attach, #send) {
+	min-height: 2.75rem;
+	padding: 0;
+}
+
+body[data-short] #attach {
+	width: 2.75rem;
 }
 
 body[data-short] #send {
-	padding-inline: 0.75rem;
+	width: 3.5rem;
+	font-size: 0.875rem;
+}
+
+/* The count is under the word. */
+body[data-short] #answer-one {
+	width: 4rem;
+	font-size: 0.8125rem;
+	line-height: 1.2;
+}
+
+body[data-short] #answer-count {
+	display: block;
 }
 
 /* Above "Answer", which stays on the text's row. */
