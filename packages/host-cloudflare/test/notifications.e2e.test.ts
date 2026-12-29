@@ -64,6 +64,23 @@ function stubPush({ endpoints, keys }: { endpoints: string[]; keys: { p256dh: st
 	});
 }
 
+/** What `deliver` did, and with what. `report` is made once, on failure, while the browser context is still open. */
+type Delivery = {
+	context: BrowserContext;
+	page: Page;
+	worker: Worker;
+	/** Every registration CDP told of, in order, and the ID of the one delivered to. */
+	registrations: Registration[];
+	registrationId?: string;
+	sent: boolean;
+	/** What the worker told of this delivery, in order, kept here as a worker that stops loses its own state. */
+	seen: string[];
+	/** Its `showNotification`: `not called`, `pending`, `shown` or `failed: …`. */
+	showing: string;
+	report?: string;
+};
+type Registration = { registrationId: string; scopeURL: string; isDeleted: boolean };
+
 describe("the owner turns notifications on from the phone", () => {
 	const dirs: string[] = [];
 	const children: Array<ReturnType<typeof start>> = [];
@@ -71,6 +88,9 @@ describe("the owner turns notifications on from the phone", () => {
 	let pushService: FakePush;
 	let browser: Browser;
 	const pageLog: string[] = [];
+	/** The test's last `deliver`, for its report if the test fails. */
+	let delivery: Delivery | undefined;
+	let deliveries = 0;
 	let phoneKeys: TestSubscriber;
 
 	const appUrl = () => `http://127.0.0.1:${port}/`;
@@ -84,6 +104,11 @@ describe("the owner turns notifications on from the phone", () => {
 	/** A page of the app in a fresh browser context, linked to Otto. */
 	const open = async (context: BrowserContext): Promise<Page> => {
 		const page = await context.newPage();
+		if (context.pages().length === 1) {
+			context.on("serviceworker", (worker) => {
+				worker.on("console", (message) => pageLog.push(`worker ${message.type()}: ${message.text()}`));
+			});
+		}
 		page.on("console", (message) => pageLog.push(`${message.type()}: ${message.text()}`));
 		page.on("pageerror", (error) => pageLog.push(`pageerror: ${error.message}`));
 		await page.goto(appUrl());
@@ -120,42 +145,69 @@ describe("the owner turns notifications on from the phone", () => {
 	 * 400 in a bare Chromium script; 0 of 1000 when read only after it settled). Why Chromium does this isn't established.
 	 */
 	const deliver = async (context: BrowserContext, page: Page, worker: Worker, data: string) => {
-		// The worker's next `showNotification` is the real one, with its outcome kept.
-		await worker.evaluate(() => {
-			const scope = self as unknown as { showing: string } & ServiceWorkerGlobalScope;
-			const { registration } = scope;
-			const show = registration.showNotification;
-			scope.showing = "not called";
-			registration.showNotification = (...args) => {
-				registration.showNotification = show;
-				scope.showing = "pending";
-				const shown = show.apply(registration, args);
-				shown.then(
-					() => (scope.showing = "shown"),
-					(error) => (scope.showing = `failed: ${error}`),
-				);
-				return shown;
-			};
+		const current: Delivery = {
+			context,
+			page,
+			worker,
+			registrations: [],
+			sent: false,
+			seen: [],
+			showing: "not called",
+		};
+		delivery = current;
+		// The worker tells of this delivery on its console, each line starting with `mark`.
+		deliveries += 1;
+		const mark = `delivery ${deliveries}: `;
+		const show = "showNotification ";
+		worker.on("console", (message) => {
+			if (!message.text().startsWith(mark)) return;
+			const told = message.text().slice(mark.length);
+			current.seen.push(told);
+			if (told.startsWith(show)) current.showing = told.slice(show.length);
 		});
+		// The worker's next `showNotification` is the real one, with its outcome told, as its next push is.
+		await worker.evaluate(
+			({ mark, show }) => {
+				const scope = self as unknown as ServiceWorkerGlobalScope;
+				const { registration } = scope;
+				const tell = (what: string) => console.debug(mark + what);
+				scope.addEventListener("error", (event) => tell(`error: ${event.message}`));
+				scope.addEventListener("unhandledrejection", (event) => tell(`unhandled rejection: ${event.reason}`));
+				// Told after the app's own listener ran, so after its `showNotification` began.
+				scope.addEventListener("push", (event) => tell(`push fired with ${event.data?.text()}`), { once: true });
+				const original = registration.showNotification;
+				registration.showNotification = (...args) => {
+					registration.showNotification = original;
+					tell(`${show}pending`);
+					const shown = original.apply(registration, args);
+					shown.then(
+						() => tell(`${show}shown`),
+						(error) => tell(`${show}failed: ${error}`),
+					);
+					return shown;
+				};
+			},
+			{ mark, show },
+		);
 		const cdp = await context.newCDPSession(page);
-		const registrations: Array<{ registrationId: string; scopeURL: string; isDeleted: boolean }> = [];
+		const { registrations } = current;
 		cdp.on("ServiceWorker.workerRegistrationUpdated", (event) => registrations.push(...event.registrations));
 		await cdp.send("ServiceWorker.enable");
 		await eventually(() => registrations.some((each) => !each.isDeleted && each.scopeURL === appUrl()));
 		const registration = registrations.find((each) => !each.isDeleted && each.scopeURL === appUrl());
+		current.registrationId = registration?.registrationId ?? "";
 		await cdp.send("ServiceWorker.deliverPushMessage", {
 			origin: appUrl().slice(0, -1),
-			registrationId: registration?.registrationId ?? "",
+			registrationId: current.registrationId,
 			data,
 		});
+		current.sent = true;
 		await cdp.detach();
-		let showing = "";
-		await eventually(async () => {
-			showing = await worker.evaluate(() => (self as unknown as { showing: string }).showing);
-			if (showing.startsWith("failed")) throw new Error(showing);
-			return showing === "shown";
+		await eventually(() => {
+			if (current.showing.startsWith("failed")) throw new Error(current.showing);
+			return current.showing === "shown";
 		}).catch((cause) => {
-			throw new Error(`the push was sent to the worker, but its showNotification: ${showing}`, { cause });
+			throw new Error(`the push was sent to the worker, but its showNotification: ${current.showing}`, { cause });
 		});
 	};
 	const notifications = (worker: Worker) =>
@@ -168,6 +220,68 @@ describe("the owner turns notifications on from the phone", () => {
 				url: (each.data as { url?: string } | null)?.url,
 			})),
 		);
+	/**
+	 * Notes what became of the test's last `deliver`, for `onTestFailed` to print: it tells a push that never reached the
+	 * worker from a worker that wasn't ready or a notification Chromium dropped. A test that delivers calls it when it
+	 * fails, before it closes the context. Each part is bounded, and none asks the worker, which may have stopped. It
+	 * reads the notifications only once the show settled, as reading during it can itself lose one (see `deliver`).
+	 */
+	const reportDelivery = async (): Promise<void> => {
+		if (delivery === undefined || delivery.report !== undefined) return;
+		const current = delivery;
+		const { context, page, registrations, registrationId, sent, seen } = current;
+		delivery.report = "unfinished";
+		const part = (work: () => Promise<unknown>) =>
+			Promise.race([work(), sleep(5_000).then(() => "no answer in 5 s")]).catch((error) => `can't tell: ${error}`);
+		const [inPage, now, shown] = await Promise.all([
+			part(() =>
+				page.evaluate(async () => {
+					const registration = await navigator.serviceWorker.getRegistration();
+					return {
+						url: location.href,
+						controlledBy: navigator.serviceWorker.controller?.scriptURL ?? null,
+						controllerState: navigator.serviceWorker.controller?.state ?? null,
+						installing: registration?.installing?.state ?? null,
+						waiting: registration?.waiting?.state ?? null,
+						active: registration?.active?.state ?? null,
+						permission: Notification.permission,
+					};
+				}),
+			),
+			part(async () => {
+				const found = { registrations: [] as unknown[], versions: [] as unknown[] };
+				const cdp = await context.newCDPSession(page);
+				cdp.on("ServiceWorker.workerRegistrationUpdated", (event) => found.registrations.push(...event.registrations));
+				cdp.on("ServiceWorker.workerVersionUpdated", (event) => found.versions.push(...event.versions));
+				await cdp.send("ServiceWorker.enable");
+				await sleep(500);
+				await cdp.detach();
+				return found;
+			}),
+			(async () => {
+				const settled = () => current.showing === "shown" || current.showing.startsWith("failed");
+				await eventually(settled, 5_000).catch(() => {});
+				if (!settled()) return `not read: showNotification was still "${current.showing}" after 5 s more`;
+				return part(() =>
+					page.evaluate(async () => {
+						const registration = await navigator.serviceWorker.getRegistration();
+						return (await registration?.getNotifications())?.map(({ title, body, tag }) => ({ title, body, tag }));
+					}),
+				);
+			})(),
+		]);
+		const line = (label: string, value: unknown) => `${label}: ${JSON.stringify(value)}`;
+		delivery.report = [
+			line("page and its service worker", inPage),
+			line("registrations seen by the delivery", registrations),
+			line("registration delivered to", registrationId ?? "none found"),
+			line("CDP took the push", sent),
+			line("the worker told", seen),
+			line("showNotification", current.showing),
+			line("notifications shown", shown),
+			line("registrations and versions now", now),
+		].join("\n");
+	};
 	/** The owner taps the notification tagged `tag`: the worker's `notificationclick` for it. */
 	const tap = (worker: Worker, tag: string) =>
 		worker.evaluate(async (tag) => {
@@ -226,14 +340,20 @@ describe("the owner turns notifications on from the phone", () => {
 		// Full Chromium (new headless): the headless shell denies notifications whatever is granted.
 		browser = await chromium.launch({ channel: "chromium" });
 	});
-	beforeEach(() =>
-		onTestFailed(() => {
+	beforeEach(() => {
+		delivery = undefined;
+		onTestFailed(async () => {
+			// Not noted yet when the test timed out: its context is still open.
+			await reportDelivery();
+			if (delivery !== undefined) {
+				process.stderr.write(`\n----- last delivery -----\n${delivery.report}\n----- end of last delivery -----\n`);
+			}
 			for (const child of children) {
 				process.stderr.write(`\n----- ${child.name} -----\n${child.output()}\n----- end of ${child.name} -----\n`);
 			}
 			process.stderr.write(`\n----- page console -----\n${pageLog.join("\n")}\n----- end of page console -----\n`);
-		}),
-	);
+		});
+	});
 	afterAll(async () => {
 		await browser?.close();
 		for (const child of children) child.kill();
@@ -304,6 +424,9 @@ describe("the owner turns notifications on from the phone", () => {
 			const again = await open(context);
 			await eventually(async () => (await section(again)).state === "on");
 			expect((await section(again)).button).toBeNull();
+		} catch (error) {
+			await reportDelivery();
+			throw error;
 		} finally {
 			await context.close();
 		}
@@ -346,6 +469,9 @@ describe("the owner turns notifications on from the phone", () => {
 			await tap(worker, "away");
 			await eventually(() => page.url() === appUrl());
 			expect(context.pages().map((each) => each.url())).toEqual([appUrl()]);
+		} catch (error) {
+			await reportDelivery();
+			throw error;
 		} finally {
 			await context.close();
 		}
@@ -433,6 +559,9 @@ describe("the owner turns notifications on from the phone", () => {
 			expect(await page.locator("#log .line.marked").count()).toBe(0);
 			expect(await page.locator("#log").textContent()).toContain(`[Needs you ${id}:`);
 			await eventually(() => page.url() === appUrl());
+		} catch (error) {
+			await reportDelivery();
+			throw error;
 		} finally {
 			await context.close();
 		}
@@ -627,6 +756,9 @@ describe("the owner turns notifications on from the phone", () => {
 			expect([...png.subarray(1, 4)]).toEqual([0x50, 0x4e, 0x47]);
 			expect(png.readUInt32BE(16)).toBeGreaterThanOrEqual(64);
 			expect(await worker.evaluate(() => (self as unknown as { violations: string[] }).violations)).toEqual([]);
+		} catch (error) {
+			await reportDelivery();
+			throw error;
 		} finally {
 			await context.close();
 		}

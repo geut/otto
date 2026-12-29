@@ -623,12 +623,18 @@ export class Factory {
 		return got.ok ? { ok: true, data: got.data.data } : got;
 	}
 
+	/**
+	 * A ticket's detail and its runs, read side by side. `ticket_not_found` only when nothing says otherwise: when one
+	 * read finds the ticket and the other doesn't, they were answered on either side of a change, so the read failed and
+	 * tells nothing of the ticket.
+	 */
 	async #ticketState(key: string, deadline: AbortSignal): Promise<Got<TicketState>> {
 		const route = `/v1/tickets/${encodeURIComponent(key)}`;
 		const [detail, runs] = await Promise.all([
 			this.#get(route, TicketDetail.check, deadline),
 			this.#runs(`${route}/runs`, deadline),
 		]);
+		if ((detail.ok && isNotFound(runs)) || (runs.ok && isNotFound(detail))) return TORN_TICKET;
 		if (!detail.ok) return detail;
 		if (!runs.ok) return runs;
 		const latest = runs.data.runs.slice(-MAX_RUNS);
@@ -841,6 +847,13 @@ export const MAX_ACTIVITY_TICKETS = 50;
 const NO_SUCH_TICKET: { ok: false; failure: ReadFailure } = {
 	ok: false,
 	failure: { kind: "factory_error", type: "ticket_not_found", status: 404 },
+};
+const isNotFound = (got: Got<unknown>) =>
+	!got.ok && got.failure.kind === "factory_error" && got.failure.type === "ticket_not_found";
+/** A ticket's two reads disagree on whether it exists: a 404 that can't be taken at its word. */
+const TORN_TICKET: { ok: false; failure: ReadFailure } = {
+	ok: false,
+	failure: { kind: "factory_error", type: "unexpected_response", status: 404 },
 };
 
 /**

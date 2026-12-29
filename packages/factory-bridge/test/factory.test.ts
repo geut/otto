@@ -404,6 +404,16 @@ describe("the ticket read", () => {
 		expect(await proxy(fake).read("ticket", { ticket: "geut/otto#404" })).toEqual(notFound);
 	});
 
+	it("isn't ticket_not_found when only one of the ticket's two reads says so", async () => {
+		const torn = { ok: false, failure: { kind: "factory_error", type: "unexpected_response", status: 404 } };
+		for (const route of [`/v1/tickets/${PAUSED_KEY}`, `/v1/tickets/${PAUSED_KEY}/runs?limit=200`]) {
+			const fake = await fakeFactory();
+			fake.unset(route);
+			expect(await proxy(fake).read("ticket", { ticket: PAUSED_KEY })).toEqual(torn);
+			expect(await proxy(fake).ticketState(PAUSED_KEY)).toEqual(torn);
+		}
+	});
+
 	it("gives the latest ten runs, and says there are more", async () => {
 		const fake = await fakeFactory();
 		const run = (n: number) => ({
