@@ -3,6 +3,7 @@
 import {
 	arr,
 	bool,
+	bytes,
 	evolve,
 	hostKind,
 	int,
@@ -98,12 +99,12 @@ const AnswerOutcomeV4 = union(answerOutcomesV4);
 /**
  * What an answer came to: recorded (with the option's number when it picked one, and its text or the owner's words), or
  * why it changed nothing. `invalid` is an empty answer or an option number out of range: the item is still open.
- * `dismissed`, added in version 5, is an item the owner had dismissed.
+ * `dismissed`, added in version 6, is an item the owner had dismissed.
  */
 export const AnswerOutcome = union([...answerOutcomesV4, obj({ result: lit("dismissed") })]);
 export type AnswerOutcome = Static<typeof AnswerOutcome>;
 
-/** An outcome as a version 4 client gets it: a dismissed item is closed to it, like one answered before. */
+/** An outcome as a version 4 or 5 client gets it: a dismissed item is closed to it, like one answered before. */
 export const answerOutcomeV4 = (outcome: AnswerOutcome): Static<typeof AnswerOutcomeV4> =>
 	outcome.result === "dismissed" ? { result: "already_answered" } : outcome;
 
@@ -133,6 +134,78 @@ export const NeedsYouStatus = obj({
 	answer: opt(obj({ option: opt(int()), text: str() })),
 });
 export type NeedsYouStatus = Static<typeof NeedsYouStatus>;
+
+/** The types of image Otto takes, and keeps. */
+const ImageType = oneOf("image/png", "image/jpeg");
+export type ImageType = Static<typeof ImageType>;
+
+/**
+ * The image each of the owner's lines carries, oldest first, for the lines in `entries` that carry one: the line's ID,
+ * and the image as Otto keeps it (its type, size in pixels and bytes), with `shrunk` when that is less than was sent. The
+ * line's text is the owner's note, empty without one. `requestId` is the one its `sayImage` was made with, so a client
+ * knows its own image's line from another's. `readImage` gets the image itself. Added in version 5 of the
+ * Conversation.
+ */
+export const imagesState = arr(
+	obj({
+		line: str(),
+		requestId: str({ min: 1 }),
+		type: ImageType,
+		width: int({ min: 1 }),
+		height: int({ min: 1 }),
+		bytes: int({ min: 1 }),
+		shrunk: bool(),
+	}),
+);
+export type LineImage = Static<typeof imagesState>[number];
+
+/** One image said to Otto, with the owner's note when they wrote one. */
+export const ImageRequest = obj({
+	image: bytes(),
+	/** The type the client takes the image for. Otto goes by the bytes. */
+	type: str(),
+	note: opt(str()),
+	/** The client's own ID for this message: the same one again gets the first outcome, and says nothing new. */
+	requestId: str({ min: 1 }),
+});
+export type ImageRequest = Static<typeof ImageRequest>;
+
+/**
+ * What saying an image came to: `said` once Otto took it (its line shows in `entries` and `images` when the Harness
+ * places it, as with `say`), or why it didn't, with a `message` for the owner that says what to do. A refused image is
+ * kept nowhere, and the model isn't asked. `too_large` is for its bytes or for the memory it takes to open. Sending it
+ * again after a refusal takes a new `requestId`.
+ */
+export const ImageOutcome = union([
+	obj({ result: lit("said") }),
+	obj({ result: lit("unsupported_type"), message: str() }),
+	obj({ result: lit("too_large"), message: str() }),
+	obj({ result: lit("unreadable"), message: str() }),
+	obj({ result: lit("model_cannot_see"), model: str(), message: str() }),
+]);
+export type ImageOutcome = Static<typeof ImageOutcome>;
+
+/**
+ * The Conversation's lines from version 5: `image` marks one that carries an image, which `images` describes. Earlier
+ * versions get such a line as `withImageMarker` words it.
+ */
+export const entriesState = arr(obj({ id: str(), who: oneOf("owner", "otto"), text: str(), image: opt(bool()) }));
+type MarkedLine = Static<typeof entriesState>[number];
+
+/**
+ * A line for a client that shows text only: one that carries an image starts with `[image]`, before its note. Only
+ * words: a client that can show the image goes by `images`, never by this text, which an owner may type too.
+ */
+export function withImageMarker({ image, ...line }: MarkedLine): Static<typeof Line> {
+	return image ? { ...line, text: line.text === "" ? "[image]" : `[image] ${line.text}` } : line;
+}
+
+/** The image a line carries, as Otto keeps it; `not_found` for a line that carries none. */
+export const ImageRead = union([
+	obj({ result: lit("image"), type: ImageType, image: bytes() }),
+	obj({ result: lit("not_found") }),
+]);
+export type ImageRead = Static<typeof ImageRead>;
 
 const ConversationV1 = remote("otto.conversation", {
 	version: 1,
@@ -167,22 +240,31 @@ const ConversationV4 = evolve(ConversationV3, (e) =>
 		.addMethod("answerNeedsYou", AnswerRequest, AnswerOutcomeV4),
 );
 
+export const ConversationV5 = evolve(ConversationV4, (e) =>
+	e
+		.state("entries", entriesState)
+		.addState("images", imagesState)
+		.addMethod("sayImage", ImageRequest, ImageOutcome)
+		.addMethod("readImage", obj({ line: str() }), ImageRead),
+);
+
 /**
  * Otto's Conversation with its owner, served by Otto's object. Version 2 adds `needsYou`, the open Needs you items,
- * version 3 `runningTools`, the tools Otto is running with their live output, version 4 `gatedCalls`, the calls the
- * open Needs you items would let through, `needsYouAsked`, when each was asked, and `answerNeedsYou`, and version 5
- * `dismissNeedsYou`, `needsYouStatus` and the `dismissed` outcome of `answerNeedsYou`. The object still binds clients of
- * the earlier versions (`accepts`): they never see an added member, and version 4 gets `dismissed` as `already_answered`.
+ * version 3 `runningTools`, the tools Otto is running with their live output, and version 4 `gatedCalls`, the calls the
+ * open Needs you items would let through, `needsYouAsked`, when each was asked, and `answerNeedsYou`. Version 5 adds
+ * `images`, the images the owner's lines carry, `sayImage` and `readImage`, and marks those lines in `entries`. The object
+ * still binds clients of the earlier versions (`accepts`): an added member needs no mapping, as they never see it, and
+ * versions 1–4 get a line that carries an image with a marker in its text (`withImageMarker`). Version 6 adds
+ * `dismissNeedsYou`, `needsYouStatus`, and the `dismissed` outcome of `answerNeedsYou`. Versions 4 and 5 get
+ * `dismissed` as `already_answered`.
  *
  * `answerNeedsYou` answers one Needs you, as the owner's `/answer` line does (the line and Otto's reply show in
  * `entries`), and resolves to what it came to. A call whose result was lost is made again with the same `requestId`.
  *
- * `dismissNeedsYou` closes the named items without an answer, as the owner's `/dismiss` line does, and resolves to what
- * each came to, each ID once, in the order named; it is made again in the same way. `needsYouStatus` says where each named
- * item stands, with the answer recorded for an answered one, in the order named, also when its lines are no longer in
- * `entries`.
+ * `sayImage` says one image, with or without a note. It is never read as an owner command or as the answer to a Needs
+ * you. A call whose result was lost is made again with the same `requestId`, also after Otto restarted.
  */
-export const Conversation = evolve(ConversationV4, (e) =>
+export const Conversation = evolve(ConversationV5, (e) =>
 	e
 		.result("answerNeedsYou", AnswerOutcome)
 		.addMethod("dismissNeedsYou", DismissRequest, arr(Dismissal))

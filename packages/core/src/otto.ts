@@ -15,6 +15,7 @@ import {
 	type UsageState,
 	type Wake,
 } from "@earendil-works/pi-durable";
+import type { ImageProcessor } from "@earendil-works/pi-durable/tools";
 import {
 	type AuditCommand,
 	type AuditRecord,
@@ -53,6 +54,9 @@ import {
 	type AnswerRequest,
 	type Dismissal,
 	type DismissRequest,
+	type ImageOutcome,
+	type ImageRead,
+	type ImageRequest,
 	type NeedsYouStatus,
 	needsYouText,
 	type OttoPrincipal,
@@ -85,6 +89,16 @@ import { type FactoryReads, factoryExtension, NO_BRIDGE } from "./factory.ts";
 import { createGate, type Gate, gateNeedsYouOf } from "./gate.ts";
 import { type GitHubReads, githubExtension, NO_GITHUB } from "./github.ts";
 import { githubWritesExtension } from "./github-writes.ts";
+import {
+	cannotSee,
+	IMAGE_ENTRY,
+	type ImageEntryData,
+	ImageOutcomeDoc,
+	type ImageRefusal,
+	type PreparedImage,
+	prepareImage,
+	storedImageOf,
+} from "./image.ts";
 import {
 	DIGEST_RUN_ENTRY,
 	HELD_JUDGMENT_ENTRY,
@@ -267,6 +281,11 @@ export type OttoOptions = {
 	 * link, in a host. Without one, each call fails at once.
 	 */
 	readonly laptop?: LaptopPort;
+	/**
+	 * How Otto fits the images the owner says to it (pi-images, for the host's runtime). Without one, saying an image
+	 * rejects.
+	 */
+	readonly images?: ImageProcessor;
 	/** How long the laptop connection stays open once Otto is idle, read each time it is; default 5 s, undefined: for good. */
 	readonly laptopIdleMs?: () => number | undefined;
 	/**
@@ -299,6 +318,9 @@ export class Otto {
 	readonly #memoryTopicSize: number;
 	readonly #push: PushPort | undefined;
 	readonly #factory: FactoryReads;
+	readonly #models: Models;
+	readonly #model: ModelRef;
+	readonly #images: ImageProcessor | undefined;
 	/** Takes a GitHub credential out of what the owner says, before any of it is kept. */
 	readonly #scrub: (text: string) => string;
 	/** When the next Digest is due, as last committed; null with no schedule. */
@@ -332,6 +354,9 @@ export class Otto {
 		this.#memoryTopicSize = options.memoryTopicSize ?? DEFAULT_MEMORY_TOPIC_SIZE;
 		this.#push = options.push;
 		this.#factory = options.factory ?? NO_BRIDGE;
+		this.#models = options.models;
+		this.#model = options.model;
+		this.#images = options.images;
 		this.#scrub = (text) => (options.github ?? NO_GITHUB).scrub(text);
 	}
 
@@ -704,6 +729,8 @@ export class Otto {
 				answerNeedsYou: (request) => this.answerRequest(request),
 				dismissNeedsYou: (request) => this.dismissRequest(request),
 				needsYouStatus: (ids) => this.needsYouStatus(ids),
+				sayImage: (request) => this.sayImage(request),
+				readImage: (line) => this.readImage(line),
 				onError: options.onError,
 				reach: this.#reach,
 				subscribe: async (subscription) => {
@@ -799,6 +826,60 @@ export class Otto {
 			const why = detail === undefined ? settled.reason : `${settled.reason}: ${detail}`;
 			throw new PluginError("unanswered", `Otto did not answer: ${why}`);
 		}
+	}
+
+	/**
+	 * Say one image to Otto, with or without a note, as one input the model gets with a fixed framing (`IMAGE_FRAMING`).
+	 * Resolves once it is stored, not once it is answered, or to why Otto doesn't take it, with nothing stored. The note
+	 * is never an owner command or the answer to a Needs you: the model gets it. The same `requestId` again, also after a
+	 * restart, resolves to the first outcome, a refusal too, and says nothing new.
+	 */
+	async sayImage(request: ImageRequest): Promise<ImageOutcome> {
+		const requestId = `image:${request.requestId}`;
+		const first = await this.#harness.snapshot(ImageOutcomeDoc, requestId, context);
+		if (first !== undefined) return first;
+		const prepared = await this.#prepareImage(request);
+		if ("result" in prepared) {
+			// Another copy of this request may have been decided meanwhile: then its outcome stands.
+			return this.#root.commit(async (tx) => ({ ...(await tx.doc(ImageOutcomeDoc, requestId, prepared)) }), context);
+		}
+		const { content, data } = prepared;
+		const { outcome, id } = await this.#admission(async () => {
+			await this.#wakeHost({ ...this.#harness.wake(), active: true });
+			// A new UTC day starts its spend before this work spends anything.
+			await this.#startDay();
+			const admitted = await this.#root.commit(async (tx) => {
+				const outcome: ImageOutcome = { ...(await tx.doc(ImageOutcomeDoc, requestId, { result: "said" })) };
+				const known = await tx.submissionByRequest(this.#root.id, requestId);
+				if (outcome.result !== "said" || known !== undefined) return { outcome };
+				const entry = { kind: IMAGE_ENTRY, data: { ...data, requestId: request.requestId } satisfies ImageEntryData };
+				return { outcome, id: await this.#root.admit(tx, { type: "input", content, requestId, entry }) };
+			}, context);
+			// Another copy of this request was decided meanwhile: nothing started here (see `say`).
+			if (admitted.id === undefined && (await this.#pendingWaiters()).length === 0) this.#restore = true;
+			return admitted;
+		});
+		if (id !== undefined) this.#checkAfter(id);
+		return outcome;
+	}
+
+	/** The input for an image the owner says, or why Otto doesn't take it. */
+	async #prepareImage({ image, note: said = "" }: ImageRequest): Promise<PreparedImage | ImageRefusal> {
+		const { provider, modelId } = this.#model;
+		const model = this.#models.getModel(provider, modelId);
+		const blind = cannotSee(model, `${provider}/${modelId}`);
+		if (blind !== undefined) return blind;
+		if (this.#images === undefined) throw new PluginError("images_unavailable", "This Otto can't take images.");
+		const note = this.#scrub(said);
+		return prepareImage(image, note.trim() === "" ? "" : note, model, this.#images);
+	}
+
+	/** The image that the line `line` of the Conversation carries, as it is stored. */
+	async readImage(line: string): Promise<ImageRead> {
+		if (!/^\d{1,15}$/.test(line)) return { result: "not_found" };
+		const entry = await this.#root.commit((tx) => tx.entry(Number(line) as EntryId), context);
+		const stored = entry?.conversationId === this.#root.id ? storedImageOf(entry) : undefined;
+		return stored === undefined ? { result: "not_found" } : { result: "image", type: stored.type, image: stored.bytes };
 	}
 
 	/**

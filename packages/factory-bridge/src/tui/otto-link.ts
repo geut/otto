@@ -5,7 +5,7 @@ import { ChordError, type FollowObserver, type Host, isChordError, type Link } f
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import type { NativeWatchable, Watchable } from "@earendil-works/chord/watch";
 import { Character, DEFAULT_NAME } from "@otto/core/character";
-import { Conversation } from "@otto/core/conversation";
+import { Conversation, withImageMarker } from "@otto/core/conversation";
 import type { BridgePrincipal, Reach } from "./v1.ts";
 import type { OttoSide, ViewState } from "./v1-server.ts";
 
@@ -77,7 +77,8 @@ export class OttoLink implements OttoSide {
 				this.#setReach("up");
 			} else if (this.#state.reach.state === "up") this.#setReach("down");
 		});
-		this.#follow(conversation.entries, (entries) => this.#set({ entries }));
+		// The TUI shows text only: a line that carries an image says so in its text.
+		this.#follow(conversation.entries, (entries) => this.#set({ entries: entries.map(withImageMarker) }));
 		this.#follow(conversation.answering, (answering) => this.#set({ answering }));
 		this.#follow(conversation.answer, (answer) => this.#set({ answer }));
 		this.#follow(conversation.needsYou, (needsYou) => this.#set({ needsYou }));

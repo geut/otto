@@ -282,7 +282,8 @@ const DIGEST_RUN_TOOLS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Whether the run under way in a Conversation answers a line of the owner's. A judgment event's or a Digest's run
+ * Whether the run under way in a Conversation answers a line of the owner's. An image's run doesn't count, as text in
+ * the image could be what asks. A judgment event's or a Digest's run
  * doesn't, and neither does one resumed by a Needs you's answer, whose question such a run may have asked.
  */
 const answersOwner = async (tx: Tx, conversationId: ConversationId) =>

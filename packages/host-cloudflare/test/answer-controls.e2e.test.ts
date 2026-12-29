@@ -1123,6 +1123,7 @@ describe("a Needs you's controls in the phone app", () => {
 			await eventually(async () => expect(await answerOne.textContent()).toBe("Answer a Needs you (3)"));
 			// On a short screen it is beside the text, not a row that takes the Conversation's height; its name stays.
 			await page.setViewportSize({ width: 320, height: 400 });
+			await page.waitForSelector("body[data-short]");
 			const beside = await answerOne.boundingBox();
 			const text = await composer(page).boundingBox();
 			expect((beside?.x ?? 999) + (beside?.width ?? 999)).toBeLessThanOrEqual(text?.x ?? 0);
@@ -1167,6 +1168,77 @@ describe("a Needs you's controls in the phone app", () => {
 			for (const id of [gated, first, second]) expect(await answersTo(page, id)).toEqual({ said: 1, recorded: 1 });
 			expect(existsSync(inProject("picked.txt"))).toBe(false);
 		}, 90_000);
+
+		it("leaves room for the text on a short, narrow screen whatever the font, with every button named and in reach", async () => {
+			const page = await open();
+			await page.setViewportSize({ width: 320, height: 400 });
+			const id = await raise("unsure PR 36");
+			try {
+				const attach = page.getByRole("button", { name: "Attach a PNG or JPEG image", exact: true });
+				const answerOne = page.getByRole("button", { name: "Answer a Needs you (1)", exact: true });
+				const send = page.getByRole("button", { name: "Send", exact: true });
+				await eventually(async () => expect(await answerOne.isVisible()).toBe(true));
+				await page.waitForSelector("body[data-short]");
+				const row = { answerOne, attach, text: composer(page), send };
+				/** Checks the row in the font as it is, and gives the text's width. */
+				const laidOut = async (font: string) => {
+					let right = 0;
+					let width = 0;
+					for (const [name, part] of Object.entries(row)) {
+						const box = await part.boundingBox();
+						if (box === null) throw new Error(`${name} isn't shown`);
+						// One row, in this order, none over another, all on the screen.
+						expect(box.x, `${name}, ${font}`).toBeGreaterThanOrEqual(right);
+						right = box.x + box.width;
+						expect(box.y + box.height, `${name}, ${font}`).toBeGreaterThan(340);
+						expect(box.y + box.height, `${name}, ${font}`).toBeLessThanOrEqual(400);
+						if (name === "text") {
+							width = box.width;
+							continue;
+						}
+						// A finger's worth, and its label within it.
+						expect(box.width, `${name}, ${font}`).toBeGreaterThanOrEqual(44);
+						expect(box.height, `${name}, ${font}`).toBeGreaterThanOrEqual(44);
+						const spills = await part.evaluate((node) => node.scrollWidth > node.clientWidth);
+						expect(spills, `${name}'s label spills, ${font}`).toBe(false);
+					}
+					expect(right).toBeLessThanOrEqual(320);
+					expect(width, font).toBeGreaterThan(90);
+					return width;
+				};
+				const width = await laidOut("this system's font");
+				// Another system's font is wider: the letters take more room, the text keeps its own.
+				for (const button of [answerOne, attach, send]) {
+					await button.evaluate((node) => {
+						node.style.letterSpacing = "0.1em";
+					});
+				}
+				expect(await laidOut("a wider font")).toBe(width);
+
+				// By keyboard: each in turn, and each does its own.
+				await answerOne.focus();
+				await page.keyboard.press("Enter");
+				await eventually(async () => expect(await entries(page).count()).toBe(1));
+				await page.keyboard.press("Escape");
+				await isFocused(composer(page));
+				await answerOne.focus();
+				await page.keyboard.press("Tab");
+				await isFocused(attach);
+				const [chooser] = await Promise.all([page.waitForEvent("filechooser"), page.keyboard.press("Enter")]);
+				expect(chooser.isMultiple()).toBe(false);
+				await page.keyboard.press("Tab");
+				await isFocused(composer(page));
+				await page.keyboard.type("on a short screen");
+				await page.keyboard.press("Tab");
+				await isFocused(send);
+				await page.keyboard.press("Enter");
+				await eventually(async () =>
+					expect(await page.locator("#log .line").last().textContent()).toContain('heard "on a short screen"'),
+				);
+			} finally {
+				await say(`/answer ${id} 2`);
+			}
+		}, 60_000);
 
 		it("suggests /answer after a slash, and works by keyboard alone, with roles and names", async () => {
 			const page = await open();

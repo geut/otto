@@ -64,7 +64,8 @@ const refuse = (status: 403 | 404 | 405, message: string): Route => ({ to: "refu
  * The page's Content Security Policy at `url`: its own script, styles, images, font and manifest, a WebSocket to its
  * own host (named, for browsers whose `'self'` doesn't cover `wss:`), and nothing else: no inline script or style, no
  * frames, no forms posted anywhere. The service worker (`/sw.js`) is allowed by `script-src 'self'`, which `worker-src`
- * falls back to. The worker's own policy (its response's) also takes `data:` images: its notifications' icon is a
+ * falls back to. Its images may also be `blob:` ones, which only the page itself can make: those of the owner's lines,
+ * from the bytes Otto sends it over `/chord`. The worker's own policy (its response's) also takes `data:` images: its notifications' icon is a
  * `data:` PNG it carries, since a push may come after the owner's login ended, when `/icon-192.png` can't be fetched.
  */
 export function contentSecurityPolicy(url: URL): string {
@@ -73,7 +74,7 @@ export function contentSecurityPolicy(url: URL): string {
 		"default-src 'none'",
 		"script-src 'self'",
 		"style-src 'self'",
-		url.pathname === "/sw.js" ? "img-src 'self' data:" : "img-src 'self'",
+		url.pathname === "/sw.js" ? "img-src 'self' data:" : "img-src 'self' blob:",
 		"font-src 'self'",
 		"manifest-src 'self'",
 		`connect-src 'self' ${socket}`,

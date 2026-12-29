@@ -53,6 +53,20 @@
 			<p id="suggested" class="visually-hidden" role="status" aria-live="polite"></p>
 			<!-- Shown while a Needs you is open. -->
 			<button id="answer-one" type="button" aria-haspopup="dialog" hidden>Answer<span class="what"> a Needs you</span> <span id="answer-count"></span></button>
+			<!-- What was attached or taken away, for a screen reader. -->
+			<p id="attached" class="visually-hidden" role="status" aria-live="polite"></p>
+			<p id="attach-problem" hidden></p>
+			<!-- The image that goes with the message. -->
+			<section id="attachment" aria-label="Attached image" hidden>
+				<div id="attachment-picture"></div>
+				<span id="attachment-name"></span>
+				<button id="attachment-remove" type="button" aria-label="Remove the image">Remove</button>
+			</section>
+			<button id="attach" type="button" aria-label="Attach a PNG or JPEG image">
+				<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M21 11.5l-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.6 8.6a1.8 1.8 0 0 1-2.6-2.6l7.9-7.9" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" /></svg>
+				<span class="label">Attach</span>
+			</button>
+			<input id="attach-file" type="file" accept="image/png,image/jpeg" hidden />
 			<label for="input" class="visually-hidden">Say to Otto</label>
 			<textarea id="input" name="text" rows="1" placeholder="Say to Otto" enterkeyhint="send" aria-autocomplete="list" aria-controls="suggestions" required></textarea>
 			<button id="send" type="submit">Send</button>
@@ -85,6 +99,12 @@
 			</div>
 			<!-- What came meanwhile of one left before: a screen reader doesn't reach `picker-answered` while this is open. -->
 			<p id="dismiss-all-answered" class="visually-hidden" role="status" aria-live="polite"></p>
+		</dialog>
+		<!-- An image of the Conversation at its own size: it scrolls when it is larger than the screen. -->
+		<dialog id="viewer" class="viewer" aria-label="Your image, at full size">
+			<button id="viewer-close" class="viewer-close" type="button">Close</button>
+			<!-- biome-ignore lint/a11y/noNoninteractiveTabindex: it scrolls, so the keyboard must reach it. -->
+			<section id="viewer-image" class="viewer-image" aria-label="The image, which scrolls" tabindex="0"></section>
 		</dialog>
 		<noscript>Otto's app needs JavaScript.</noscript>
 	</body>

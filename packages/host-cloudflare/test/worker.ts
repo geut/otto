@@ -16,12 +16,13 @@
 // With the scripted model the Second opinion is scripted too, whatever OTTO_SECOND_OPINION_MODEL says: it agrees with a
 // write unless its arguments hold "[disagree]" (see SECOND_OPINION_MODEL). When the owner answers the Needs you of such a
 // `write` or GitHub write with "go ahead", the scripted model makes that same call again.
+// With OTTO_MODEL `faux/blind` the scripted model can't take images. Any other takes them, and says what it saw.
 // Memory recall and writes use the shared scripted memoryToolCalls.
 import type { Models, MutableModels, TranscriptContext } from "@earendil-works/pi-ai";
 import { getCurrentSystemMessage } from "@earendil-works/pi-ai/utils/transcript";
 import type { JsonObject } from "@earendil-works/pi-durable";
 import { type AuditVerdict, type ModelRef, type Otto, parseModelRef } from "@otto/core";
-import { ECHO_MODEL, echoModels, memoryToolCalls, SECOND_OPINION_MODEL } from "@otto/core/testing";
+import { BLIND_MODEL, ECHO_MODEL, echoModels, memoryToolCalls, SECOND_OPINION_MODEL } from "@otto/core/testing";
 import { authorize, withCaller } from "../src/access.ts";
 import { alarmTime, digestDue, resetDue } from "../src/expiry.ts";
 import { CHORD, type Env, OttoObject } from "../src/object.ts";
@@ -54,6 +55,8 @@ const transcriptOf = (request: TranscriptContext | undefined) =>
 				? message.content
 				: message.content.map((part) => ("text" in part ? part.text : "")).join(""),
 		);
+/** The longest message logged as it is, in bytes or characters: each may take 3 bytes there, and a row takes 2 MB. */
+const MAX_LOGGED = 500_000;
 const HOLD_ALARM = "test:hold-alarm";
 const CLOCK_OFFSET = "test:clock-offset";
 const HARNESS_CLOCK_OFFSET = "test:harness-clock-offset";
@@ -343,10 +346,13 @@ export class TestOtto extends OttoObject {
 
 	/**
 	 * Logs every message a socket sends, so a test can check what Otto received (none holds the factory token). Kept in
-	 * storage: an idle object hibernates after about 10 s, and a log in memory would then read as nothing received.
+	 * storage: an idle object hibernates after about 10 s, and a log in memory would then read as nothing received. A
+	 * message too large for a row there (an image said over Chord) is logged as its size.
 	 */
 	override async webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer): Promise<void> {
-		const frame = typeof raw === "string" ? raw : new TextDecoder().decode(raw);
+		const size = typeof raw === "string" ? raw.length : raw.byteLength;
+		const text = () => (typeof raw === "string" ? raw : new TextDecoder().decode(raw));
+		const frame = size > MAX_LOGGED ? `[a frame of ${size}]` : text();
 		// Not a key said to Otto: a test looks for it in all that Otto stored, and this log isn't Otto's.
 		const kept = frame.includes("PRIVATE KEY") ? "[a frame with a private key]" : frame;
 		this.ctx.storage.sql.exec("INSERT INTO test_received (frame) VALUES (?)", kept);
@@ -554,7 +560,7 @@ export default {
 		}
 		// The deployed Worker refuses the scripted model. Its check gets the default model instead; the object
 		// reads its own env, so it still answers with the scripted one.
-		const scripted = env.OTTO_MODEL === `${ECHO_MODEL.provider}/${ECHO_MODEL.modelId}`;
+		const scripted = [ECHO_MODEL, BLIND_MODEL].some((model) => env.OTTO_MODEL === `${model.provider}/${model.modelId}`);
 		return worker.fetch(
 			request,
 			scripted ? { ...env, OTTO_MODEL: undefined, OTTO_SECOND_OPINION_MODEL: undefined } : env,

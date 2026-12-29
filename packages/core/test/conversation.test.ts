@@ -3,7 +3,6 @@ import { existsSync, mkdtempSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-	arr,
 	createHost,
 	evolve,
 	type Host,
@@ -20,13 +19,18 @@ import {
 } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { MemoryStorage } from "@earendil-works/pi-durable";
+import { createNodePiImages } from "@earendil-works/pi-durable/images/pi-images/node";
 import { localDaemon } from "@earendil-works/pi-env";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+	AnswerRequest,
 	Conversation,
+	ConversationV5,
 	conversationMethods,
 	conversationState,
+	gatedCallsState,
 	NEEDS_YOU_HEADLINE,
+	needsYouAskedState,
 	needsYouState,
 	OttoHost,
 	type OttoPrincipal,
@@ -91,11 +95,11 @@ const ConversationV2 = evolve(ConversationV1, (e) => e.addState("needsYou", need
 const ConversationV3 = evolve(ConversationV2, (e) => e.addState("runningTools", runningToolsState));
 const ConversationV4 = evolve(ConversationV3, (e) =>
 	e
-		.addState("gatedCalls", arr(obj({ needsYou: str(), tool: str(), args: str() })))
-		.addState("needsYouAsked", arr(obj({ needsYou: str(), at: int({ min: 0 }) })))
+		.addState("gatedCalls", gatedCallsState)
+		.addState("needsYouAsked", needsYouAskedState)
 		.addMethod(
 			"answerNeedsYou",
-			obj({ needsYou: str({ min: 1 }), answer: str(), requestId: str({ min: 1 }) }),
+			AnswerRequest,
 			union([
 				obj({ result: lit("answered"), option: opt(int()), text: str() }),
 				obj({ result: lit("already_answered") }),
@@ -114,6 +118,7 @@ async function linked(options: Parameters<typeof echoModels>[0] = {}, factory?: 
 		model: ECHO_MODEL,
 		secondOpinion: SECOND_OPINION_MODEL,
 		wakeHost: async () => {},
+		images: await createNodePiImages({ worker: false }),
 		...(factory === undefined ? {} : { factory }),
 		...(laptop === undefined ? {} : { laptop }),
 	});
@@ -811,9 +816,10 @@ describe("a Needs you answered or dismissed over Chord", () => {
 		]);
 	});
 
-	it("never says a dismissed item was answered, also to a client built before `dismissed` (version 4)", async () => {
+	it.each([4, 5])("does not record a late answer from a version %i client after dismissal", async (version) => {
 		const { conversation, client, connect, raise, carriesOn, calls } = await setup();
-		const old = await client.get(ConversationV4, {}, context);
+		const old =
+			version === 4 ? await client.get(ConversationV4, {}, context) : await client.get(ConversationV5, {}, context);
 		cleanup.push(async () => old.release());
 		expect("dismissNeedsYou" in old || "needsYouStatus" in old).toBe(false);
 		const seven = await raise("unsure PR 7");
@@ -828,8 +834,8 @@ describe("a Needs you answered or dismissed over Chord", () => {
 		expect(lines.at(-2)?.text).toBe(`/dismiss ${seven}`);
 		// Each a fresh request: neither is recorded.
 		const late = (requestId: string) => ({ needsYou: seven, answer: "1", requestId });
-		expect(await old.answerNeedsYou(late("tap-v4"), context)).toEqual({ result: "already_answered" });
-		expect(await conversation.answerNeedsYou(late("tap-v5"), context)).toEqual({ result: "dismissed" });
+		expect(await old.answerNeedsYou(late(`tap-v${version}`), context)).toEqual({ result: "already_answered" });
+		expect(await conversation.answerNeedsYou(late("tap-v6"), context)).toEqual({ result: "dismissed" });
 		expect(await statuses(conversation, seven)).toEqual(["dismissed"]);
 		await new Promise((resolve) => setTimeout(resolve, 100));
 		expect(calls.count).toBe(before);
@@ -842,5 +848,30 @@ describe("a Needs you answered or dismissed over Chord", () => {
 			text: "Wait on PR 8",
 		});
 		await carriesOn(eight);
+	});
+});
+
+describe("an image over Chord", () => {
+	it("shows as a line with a marker and its note to a client built before it (version 4)", async () => {
+		const { client, conversation } = await linked();
+		const old = await client.get(ConversationV4, {}, context);
+		cleanup.push(async () => old.release());
+		const image = new Uint8Array(readFileSync(new URL("fixtures/screenshot.png", import.meta.url)));
+		const request = { image, type: "image/png", note: "look", requestId: "one" };
+		expect(await conversation.sayImage(request, context)).toEqual({ result: "said" });
+		const lines = await until(
+			() => old.entries.value,
+			(entries) => entries.length === 2,
+		);
+		expect(lines[0]).toEqual({ id: expect.any(String), who: "owner", text: "[image] look" });
+		expect("images" in old || "sayImage" in old || "readImage" in old).toBe(false);
+		const v5 = await client.get(ConversationV5, {}, context);
+		cleanup.push(async () => v5.release());
+		const [photo] = await until(
+			() => v5.images.value,
+			(images) => images.length === 1,
+		);
+		expect(photo?.line).toBe(lines[0]?.id);
+		expect((await v5.readImage({ line: photo?.line ?? "" }, context)).result).toBe("image");
 	});
 });

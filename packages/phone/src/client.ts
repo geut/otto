@@ -11,6 +11,10 @@ import {
 	type AnswerOutcome,
 	Conversation,
 	type Dismissal,
+	type ImageOutcome,
+	type ImageRead,
+	type ImageType,
+	type LineImage,
 	type NeedsYouAsked,
 	type NeedsYouOpen,
 	type NeedsYouStatus,
@@ -44,6 +48,8 @@ export type PhoneState = {
 	/** When `reach` became what it is (ms since the epoch). */
 	readonly since: number;
 	readonly entries: readonly Line[];
+	/** The image each of the owner's lines in `entries` carries, for those that carry one. */
+	readonly images: readonly LineImage[];
 	readonly answering: boolean;
 	readonly answer: string;
 	/** The tools Otto is running, with their output so far; empty when none runs. */
@@ -96,6 +102,14 @@ export type PhoneLinkOptions = {
 	readonly retryMinMs?: number;
 	readonly retryMaxMs?: number;
 	readonly now?: () => number;
+};
+
+/** One image to say to Otto, with the owner's note (empty without one), under the request ID all its sends share. */
+export type SayImage = {
+	readonly bytes: Uint8Array;
+	readonly type: ImageType;
+	readonly note: string;
+	readonly requestId: string;
 };
 
 /** What became of a line said to Otto that wasn't answered (see `PhoneLink.say`). */
@@ -158,6 +172,7 @@ export class PhoneLink {
 			reach: "connecting",
 			since: this.#now(),
 			entries: [],
+			images: [],
 			answering: false,
 			answer: "",
 			runningTools: [],
@@ -191,6 +206,7 @@ export class PhoneLink {
 			} else if (state.kind !== "live" && this.#state.reach === "up") this.#setReach("down");
 		});
 		this.#follow(conversation.entries, (entries) => this.#set({ entries }));
+		this.#follow(conversation.images, (images) => this.#set({ images }));
 		this.#follow(conversation.answering, (answering) => this.#set({ answering }));
 		this.#follow(conversation.answer, (answer) => this.#set({ answer }));
 		let calls: readonly OpenGatedCall[] | undefined;
@@ -314,6 +330,34 @@ export class PhoneLink {
 			}
 			throw new SayFailure("unconfirmed", this.#unconfirmed(error));
 		}
+	}
+
+	/**
+	 * Says one image to Otto, and resolves to what Otto says it came to: `said` once Otto stored it (not once it is
+	 * answered), or why Otto doesn't take it. Rejects with a `SayFailure` when Otto didn't say: `not_sent`, or
+	 * `unconfirmed`, as `say`. Said again after that under the same request ID, Otto gives its first outcome and never
+	 * takes the image twice.
+	 */
+	async sayImage({ bytes, type, note, requestId }: SayImage): Promise<ImageOutcome> {
+		const conversation = this.#conversation;
+		if (this.#stopped || conversation === undefined || this.#state.reach !== "up") {
+			throw new SayFailure("not_sent", "Otto can't be reached");
+		}
+		const request = { image: bytes, type, requestId, ...(note === "" ? {} : { note }) };
+		try {
+			return await conversation.sayImage(request, context);
+		} catch (error) {
+			throw new SayFailure("unconfirmed", this.#unconfirmed(error));
+		}
+	}
+
+	/** The image the Conversation's line `line` carries, as Otto keeps it. Rejects when Otto can't be reached. */
+	async readImage(line: string): Promise<ImageRead> {
+		const conversation = this.#conversation;
+		if (this.#stopped || conversation === undefined || this.#state.reach !== "up") {
+			throw new Error("Otto can't be reached");
+		}
+		return conversation.readImage({ line }, context);
 	}
 
 	/** Why Otto didn't confirm a call that went out and failed with `error`. */

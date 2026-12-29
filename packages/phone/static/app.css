@@ -80,6 +80,8 @@ body {
 	height: var(--visible-height);
 	display: flex;
 	flex-direction: column;
+	/* What doesn't fit goes out at the top: never the composer, under the keyboard. */
+	justify-content: flex-end;
 	padding-left: env(safe-area-inset-left);
 	padding-right: env(safe-area-inset-right);
 }
@@ -350,6 +352,110 @@ ol {
 	outline: 1px solid var(--error);
 }
 
+/* A line's image at full size, over all that is visible. */
+.viewer {
+	position: fixed;
+	top: var(--visible-top);
+	bottom: auto;
+	width: 100%;
+	max-width: none;
+	height: var(--visible-height);
+	max-height: none;
+	margin: 0;
+	padding: calc(env(safe-area-inset-top) + 0.5rem) env(safe-area-inset-right) env(safe-area-inset-bottom)
+		env(safe-area-inset-left);
+	border: 0;
+	background: var(--bg);
+	color: var(--fg);
+}
+
+.viewer[open] {
+	display: flex;
+	flex-direction: column;
+	gap: 0.5rem;
+}
+
+.viewer-close {
+	flex: none;
+	align-self: flex-end;
+	margin-right: 0.75rem;
+	font: inherit;
+	font-size: 0.9375rem;
+	min-height: 2.75rem;
+	padding: 0.25rem 1rem;
+	border-radius: 1.375rem;
+	border: 1px solid var(--accent);
+	background: transparent;
+	color: var(--fg);
+}
+
+.viewer-image {
+	flex: 1;
+	min-height: 0;
+	display: flex;
+	overflow: auto;
+	overscroll-behavior: contain;
+}
+
+/* Centered when it fits; auto margins, unlike centering, leave a larger one's edges within the scroll. */
+.viewer-image img {
+	flex: none;
+	margin: auto;
+}
+
+/* The image of a message not yet in the Conversation. */
+.said .picture img {
+	display: block;
+	margin-top: 0.25rem;
+	max-width: 100%;
+	max-height: 10rem;
+	border-radius: 0.375rem;
+}
+
+/* The image of a line in the Conversation: its frame has the image's shape before the image is there. */
+.line .image {
+	margin-top: 0.25rem;
+}
+
+.line .image:not(.failed) {
+	aspect-ratio: var(--shape);
+	width: var(--width);
+	min-width: 2.75rem;
+	min-height: 2.75rem;
+	max-width: 100%;
+	overflow: hidden;
+	border-radius: 0.375rem;
+}
+
+.line .image.loading {
+	padding: 0.25rem 0.5rem;
+	background: color-mix(in srgb, var(--muted) 20%, transparent);
+}
+
+.image-open {
+	display: block;
+	width: 100%;
+	height: 100%;
+	padding: 0;
+	border: 0;
+	background: transparent;
+	cursor: zoom-in;
+}
+
+.line .image img {
+	display: block;
+	width: 100%;
+	height: 100%;
+	object-fit: contain;
+}
+
+.image-open:focus-visible,
+.viewer-close:focus-visible,
+.viewer-image:focus-visible {
+	outline: 2px solid var(--accent);
+	outline-offset: -2px;
+}
+
 .actions {
 	display: flex;
 	gap: 0.5rem;
@@ -612,21 +718,18 @@ ol {
 	flex: 1 0 100%;
 }
 
-/* A short screen has no height for that row: beside the text, in fewer words (a screen reader has them all). */
-@media (max-height: 30rem) {
-	#answer-one {
-		flex: none;
-		padding-inline: 0.75rem;
-	}
+/* A short screen, or little of it visible above an open keyboard, has no height for that row: beside the text, in fewer words (a screen reader has them all). */
+body[data-short] #answer-one {
+	flex: none;
+}
 
-	#answer-one .what {
-		position: absolute;
-		width: 1px;
-		height: 1px;
-		overflow: hidden;
-		clip-path: inset(50%);
-		white-space: nowrap;
-	}
+body[data-short] #answer-one .what {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	overflow: hidden;
+	clip-path: inset(50%);
+	white-space: nowrap;
 }
 
 #answer-one[hidden],
@@ -757,6 +860,91 @@ ol {
 	margin-top: 0.75rem;
 }
 
+/* The attached image, a row of its own above the text: its thumbnail, its name on one line, and its button. */
+#attachment {
+	flex: 1 0 100%;
+	min-width: 0;
+	display: flex;
+	align-items: center;
+	gap: 0.75rem;
+	padding: 0.375rem;
+	border-radius: 0.75rem;
+	border: 1px solid color-mix(in srgb, var(--muted) 60%, transparent);
+	background: var(--otto);
+}
+
+#attachment[hidden],
+#attach-problem[hidden] {
+	display: none;
+}
+
+#attachment-picture {
+	flex: none;
+	display: flex;
+}
+
+#attachment-picture img {
+	height: 4rem;
+	max-width: 8rem;
+	object-fit: contain;
+	border-radius: 0.375rem;
+}
+
+#attachment-name {
+	flex: 1;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	font-size: 0.875rem;
+}
+
+#attachment-remove {
+	flex: none;
+	font: inherit;
+	font-size: 0.875rem;
+	min-height: 2.75rem;
+	padding: 0 0.75rem;
+	border-radius: 1.375rem;
+	border: 1px solid var(--muted);
+	background: transparent;
+	color: var(--fg);
+}
+
+#attach-problem {
+	flex: 1 0 100%;
+	margin: 0;
+	color: var(--error);
+	font-size: 0.875rem;
+}
+
+#attach {
+	flex: none;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	font: inherit;
+	font-size: 0.9375rem;
+	min-width: 2.5rem;
+	min-height: 2.5rem;
+	padding: 0 0.75rem;
+	border-radius: 1.25rem;
+	border: 1px solid color-mix(in srgb, var(--muted) 60%, transparent);
+	background: transparent;
+	color: var(--fg);
+}
+
+/* Its name, or on a short screen, where "Answer" is on this row too, a paperclip. */
+#attach svg {
+	display: none;
+}
+
+#attach:focus-visible,
+#attachment-remove:focus-visible {
+	outline: 2px solid var(--accent);
+	outline-offset: 2px;
+}
+
 #input {
 	flex: 1;
 	min-width: 0;
@@ -770,6 +958,11 @@ ol {
 	background: var(--otto);
 	color: var(--fg);
 	max-height: 10rem;
+}
+
+/* A long note scrolls in what little is visible, rather than push the buttons out of it. */
+body[data-short] #input {
+	max-height: max(2.5rem, min(10rem, calc(var(--visible-height) * 0.25)));
 }
 
 #send {
@@ -786,6 +979,57 @@ ol {
 
 #send:disabled {
 	opacity: 0.5;
+}
+
+/* The composer on a short screen, or with little of it visible above an open keyboard. */
+body[data-short] #attach svg {
+	display: block;
+}
+
+body[data-short] #attach .label {
+	display: none;
+}
+
+body[data-short] #attachment-picture img {
+	height: 2.75rem;
+}
+
+/*
+ * Room for the text on a narrow one, between these three buttons: their widths are set, not taken from their labels, as
+ * a label's width depends on the system's font. Each is at least 2.75rem both ways, for a finger.
+ */
+body[data-short] #composer {
+	column-gap: 0.25rem;
+}
+
+body[data-short] :is(#answer-one, #attach, #send) {
+	min-height: 2.75rem;
+	padding: 0;
+}
+
+body[data-short] #attach {
+	width: 2.75rem;
+}
+
+body[data-short] #send {
+	width: 3.5rem;
+	font-size: 0.875rem;
+}
+
+/* The count is under the word. */
+body[data-short] #answer-one {
+	width: 4rem;
+	font-size: 0.8125rem;
+	line-height: 1.2;
+}
+
+body[data-short] #answer-count {
+	display: block;
+}
+
+/* Above "Answer", which stays on the text's row. */
+body[data-short] #attachment {
+	order: -1;
 }
 
 .visually-hidden {

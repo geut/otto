@@ -99,7 +99,7 @@ describe("the app's responses", () => {
 		expect(csp).not.toContain("unsafe-eval");
 		expect(csp).toContain("connect-src 'self' wss://otto.example.com");
 		expect(csp).toContain("frame-ancestors 'none'");
-		expect(csp).toContain("img-src 'self';");
+		expect(csp).toContain("img-src 'self' blob:;");
 		expect(contentSecurityPolicy(new URL("http://127.0.0.1:8787/"))).toContain(
 			"connect-src 'self' ws://127.0.0.1:8787",
 		);
@@ -110,7 +110,7 @@ describe("the app's responses", () => {
 			"default-src 'none'",
 			"script-src 'self'",
 			"style-src 'self'",
-			"img-src 'self'",
+			"img-src 'self' blob:",
 			"font-src 'self'",
 			"manifest-src 'self'",
 			"connect-src 'self' wss://otto.example.com",
@@ -120,10 +120,12 @@ describe("the app's responses", () => {
 		]);
 	});
 
-	it("let only the service worker show `data:` images: its notifications' icon, carried in the worker", () => {
-		expect(contentSecurityPolicy(new URL("https://otto.example.com/sw.js"))).toContain("img-src 'self' data:;");
+	it("let the page show `blob:` images, and only the service worker `data:` ones: its notifications' icon", () => {
+		const worker = contentSecurityPolicy(new URL("https://otto.example.com/sw.js"));
+		expect(worker).toContain("img-src 'self' data:;");
+		expect(worker).not.toContain("blob:");
 		for (const path of ["/", "/app.js", "/index.html"]) {
-			expect(contentSecurityPolicy(new URL(path, "https://otto.example.com")), path).toContain("img-src 'self';");
+			expect(contentSecurityPolicy(new URL(path, "https://otto.example.com")), path).toContain("img-src 'self' blob:;");
 		}
 	});
 
