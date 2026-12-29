@@ -62,6 +62,12 @@ export type FakeFactory = {
 	/** Answer `path` as the factory would again (for `/v1/events`, its stream). */
 	unset(path: string): void;
 	/**
+	 * Keep every GET of `path` (with its query, as sent) waiting, on the record in `requests`, until the returned function
+	 * is called. Each then gets what `path` answers at that moment, not when it was asked: two reads sent together can be
+	 * answered from before and after a change.
+	 */
+	hold(path: string): () => void;
+	/**
 	 * Emit an event on the stream, at the next revision (or `revision`), to every open stream. `ticket` is the ticket key
 	 * (null for a `card`); `data` overrides the whole payload. Returns its revision.
 	 */
@@ -379,6 +385,8 @@ export async function startFakeFactory(
 			stalled.delete(res);
 		});
 	};
+	/** What waits on each held path. */
+	const held = new Map<string, Array<() => void>>();
 	const server = createServer((req, res) => {
 		const chunks: Buffer[] = [];
 		req.on("data", (chunk: Buffer) => chunks.push(chunk));
@@ -387,6 +395,14 @@ export async function startFakeFactory(
 	const handle = (req: IncomingMessage, res: ServerResponse, body: string) => {
 		const path = req.url ?? "/";
 		requests.push({ method: req.method ?? "", path, headers: req.headers, body });
+		const waiting = req.method === "GET" ? held.get(path) : undefined;
+		if (waiting === undefined) return answerTo(req, res, path, body);
+		waiting.push(() => {
+			// Given up on meanwhile: nobody is left to answer.
+			if (!res.destroyed) answerTo(req, res, path, body);
+		});
+	};
+	const answerTo = (req: IncomingMessage, res: ServerResponse, path: string, body: string) => {
 		if (
 			req.method === "GET" &&
 			req.headers.authorization === `Bearer ${token}` &&
@@ -443,6 +459,14 @@ export async function startFakeFactory(
 			listed = { tickets, pageSize };
 		},
 		unset: (path) => void answers.delete(path),
+		hold: (path) => {
+			const waiting: Array<() => void> = [];
+			held.set(path, waiting);
+			return () => {
+				if (held.get(path) === waiting) held.delete(path);
+				for (const answer of waiting.splice(0)) answer();
+			};
+		},
 		emit: (kind, ticket, emitted = {}) => {
 			const event = {
 				revision: emitted.revision ?? head() + 1,
@@ -483,6 +507,12 @@ export const attentionItem = (id: string, kind: string, status = "open") => ({
 	runId: null,
 	status,
 });
+
+/** Make a ticket unreachable by key: both of its reads (its detail and its runs) break off, as when the factory is down. */
+export function setTicketUnreachable(factory: Pick<FakeFactory, "set">, key: string): void {
+	factory.set(`/v1/tickets/${key}`, { destroy: true });
+	factory.set(`/v1/tickets/${key}/runs?limit=200`, { destroy: true });
+}
 
 /**
  * Serve a ticket by key, as the factory does, in the given state: its detail (status, attention, `updatedAt`) and no

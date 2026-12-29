@@ -8,7 +8,14 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { attentionItem, FACTORY_TOKEN, type FakeFactory, setTicket, startFakeFactory } from "./fake-factory.ts";
+import {
+	attentionItem,
+	FACTORY_TOKEN,
+	type FakeFactory,
+	setTicket,
+	setTicketUnreachable,
+	startFakeFactory,
+} from "./fake-factory.ts";
 import { type FakeOtto, startFakeOtto } from "./fake-otto.ts";
 
 const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
@@ -162,7 +169,7 @@ describe("otto link follows the factory's events", () => {
 		factory.emit("runtime_terminal", FAILED);
 		await until(() => expect(file().revision).toBe(1));
 
-		factory.set(`/v1/tickets/${LIMIT}`, { destroy: true });
+		setTicketUnreachable(factory, LIMIT);
 		factory.emit("stop", LIMIT);
 		await until(() => expect(status()).resolves.toMatch(/^events reconnecting, last revision 1,/m));
 		expect(file().revision).toBe(1);
@@ -170,6 +177,27 @@ describe("otto link follows the factory's events", () => {
 		await until(() => expect(file().revision).toBe(2));
 		expect(file().judgments.map(({ kind }: { kind: string }) => kind)).toEqual(["failure", "limit"]);
 		expect(await status()).toMatch(/^events following, last revision 2, 2 judgment events wait$/m);
+	});
+
+	it("records an event once though its first ticket read was answered half before a change and half after", async () => {
+		const { factory, link, status, file, until, output } = await setUp();
+		await link();
+		await until(() => expect(file().revision).toBe(0));
+		// The runs are answered while the factory doesn't know the ticket, its detail once it has failed.
+		const answerDetail = factory.hold(`/v1/tickets/${FAILED}`);
+		const resume = factory.hold("/v1/events?since=0");
+		factory.emit("stop", FAILED);
+		const asked = (path: string) => factory.requests.some((request) => request.path === path);
+		await until(() => expect(asked(`/v1/tickets/${FAILED}/runs?limit=200`)).toBe(true));
+		await until(() => expect(asked(`/v1/tickets/${FAILED}`)).toBe(true));
+		setTicket(factory, FAILED, { status: "failed" });
+		answerDetail();
+		await until(() => expect(output()).toContain("the factory answered 404 unexpected_response; trying again"));
+		expect(file()).toMatchObject({ revision: 0, judgments: [] });
+		resume();
+		await until(() => expect(file().revision).toBe(1));
+		expect(file().judgments.map(({ kind }: { kind: string }) => kind)).toEqual(["failure"]);
+		expect(await status()).toMatch(/^events following, last revision 1, 1 judgment event waits$/m);
 	});
 
 	it("restarted while a ticket read is in flight, the old run writes nothing over the new one's state", async () => {

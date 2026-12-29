@@ -5,7 +5,14 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { EventState } from "../src/event-state.ts";
 import { Factory, type TicketState } from "../src/factory.ts";
 import { EventFollower, type FollowerOptions, judge } from "../src/follower.ts";
-import { attentionItem, FACTORY_TOKEN, type FakeFactory, setTicket, startFakeFactory } from "./fake-factory.ts";
+import {
+	attentionItem,
+	FACTORY_TOKEN,
+	type FakeFactory,
+	setTicket,
+	setTicketUnreachable,
+	startFakeFactory,
+} from "./fake-factory.ts";
 
 const KEY = "geut-otto-8-3e8e6d10";
 const OTHER = "geut-otto-5-12345678";
@@ -297,7 +304,7 @@ describe("following the factory's events", () => {
 		await until(() => expect(factory.streams).toBe(1));
 		factory.emit("card", null);
 		await until(() => expect(file().revision).toBe(1));
-		factory.set(`/v1/tickets/${KEY}`, { destroy: true });
+		setTicketUnreachable(factory, KEY);
 		factory.emit("runtime_terminal", KEY);
 		await until(() =>
 			expect(lines).toContain("can't read a ticket to judge an event: the factory can't be reached; trying again"),
@@ -311,6 +318,62 @@ describe("following the factory's events", () => {
 		await until(() => expect(file().revision).toBe(2));
 		expect(file().judgments.map(({ kind }: { kind: string }) => kind)).toEqual(["failure"]);
 	});
+
+	const DETAIL = `/v1/tickets/${KEY}`;
+	const RUNS = `${DETAIL}/runs?limit=200`;
+	it.each([
+		{
+			early: "runs",
+			was: "unknown",
+			first: RUNS,
+			late: DETAIL,
+			trouble: "the factory answered 404 unexpected_response",
+		},
+		{
+			early: "detail",
+			was: "unknown",
+			first: DETAIL,
+			late: RUNS,
+			trouble: "the factory answered 404 unexpected_response",
+		},
+		{ early: "runs", was: "unreachable", first: RUNS, late: DETAIL, trouble: "the factory can't be reached" },
+		{ early: "detail", was: "unreachable", first: DETAIL, late: RUNS, trouble: "the factory can't be reached" },
+	])(
+		"judges an event once, and only when both ticket reads agree: $early answered as $was before a change, the other after it",
+		async ({ was, first, late, trouble }) => {
+			const { factory, follow, file, lines, until } = await setUp();
+			const routine = vi.fn();
+			const follower = follow({ onRoutine: routine });
+			follower.start();
+			await until(() => expect(factory.streams).toBe(1));
+			factory.emit("card", null);
+			await until(() => expect(file().revision).toBe(1));
+
+			// Both reads are asked before the change; one is answered then, the other only after it.
+			if (was === "unreachable") setTicketUnreachable(factory, KEY);
+			const answerLate = factory.hold(late);
+			// The next stream waits too, so what the torn read left on disk is seen before the event comes again.
+			const resume = factory.hold("/v1/events?since=1");
+			factory.emit("runtime_terminal", KEY);
+			const asked = (path: string) => factory.requests.filter((request) => request.path === path).length;
+			await until(() => expect([asked(first), asked(late)]).toEqual([1, 1]));
+			setTicket(factory, KEY, { status: "failed" });
+			answerLate();
+
+			// Handled (wrongly), or given up on to try again.
+			await until(() => expect(file().revision === 2 || asked("/v1/events?since=1") > 0).toBe(true));
+			expect(file()).toMatchObject({ revision: 1, judgments: [] });
+			expect(routine).toHaveBeenCalledTimes(1);
+			expect(lines).toContain(`can't read a ticket to judge an event: ${trouble}; trying again`);
+
+			resume();
+			await until(() => expect(file().revision).toBe(2));
+			expect(
+				file().judgments.map(({ revision, kind }: { revision: number; kind: string }) => [revision, kind]),
+			).toEqual([[2, "failure"]]);
+			expect(routine).toHaveBeenCalledTimes(1);
+		},
+	);
 
 	it("reconnects with backoff while the factory is down, saying so once, and follows again once it is back", async () => {
 		const first = await startFakeFactory();
