@@ -3,6 +3,7 @@ import type { Host } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Models } from "@earendil-works/pi-ai";
 import type { Report, Wake } from "@earendil-works/pi-durable";
+import { createCloudflarePiImages } from "@earendil-works/pi-durable/images/pi-images/cloudflare";
 import { openDurableObjectSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import {
 	BridgeLink,
@@ -202,6 +203,8 @@ export class OttoObject extends DurableObject<Env> {
 					subject: () => vapidSubject(env.OTTO_OWNER_EMAIL, this.ctx.storage.kv.get<string>(ORIGIN)),
 					allowLoopbackHttp: env.OTTO_PUSH_ALLOW_LOOPBACK_HTTP === "true",
 				},
+				// Fits the images the owner says, here in the object. Wrangler bundles its WebAssembly.
+				images: createCloudflarePiImages(),
 				storage: await openDurableObjectSqliteStorage(ctx.storage),
 				models: await this.models(),
 				model: parseModelRef(env.OTTO_MODEL),

@@ -13,6 +13,7 @@ import {
 	fauxText,
 	fauxToolCall,
 } from "@earendil-works/pi-ai/providers/faux";
+import { IMAGE_FRAMING, imageSize } from "./image.ts";
 import type { ModelRef } from "./model.ts";
 import {
 	type Bytes,
@@ -25,6 +26,8 @@ import {
 } from "./webpush.ts";
 
 export const ECHO_MODEL: ModelRef = { provider: "faux", modelId: "faux-1" };
+/** `ECHO_MODEL`, without image input. */
+export const BLIND_MODEL: ModelRef = { provider: "faux", modelId: "blind" };
 /**
  * The scripted Second opinion. It agrees with a call, unless the call's arguments or Otto's reason hold a marker:
  * `[disagree]`, `[fail]` (a model error) or `[mumble]` (an answer with no verdict).
@@ -97,6 +100,25 @@ const textOf = (content: unknown) =>
 		? content
 		: ((content as Part[] | undefined) ?? []).map((part) => part.text ?? "").join("");
 
+type SeenImage = { type: "image"; data: string; mimeType: string };
+
+/** The image of a message, if it carries one. */
+const imageIn = (content: unknown) =>
+	Array.isArray(content) ? (content as Part[]).find((part): part is SeenImage => part.type === "image") : undefined;
+
+/** What the scripted model says it sees: the image's type, size in pixels, and a marker only these bytes give. */
+async function sightOf({ data, mimeType }: SeenImage): Promise<string> {
+	const image = Uint8Array.from(atob(data), (char) => char.charCodeAt(0));
+	const { width, height } = imageSize(image) ?? { width: 0, height: 0 };
+	return `${mimeType} ${width}x${height} #${await imageMarker(image)}`;
+}
+
+/** The marker `echoModels` answers an image with: the start of the SHA-256 of its bytes, in hex. */
+export async function imageMarker(image: Uint8Array): Promise<string> {
+	const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", new Uint8Array(image)));
+	return Array.from(hash.subarray(0, 4), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
 /** The scripted Second opinion's answer to a call (see `SECOND_OPINION_MODEL`). */
 function secondOpinion(context: TranscriptContext, words: string | undefined) {
 	const asked = textOf(context.messages.findLast((message) => message.role === "user")?.content);
@@ -138,6 +160,9 @@ const RESUME_ANSWER = /^The owner's answer(?:, in their own words)?: (.*)$/m;
  * Answers each line with `heard "<line>" (line <n>)`, where n counts the owner's lines the model can see: a
  * Conversation that carries on shows a growing n.
  *
+ * An image gets `saw <type> <width>x<height> #<marker>, with "<note>" (line <n>)`, or `with no note` (see `imageMarker`).
+ * Its note is matched as a line's words are.
+ *
  * A line matching one of `toolCalls` gets a call of its tool (and its `also` calls) instead, and the tools' results get
  * the answer `<tool> answered: <text>`, or `<tool> failed: <text>` for an error result, one line per result.
  *
@@ -167,7 +192,12 @@ export function echoModels(options: EchoModelOptions = {}): Models {
 			return fauxAssistantMessage("## Goal\n- Talk with the owner.");
 		}
 		const lines = context.messages.filter((message) => message.role === "user");
-		const text = textOf(lines.at(-1)?.content);
+		const said = lines.at(-1)?.content;
+		const image = imageIn(said);
+		// Without Otto's own words beside an image.
+		const text = textOf(
+			Array.isArray(said) ? said.filter((part) => !("text" in part && part.text.startsWith(IMAGE_FRAMING))) : said,
+		);
 		// The turn's tool results, oldest first: the model answers with them.
 		const results: ToolResultSeen[] = [];
 		for (let i = context.messages.length - 1; i >= 0; i--) {
@@ -222,13 +252,21 @@ export function echoModels(options: EchoModelOptions = {}): Models {
 		if (judged !== null) {
 			return fauxAssistantMessage(`Suggestion: look into ${judged[1]} (${judged[2]}) and answer it.`);
 		}
+		if (image !== undefined) {
+			const note = text === "" ? "no note" : JSON.stringify(text);
+			return fauxAssistantMessage(`saw ${await sightOf(image)}, with ${note} (line ${lines.length})`);
+		}
 		return fauxAssistantMessage(`heard ${JSON.stringify(text)} (line ${lines.length})`);
 	};
 	// One faux provider over two cores: the paced one answers lines, the instant one answers with tools' results.
 	const ids = {
 		api: "faux-echo",
 		provider: ECHO_MODEL.provider,
-		models: [{ id: ECHO_MODEL.modelId }, { id: SECOND_OPINION_MODEL.modelId }],
+		models: [
+			{ id: ECHO_MODEL.modelId },
+			{ id: BLIND_MODEL.modelId, input: ["text" as const] },
+			{ id: SECOND_OPINION_MODEL.modelId },
+		],
 	};
 	const paced = createFauxCore(
 		options.tokensPerSecond ? { ...ids, tokensPerSecond: options.tokensPerSecond, tokenSize: { min: 1, max: 1 } } : ids,

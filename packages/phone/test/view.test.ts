@@ -54,6 +54,28 @@ describe("a line's parts", () => {
 		expect(lineView({ id: "7", who: "otto", text }).body).toBe("Merge \\u202e7 RP\\u2069^[[31m, 👩‍💻");
 	});
 
+	it("has an image only when Otto lists one for it, whatever an owner's text looks like", () => {
+		const image = {
+			line: "8",
+			requestId: "r",
+			type: "image/png" as const,
+			width: 320,
+			height: 200,
+			bytes: 9,
+			shrunk: false,
+		};
+		expect(lineView({ id: "8", who: "owner", text: "" }, image)).toEqual({
+			id: "8",
+			who: "owner",
+			heads: [],
+			body: "",
+			image,
+		});
+		for (const text of ["[image]", "[image] look", "![x](blob:https://otto/1)"]) {
+			expect(lineView({ id: "9", who: "owner", text })).toEqual({ id: "9", who: "owner", heads: [], body: text });
+		}
+	});
+
 	it("keeps markup as text", () => {
 		const text = '<img src=x onerror="alert(1)"><script>alert(2)</script>';
 		expect(lineView({ id: "6", who: "otto", text }).body).toBe(text);
@@ -132,5 +154,122 @@ describe("lines said from the phone", () => {
 		outbox.sync([owner("c", "cut off")]);
 		outbox.failed(id, "Otto can't be reached", "not_sent");
 		expect(outbox.said).toMatchObject([{ id, state: "unconfirmed" }]);
+	});
+});
+
+describe("images said from the phone", () => {
+	const owner = (id: string, text: string) => ({ id, who: "owner" as const, text });
+	const image = { name: "shot.png", type: "image/png" as const, bytes: new Uint8Array([1]) };
+
+	it("shows an image being said until Otto took it and its line is in the Conversation", () => {
+		const outbox = new Outbox();
+		const id = outbox.sayingImage(image, "", "r1");
+		expect(outbox.said).toEqual([{ id, text: "", image, state: "sending" }]);
+		// Otto took it, and answers an earlier line first: it waits.
+		outbox.took(id);
+		outbox.sync([owner("a", "")], new Map([["a", "r0"]]), true);
+		expect(outbox.said).toHaveLength(1);
+		outbox.sync(
+			[owner("a", ""), owner("b", "")],
+			new Map([
+				["a", "r0"],
+				["b", "r1"],
+			]),
+			true,
+		);
+		expect(outbox.said).toEqual([]);
+	});
+
+	it("knows an image's line though its note reads otherwise in the Conversation", () => {
+		const outbox = new Outbox();
+		outbox.sayingImage(image, "my token is x", "r1");
+		outbox.sync([owner("a", "my token is [removed]")], new Map([["a", "r1"]]), true);
+		expect(outbox.said).toEqual([]);
+	});
+
+	it("lets go of an image Otto took once nothing waits, though its line is older than the phone's", () => {
+		const outbox = new Outbox();
+		outbox.took(outbox.sayingImage(image, "", "r1"));
+		outbox.sync([owner("z", "later")], new Map(), true);
+		expect(outbox.said).toHaveLength(1);
+		outbox.sync([owner("z", "later")], new Map(), false);
+		expect(outbox.said).toEqual([]);
+	});
+
+	it("never takes another image with the same note, or none, for the one being said", () => {
+		const outbox = new Outbox();
+		const mine = { ...image, bytes: new Uint8Array([2]) };
+		const id = outbox.sayingImage(mine, "", "mine");
+		const pending = [{ id, text: "", image: mine, state: "sending" }];
+		// Another tab's image, with no note either, lands first.
+		const other = owner("a", "");
+		outbox.sync([other], new Map([["a", "other"]]), true);
+		expect(outbox.said).toEqual(pending);
+		// Otto took this one, which waits for the answer to the other.
+		outbox.took(id);
+		outbox.sync([other], new Map([["a", "other"]]), true);
+		expect(outbox.said).toEqual(pending);
+		outbox.sync(
+			[other, owner("b", "")],
+			new Map([
+				["a", "other"],
+				["b", "mine"],
+			]),
+			true,
+		);
+		expect(outbox.said).toEqual([]);
+	});
+
+	it("matches a line of text and an image with the same words each to its own line", () => {
+		const outbox = new Outbox();
+		const text = outbox.saying("look", []);
+		const withImage = outbox.sayingImage(image, "look", "r1");
+		const imageLine = { ...owner("i", "look"), image: true };
+		outbox.sync([imageLine], new Map([["i", "r1"]]), true);
+		expect(outbox.said.map(({ id }) => id)).toEqual([text]);
+		outbox.sync([imageLine, owner("t", "look")], new Map([["i", "r1"]]), true);
+		expect(outbox.said).toEqual([]);
+		expect(withImage).not.toBe(text);
+	});
+
+	it("never takes another tab's image line for a line of text, though what describes the image comes after it", () => {
+		const outbox = new Outbox();
+		const text = outbox.saying("look", []);
+		const pending = [{ id: text, text: "look", state: "sending" }];
+		const other = { ...owner("i", "look"), image: true };
+		outbox.sync([other], new Map(), true);
+		expect(outbox.said).toEqual(pending);
+		outbox.sync([other], new Map([["i", "other"]]), true);
+		expect(outbox.said).toEqual(pending);
+		outbox.sync([other, owner("t", "look")], new Map([["i", "other"]]), true);
+		expect(outbox.said).toEqual([]);
+	});
+
+	it("sends an unconfirmed image again under its own request ID, and never calls it unsent after that", () => {
+		const outbox = new Outbox();
+		const id = outbox.sayingImage(image, "note", "r1");
+		outbox.failed(id, "the link dropped", "unconfirmed");
+		expect(outbox.said).toMatchObject([{ state: "unconfirmed", image }]);
+		expect(Outbox.canSendAgain("unconfirmed", true)).toBe(true);
+		expect(outbox.sayingAgain(id)).toEqual({ image, note: "note", requestId: "r1" });
+		expect(outbox.said).toEqual([{ id, text: "note", image, state: "sending" }]);
+		// This send never left the phone, but Otto may have the first.
+		outbox.failed(id, "Otto can't be reached", "not_sent");
+		expect(outbox.said).toMatchObject([{ state: "unconfirmed", error: "Otto can't be reached" }]);
+		expect(outbox.sayingAgain(id)?.requestId).toBe("r1");
+	});
+
+	it("asks again under a new request ID once Otto's model couldn't look, and not at all for an image Otto refused", () => {
+		const outbox = new Outbox();
+		const blind = outbox.sayingImage(image, "", "r1");
+		outbox.failed(blind, "can't look", "model_cannot_see");
+		const again = outbox.sayingAgain(blind);
+		expect(again).toMatchObject({ image, note: "" });
+		expect(again?.requestId).not.toBe("r1");
+		const damaged = outbox.sayingImage(image, "", "r2");
+		outbox.failed(damaged, "damaged", "refused");
+		expect(Outbox.canSendAgain("refused", true)).toBe(false);
+		expect(outbox.sayingAgain(damaged)).toBeUndefined();
+		expect(outbox.said).toMatchObject([{ id: blind }, { id: damaged, state: "refused", error: "damaged" }]);
 	});
 });

@@ -465,6 +465,7 @@ describe("a Needs you's controls in the phone app", () => {
 			await eventually(async () => expect(await answerOne.textContent()).toBe("Answer a Needs you (3)"));
 			// On a short screen it is beside the text, not a row that takes the Conversation's height; its name stays.
 			await page.setViewportSize({ width: 320, height: 400 });
+			await page.waitForSelector("body[data-short]");
 			const beside = await answerOne.boundingBox();
 			const text = await composer(page).boundingBox();
 			expect((beside?.x ?? 999) + (beside?.width ?? 999)).toBeLessThanOrEqual(text?.x ?? 0);

@@ -2,6 +2,7 @@
 // Otto's post about it starts with, whatever the model writes.
 import type { EntryRecord } from "@earendil-works/pi-durable";
 import { ticketText } from "./factory.ts";
+import { IMAGE_ENTRY } from "./image.ts";
 import { NEEDS_YOU_RESUME_ENTRY } from "./needs-you.ts";
 import type { JudgmentEvent, JudgmentKind, TicketData } from "./protocol.ts";
 
@@ -94,9 +95,10 @@ export function heldJudgmentOf(entry: EntryRecord): string | undefined {
  */
 export const DIGEST_RUN_ENTRY = "otto.digest-run";
 
-/** Whether an entry starts a run: the owner's line, a judgment event, a Digest, or the owner's answer to a Needs you. */
+/** Whether an entry starts a run: the owner's line, an image of theirs, a judgment event, a Digest, or the owner's answer to a Needs you. */
 export const isInputEntry = (entry: EntryRecord) =>
 	entry.kind === "pi.user" ||
+	entry.kind === IMAGE_ENTRY ||
 	entry.kind === JUDGMENT_ENTRY ||
 	entry.kind === DIGEST_RUN_ENTRY ||
 	entry.kind === NEEDS_YOU_RESUME_ENTRY;

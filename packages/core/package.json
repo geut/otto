@@ -10,6 +10,7 @@
 		"./character": "./src/character-contract.ts",
 		"./conversation": "./src/conversation.ts",
 		"./factory-reach": "./src/factory-reach.ts",
+		"./image-type": "./src/image-type.ts",
 		"./protocol": "./src/protocol.ts",
 		"./testing": "./src/testing.ts",
 		"./push": "./src/push-contract.ts",

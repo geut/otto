@@ -3,6 +3,7 @@
 import {
 	arr,
 	bool,
+	bytes,
 	evolve,
 	hostKind,
 	int,
@@ -97,6 +98,78 @@ export const AnswerOutcome = union([
 ]);
 export type AnswerOutcome = Static<typeof AnswerOutcome>;
 
+/** The types of image Otto takes, and keeps. */
+const ImageType = oneOf("image/png", "image/jpeg");
+export type ImageType = Static<typeof ImageType>;
+
+/**
+ * The image each of the owner's lines carries, oldest first, for the lines in `entries` that carry one: the line's ID,
+ * and the image as Otto keeps it (its type, size in pixels and bytes), with `shrunk` when that is less than was sent. The
+ * line's text is the owner's note, empty without one. `requestId` is the one its `sayImage` was made with, so a client
+ * knows its own image's line from another's. `readImage` gets the image itself. Added in version 5 of the
+ * Conversation.
+ */
+export const imagesState = arr(
+	obj({
+		line: str(),
+		requestId: str({ min: 1 }),
+		type: ImageType,
+		width: int({ min: 1 }),
+		height: int({ min: 1 }),
+		bytes: int({ min: 1 }),
+		shrunk: bool(),
+	}),
+);
+export type LineImage = Static<typeof imagesState>[number];
+
+/** One image said to Otto, with the owner's note when they wrote one. */
+export const ImageRequest = obj({
+	image: bytes(),
+	/** The type the client takes the image for. Otto goes by the bytes. */
+	type: str(),
+	note: opt(str()),
+	/** The client's own ID for this message: the same one again gets the first outcome, and says nothing new. */
+	requestId: str({ min: 1 }),
+});
+export type ImageRequest = Static<typeof ImageRequest>;
+
+/**
+ * What saying an image came to: `said` once Otto took it (its line shows in `entries` and `images` when the Harness
+ * places it, as with `say`), or why it didn't, with a `message` for the owner that says what to do. A refused image is
+ * kept nowhere, and the model isn't asked. `too_large` is for its bytes or for the memory it takes to open. Sending it
+ * again after a refusal takes a new `requestId`.
+ */
+export const ImageOutcome = union([
+	obj({ result: lit("said") }),
+	obj({ result: lit("unsupported_type"), message: str() }),
+	obj({ result: lit("too_large"), message: str() }),
+	obj({ result: lit("unreadable"), message: str() }),
+	obj({ result: lit("model_cannot_see"), model: str(), message: str() }),
+]);
+export type ImageOutcome = Static<typeof ImageOutcome>;
+
+/**
+ * The Conversation's lines from version 5: `image` marks one that carries an image, which `images` describes. Earlier
+ * versions get such a line as `withImageMarker` words it.
+ */
+export const entriesState = arr(obj({ id: str(), who: oneOf("owner", "otto"), text: str(), image: opt(bool()) }));
+type MarkedLine = Static<typeof entriesState>[number];
+
+/**
+ * A line for a client that shows text only: one that carries an image starts with `[image]`, before its note. Only
+ * words: a client that can show the image goes by `images`, never by this text, which an owner may type too.
+ */
+export function withImageMarker({ image, ...line }: MarkedLine): Static<typeof Line> {
+	return image ? { ...line, text: line.text === "" ? "[image]" : `[image] ${line.text}` } : line;
+}
+
+/** The image a line carries, as Otto keeps it; `not_found` for a line that carries none. */
+export const ImageRead = union([
+	obj({ result: lit("image"), type: ImageType, image: bytes() }),
+	obj({ result: lit("not_found") }),
+]);
+export type ImageRead = Static<typeof ImageRead>;
+
 const ConversationV1 = remote("otto.conversation", {
 	version: 1,
 	params: {},
@@ -123,20 +196,33 @@ const ConversationV2 = evolve(ConversationV1, (e) => e.addState("needsYou", need
 
 const ConversationV3 = evolve(ConversationV2, (e) => e.addState("runningTools", runningToolsState));
 
-/**
- * Otto's Conversation with its owner, served by Otto's object. Version 2 adds `needsYou`, the open Needs you items,
- * version 3 `runningTools`, the tools Otto is running with their live output, and version 4 `gatedCalls`, the calls the
- * open Needs you items would let through, `needsYouAsked`, when each was asked, and `answerNeedsYou`. An added member needs no mapping: the object still binds
- * clients of the earlier versions (`accepts`), which never see it.
- *
- * `answerNeedsYou` answers one Needs you, as the owner's `/answer` line does (the line and Otto's reply show in
- * `entries`), and resolves to what it came to. A call whose result was lost is made again with the same `requestId`.
- */
-export const Conversation = evolve(ConversationV3, (e) =>
+const ConversationV4 = evolve(ConversationV3, (e) =>
 	e
 		.addState("gatedCalls", gatedCallsState)
 		.addState("needsYouAsked", needsYouAskedState)
 		.addMethod("answerNeedsYou", AnswerRequest, AnswerOutcome),
+);
+
+/**
+ * Otto's Conversation with its owner, served by Otto's object. Version 2 adds `needsYou`, the open Needs you items,
+ * version 3 `runningTools`, the tools Otto is running with their live output, and version 4 `gatedCalls`, the calls the
+ * open Needs you items would let through, `needsYouAsked`, when each was asked, and `answerNeedsYou`. Version 5 adds
+ * `images`, the images the owner's lines carry, `sayImage` and `readImage`, and marks those lines in `entries`. The object
+ * still binds clients of the earlier versions (`accepts`): an added member needs no mapping, as they never see it, and
+ * they get a line that carries an image with a marker in its text (`withImageMarker`).
+ *
+ * `answerNeedsYou` answers one Needs you, as the owner's `/answer` line does (the line and Otto's reply show in
+ * `entries`), and resolves to what it came to. A call whose result was lost is made again with the same `requestId`.
+ *
+ * `sayImage` says one image, with or without a note. It is never read as an owner command or as the answer to a Needs
+ * you. A call whose result was lost is made again with the same `requestId`, also after Otto restarted.
+ */
+export const Conversation = evolve(ConversationV4, (e) =>
+	e
+		.state("entries", entriesState)
+		.addState("images", imagesState)
+		.addMethod("sayImage", ImageRequest, ImageOutcome)
+		.addMethod("readImage", obj({ line: str() }), ImageRead),
 );
 
 /**
