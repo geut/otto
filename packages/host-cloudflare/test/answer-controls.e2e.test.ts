@@ -450,6 +450,23 @@ describe("a Needs you's controls in the phone app", () => {
 		const dismiss = (within: ReturnType<Page["locator"]>) => within.getByRole("button", { name: /^Dismiss: / });
 		/** Dismisses `ids` from the CLI, so a failed test leaves none open for the next. */
 		const closeAll = (...ids: string[]) => say(`/dismiss ${ids.join(" ")}`);
+		/** Dismiss's gap to the nearest answer (negative if they overlap), and its size, in CSS pixels. */
+		const placed = (within: ReturnType<Page["locator"]>) =>
+			within.evaluate((block) => {
+				const box = (block.querySelector("button.dismiss") as HTMLElement).getBoundingClientRect();
+				const gaps = [...block.querySelectorAll(".choice, .own, .send")].map((node) => {
+					const each = node.getBoundingClientRect();
+					const across = Math.max(each.left - box.right, box.left - each.right);
+					return Math.max(across, each.top - box.bottom, box.top - each.bottom);
+				});
+				return { gap: Math.min(...gaps), width: box.width, height: box.height };
+			});
+		/** Compact, but apart from the answers and large enough to tap. */
+		const isApart = async (within: ReturnType<Page["locator"]>) => {
+			const { gap, width, height } = await placed(within);
+			expect(gap).toBeGreaterThanOrEqual(4);
+			expect(Math.min(width, height)).toBeGreaterThanOrEqual(24);
+		};
 		const linesWith = async (page: Page, text: string) =>
 			(await page.locator("#log .line > .text").allTextContents()).filter((line) => line.startsWith(text)).length;
 
@@ -464,6 +481,8 @@ describe("a Needs you's controls in the phone app", () => {
 				const count = (on: Page) => on.locator("#answer-count").textContent();
 				for (const each of [page, other]) await eventually(async () => expect(await count(each)).toBe("(2)"));
 
+				await isApart(controls(page, gated));
+				await isApart(controls(page, question));
 				await dismiss(controls(page, gated)).click();
 				for (const each of [page, other]) {
 					await stateIs(each, gated, "dismissed", DISMISSED);
@@ -474,6 +493,7 @@ describe("a Needs you's controls in the phone app", () => {
 				await page.locator("#answer-one").click();
 				await page.locator("#picker-list button").click();
 				const picked = page.locator("#picker-item .controls");
+				await isApart(picked);
 				await dismiss(picked).click();
 				await eventually(async () => expect(await picked.locator(".state").textContent()).toBe(DISMISSED));
 				expect(await picked.locator("button").count()).toBe(0);
@@ -508,6 +528,24 @@ describe("a Needs you's controls in the phone app", () => {
 				await closeAll(gated, question);
 			}
 		}, 180_000);
+
+		it("keeps Dismiss off the answers of a question whose decision is empty, on its line and in the picker", async () => {
+			const id = await raise("ask with no decision");
+			try {
+				const page = await open();
+				await stateIs(page, id, "pending", /^$/);
+				expect(await controls(page, id).locator(".decision").textContent()).toBe("");
+				await isApart(controls(page, id));
+				await page.locator("#answer-one").click();
+				await page.locator("#picker-list button").click();
+				await isApart(page.locator("#picker-item .controls"));
+				await page.locator("#picker-close").click();
+				await controls(page, id).getByRole("button", { name: "Dismiss" }).click();
+				await stateIs(page, id, "dismissed", DISMISSED);
+			} finally {
+				await closeAll(id);
+			}
+		}, 60_000);
 
 		it("works by keyboard alone where a notification lands, also above the lines shown, and tells a screen reader", async () => {
 			const near = await raise("unsure PR 52");

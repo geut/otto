@@ -463,7 +463,7 @@ ol {
 
 /*
  * Closes the Needs you unanswered: apart from the answers, and quieter. Without a border, the room around its words sets
- * it apart, so it takes little of a phone's height: a question's line still fits the view a notification lands in.
+ * it apart.
  */
 .line .controls .apart {
 	margin: -0.25rem 0 -0.5rem;
@@ -476,6 +476,46 @@ ol {
 	font-size: 0.875rem;
 	text-decoration: underline;
 	text-underline-offset: 0.2em;
+}
+
+/*
+ * At a phone's width it takes no row at all, so that a question's line fits the view with room to spare: it sits in the
+ * top corner, beside what is decided and above the answers. It stays the last one the keyboard reaches.
+ */
+@media (max-width: 30rem) {
+	.controls {
+		position: relative;
+	}
+
+	.controls .decision {
+		/* A line's height, also when it is empty: Dismiss never reaches the answers. */
+		min-height: 1.45em;
+		padding-right: 4rem;
+	}
+
+	.controls .apart,
+	.line .controls .apart {
+		position: absolute;
+		top: 0.25rem;
+		right: 0;
+		margin: 0;
+	}
+
+	.controls button.dismiss,
+	#picker .controls button.dismiss {
+		display: block;
+		min-height: 1.75rem;
+		padding: 0 0 0 0.5rem;
+	}
+
+	/* Its room only while it holds "Try again". */
+	.controls .again {
+		margin-top: 0;
+	}
+
+	.controls .again .retry {
+		margin-top: 0.5rem;
+	}
 }
 
 .controls:focus,
