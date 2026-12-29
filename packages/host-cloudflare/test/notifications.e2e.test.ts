@@ -443,7 +443,7 @@ describe("the owner turns notifications on from the phone", () => {
 		const { context, page } = await turnedOn(["named-phone"], keys);
 		const say = async (text: string) => {
 			await page.getByLabel("Say to Otto").fill(text);
-			await page.getByRole("button", { name: "Send" }).click();
+			await page.getByRole("button", { name: "Send", exact: true }).click();
 		};
 		const labels = () => page.locator("#log .line.otto > .who").allTextContents();
 		const renamed = async (name: string) => {
