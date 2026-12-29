@@ -1,6 +1,21 @@
 // The Chord contract for Otto's Conversation: the object serves it, the factory bridge holds it (and re-exposes it to
 // the TUI). Chord only, so a client imports it without the Harness.
-import { arr, bool, evolve, hostKind, lit, method, obj, oneOf, opt, remote, str, union } from "@earendil-works/chord";
+import {
+	arr,
+	bool,
+	evolve,
+	hostKind,
+	int,
+	lit,
+	method,
+	obj,
+	oneOf,
+	opt,
+	remote,
+	type Static,
+	str,
+	union,
+} from "@earendil-works/chord";
 
 /**
  * Who someone is to Otto's Chord host: Otto itself, the owner (their Access login), or the factory bridge's service
@@ -46,6 +61,42 @@ export const needsYouState = arr(NeedsYouItem);
 export const runningToolsState = arr(obj({ name: str(), output: str() }));
 export type RunningTool = { name: string; output: string };
 
+/**
+ * The calls the open gated Needs you items would let through, oldest first: the Needs you's ID, the tool, and the whole
+ * of its arguments as JSON, which the decision's text cuts when they are long. A Needs you that lets no call through
+ * (`ask_owner`'s) has none here. Added in version 4 of the Conversation.
+ */
+export const gatedCallsState = arr(obj({ needsYou: str(), tool: str(), args: str() }));
+export type OpenGatedCall = { needsYou: string; tool: string; args: string };
+
+/**
+ * When each open Needs you was asked (epoch milliseconds, Otto's clock), oldest first, by its ID: beside `needsYou`, whose
+ * items keep the shape earlier versions bind. Added in version 4 of the Conversation.
+ */
+export const needsYouAskedState = arr(obj({ needsYou: str(), at: int({ min: 0 }) }));
+export type NeedsYouAsked = { needsYou: string; at: number };
+
+/** One answer to one Needs you: an option's number (1-based) or the owner's own words, as after `/answer <id>`. */
+export const AnswerRequest = obj({
+	needsYou: str({ min: 1 }),
+	answer: str(),
+	/** The client's own ID for this answer: the same one again, for the same Needs you, gets the first outcome. */
+	requestId: str({ min: 1 }),
+});
+export type AnswerRequest = Static<typeof AnswerRequest>;
+
+/**
+ * What an answer came to: recorded (with the option's number when it picked one, and its text or the owner's words), or
+ * why it changed nothing. `invalid` is an empty answer or an option number out of range: the item is still open.
+ */
+export const AnswerOutcome = union([
+	obj({ result: lit("answered"), option: opt(int()), text: str() }),
+	obj({ result: lit("already_answered") }),
+	obj({ result: lit("not_found") }),
+	obj({ result: lit("invalid") }),
+]);
+export type AnswerOutcome = Static<typeof AnswerOutcome>;
+
 const ConversationV1 = remote("otto.conversation", {
 	version: 1,
 	params: {},
@@ -70,12 +121,23 @@ const ConversationV1 = remote("otto.conversation", {
 
 const ConversationV2 = evolve(ConversationV1, (e) => e.addState("needsYou", needsYouState));
 
+const ConversationV3 = evolve(ConversationV2, (e) => e.addState("runningTools", runningToolsState));
+
 /**
- * Otto's Conversation with its owner, served by Otto's object. Version 2 adds `needsYou`, the open Needs you items, and
- * version 3 `runningTools`, the tools Otto is running with their live output. An added member needs no mapping: the
- * object still binds clients of the earlier versions (`accepts`), which never see it.
+ * Otto's Conversation with its owner, served by Otto's object. Version 2 adds `needsYou`, the open Needs you items,
+ * version 3 `runningTools`, the tools Otto is running with their live output, and version 4 `gatedCalls`, the calls the
+ * open Needs you items would let through, `needsYouAsked`, when each was asked, and `answerNeedsYou`. An added member needs no mapping: the object still binds
+ * clients of the earlier versions (`accepts`), which never see it.
+ *
+ * `answerNeedsYou` answers one Needs you, as the owner's `/answer` line does (the line and Otto's reply show in
+ * `entries`), and resolves to what it came to. A call whose result was lost is made again with the same `requestId`.
  */
-export const Conversation = evolve(ConversationV2, (e) => e.addState("runningTools", runningToolsState));
+export const Conversation = evolve(ConversationV3, (e) =>
+	e
+		.addState("gatedCalls", gatedCallsState)
+		.addState("needsYouAsked", needsYouAskedState)
+		.addMethod("answerNeedsYou", AnswerRequest, AnswerOutcome),
+);
 
 /**
  * `text` as literal characters: line breaks stay, a tab becomes spaces, and every other control character (C0, DEL, C1:
@@ -131,4 +193,33 @@ export function needsYouText(item: NeedsYouOpen): string {
 		`Otto's reasoning: ${quoted(item.reasoning)}`,
 		`Answer with /answer ${item.id} <option number or your own words>.`,
 	].join("\n");
+}
+
+/** What ends the ID of the line that holds Otto's own reply to an owner command, such as `/answer`: no model wrote it. */
+export const COMMAND_REPLY_ID_SUFFIX = ":reply";
+
+/** The owner's answer to a Needs you as Otto recorded it: the option's number when it picked one, and the text. */
+export type RecordedAnswer = { readonly option?: number; readonly text: string };
+
+/** Otto's reply once it recorded the owner's answer to the Needs you `id`. */
+export const needsYouAnsweredText = (id: string, { option, text }: RecordedAnswer) =>
+	`Answered Needs you ${id} ${
+		option === undefined ? "in your own words" : `with option ${option}`
+	}, ${quoted(text)}. Otto carries on with it.`;
+
+const NEEDS_YOU_ANSWERED =
+	/^Answered Needs you (\S+) (?:in your own words|with option (\d+)), ("(?:[^"\\\n]|\\.)*")\. Otto carries on with it\.$/;
+
+/** The Needs you and the recorded answer that a `needsYouAnsweredText` says; undefined for any other text. */
+export function readNeedsYouAnswered(
+	text: string,
+): { readonly id: string; readonly answer: RecordedAnswer } | undefined {
+	const [, id, option, words] = NEEDS_YOU_ANSWERED.exec(text) ?? [];
+	if (id === undefined || words === undefined) return undefined;
+	try {
+		const said = JSON.parse(words) as string;
+		return { id, answer: option === undefined ? { text: said } : { option: Number(option), text: said } };
+	} catch {
+		return undefined;
+	}
 }

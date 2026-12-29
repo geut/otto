@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
-import { createHost, webSocketLink } from "@earendil-works/chord";
+import { createHost, type Reference, webSocketLink } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { Conversation, type OttoPrincipal } from "@otto/core/conversation";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFailed, vi } from "vitest";
@@ -39,20 +39,22 @@ describe("Otto's writes, through the Second opinion and the hard limits", () => 
 	};
 	const inProject = (path: string) => join(project, path);
 	const read = (path: string) => readFileSync(inProject(path), "utf8");
-	/** The Conversation's lines, as a Chord client sees them. */
-	const conversationLines = async () => {
+	/** What `use` makes of the Conversation, as a Chord client on a link of its own. */
+	const overChord = async <T>(use: (conversation: Reference<typeof Conversation>) => T | Promise<T>): Promise<T> => {
 		const client = createHost<OttoPrincipal>({ onError: () => {} });
 		await client.load([], BACKGROUND_CONTEXT);
 		const socket = new WebSocket(`ws://127.0.0.1:${port}/chord`);
 		client.connect(webSocketLink(socket as never), { principal: { kind: "otto" } }, BACKGROUND_CONTEXT);
 		const conversation = await client.get(Conversation, {}, BACKGROUND_CONTEXT);
 		try {
-			return conversation.entries.value.map((line) => line.text);
+			return await use(conversation);
 		} finally {
 			conversation.release();
 			await client.close(BACKGROUND_CONTEXT);
 		}
 	};
+
+	const conversationLines = () => overChord(({ entries }) => entries.value.map((line) => line.text));
 
 	beforeAll(async () => {
 		port = await freePort();
@@ -172,5 +174,75 @@ describe("Otto's writes, through the Second opinion and the hard limits", () => 
 		expect(shown).toContain('Its reasoning: "That goes too far."');
 		expect(shown).toContain('Owner\'s answer: option 1, "go ahead"');
 		expect(shown).toContain(`Later call on the go-ahead: ${ranAs}, `);
+	});
+
+	it("shows a Chord client the exact call, takes its answer, and gives the first outcome again on a new link", async () => {
+		// Just past where the decision's text cuts the arguments.
+		const content = `${"long ".repeat(200)}[disagree]`;
+		const sent = await say(`write tapped.txt: ${content}`);
+		const needsYou = /Needs you ([0-9a-f]{8})\b/.exec(sent)?.[1] ?? "";
+		const request = { needsYou, answer: "1", requestId: "tap-1" };
+		const answered = { result: "answered", option: 1, text: "go ahead" };
+		const before = await secondOpinions();
+		await overChord(async (conversation) => {
+			const shown = conversation.needsYou.value.find((item) => item.id === needsYou);
+			expect(shown?.decision).not.toContain("[disagree]");
+			expect(conversation.gatedCalls.value).toEqual([
+				{ needsYou, tool: "write", args: JSON.stringify({ path: "tapped.txt", content }) },
+			]);
+			const invalid = { ...request, answer: "3", requestId: "tap-0" };
+			expect(await conversation.answerNeedsYou(invalid, BACKGROUND_CONTEXT)).toEqual({ result: "invalid" });
+			expect(existsSync(inProject("tapped.txt"))).toBe(false);
+			expect(await conversation.answerNeedsYou(request, BACKGROUND_CONTEXT)).toEqual(answered);
+		});
+		// Otto makes the call again, streamed at the scripted model's 10 tokens a second.
+		await vi.waitFor(() => expect(read("tapped.txt")).toBe(content), 90_000);
+		expect(await secondOpinions()).toBe(before);
+		rmSync(inProject("tapped.txt"));
+		await overChord(async (conversation) => {
+			expect(await conversation.answerNeedsYou(request, BACKGROUND_CONTEXT)).toEqual(answered);
+			const late = { ...request, requestId: "tap-2" };
+			expect(await conversation.answerNeedsYou(late, BACKGROUND_CONTEXT)).toEqual({ result: "already_answered" });
+			expect(conversation.gatedCalls.value).toEqual([]);
+		});
+		const lines = await conversationLines();
+		expect(lines.filter((line) => line === `/answer ${needsYou} 1`)).toHaveLength(2);
+		expect(lines.filter((line) => line.startsWith(`Answered Needs you ${needsYou} with option 1`))).toHaveLength(1);
+		expect(existsSync(inProject("tapped.txt"))).toBe(false);
+	});
+
+	it("takes a plain reply as the answer to the one open Needs you, and asks which one with two open", async () => {
+		const idIn = (sent: string) => /Needs you ([0-9a-f]{8})\b/.exec(sent)?.[1] ?? "";
+		/** The IDs `/needs` lists. */
+		const open = async () => [...(await say("/needs")).matchAll(/^([0-9a-f]{8}): /gm)].map(([, id]) => id);
+		const one = idIn(await say("write one.txt: [disagree]"));
+		expect(await open()).toEqual([one]);
+		const opinions = await secondOpinions();
+
+		// Chat answers nothing, and the call made again raises nothing new.
+		expect(await say("sounds risky")).toMatch(/^heard "sounds risky"/);
+		expect(idIn(await say("write one.txt: [disagree]"))).toBe(one);
+		expect(await open()).toEqual([one]);
+		expect(await secondOpinions()).toBe(opinions);
+
+		const two = idIn(await say("write two.txt: [disagree]"));
+		expect(two).not.toBe(one);
+		const which = await say("go ahead");
+		expect(which).toContain("Which one do you mean? Nothing was answered.");
+		expect(which).toContain(`${one}: "Let Otto run write with `);
+		expect(which).toContain(`${two}: "Let Otto run write with `);
+		expect(await open()).toEqual([one, two]);
+		expect(existsSync(inProject("one.txt")) || existsSync(inProject("two.txt"))).toBe(false);
+
+		expect(await say(`don't ${two}`)).toContain(`Answered Needs you ${two} with option 2, "don't"`);
+		// On one link: a new one's first lines lack the model's, until their origins are read.
+		await overChord(({ entries }) =>
+			vi.waitFor(() => expect(entries.value.at(-1)?.text).toContain(`Carrying on with Needs you ${two}`), 15_000),
+		);
+		expect(await say("Yes, go ahead!")).toContain(`Answered Needs you ${one} with option 1, "go ahead"`);
+		await vi.waitFor(() => expect(read("one.txt")).toBe("[disagree]"), 15_000);
+		expect(existsSync(inProject("two.txt"))).toBe(false);
+		expect(await secondOpinions()).toBe(opinions + 1);
+		expect(await say("/needs")).toBe("No Needs you is open.\n");
 	});
 });

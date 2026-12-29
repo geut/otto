@@ -300,6 +300,16 @@ describe("Needs you, through `otto say`, in the real object", () => {
 			const lines = await conversationUntil((seen) => seen.includes(carryingOn(id, 'option 1, "Merge PR 9"')));
 			expect(lines.filter((line) => line === `owner: /answer ${id} 1`)).toHaveLength(1);
 			expect(lines.filter((line) => line.startsWith(`otto: Carrying on with Needs you ${id}`))).toHaveLength(1);
+
+			// A plain reply is the same: its say sent again gets the same acknowledgment, and runs nothing.
+			const plain = idIn((await answerTo("ask-11", "unsure PR 11")).text ?? "");
+			const replied = await answerTo("reply-11", "Wait on PR 11.");
+			expect(replied.text).toBe(`Answered Needs you ${plain} with option 2, "Wait on PR 11". Otto carries on with it.`);
+			await conversationUntil((seen) => seen.includes(carryingOn(plain, 'option 2, "Wait on PR 11"')));
+			const calls = (await debugCalls()).modelCalls;
+			expect(await answerTo("reply-11", "Wait on PR 11.")).toEqual(replied);
+			await sleep(1_000);
+			expect((await debugCalls()).modelCalls).toBe(calls);
 		} finally {
 			ws.close();
 		}

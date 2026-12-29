@@ -23,11 +23,21 @@ export type LineView = {
 	readonly body: string;
 };
 
-/** A line's parts. Only Otto's lines have heads: an owner's line that looks like one is just text. */
+/** The characters that set the direction of the text around them, and so can show it in another order than it has. */
+const BIDI_CONTROLS = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+
+/** A character as its JSON escape, such as `\u202e`. */
+export const escaped = (char: string) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`;
+
+/** `text` as the page shows what Otto or its model wrote: control characters visible, and bidi controls as escapes. */
+export const visible = (text: string) => literal(text).replace(BIDI_CONTROLS, escaped);
+
+/** A line's parts, Otto's with control characters visible (`visible`). Only Otto's lines have heads: an owner's line that looks like one is just text. */
 export function lineView(line: Line): LineView {
 	const plain: LineView = { id: line.id, who: line.who, heads: [], body: line.text };
 	if (line.who !== "otto") return plain;
-	const rows = line.text.split("\n");
+	const text = visible(line.text);
+	const rows = text.split("\n");
 	const [first = "", second = ""] = rows;
 	if (JUDGMENT_HEADLINE.test(first)) {
 		const labelled = SNAPSHOT_LABEL.test(second);
@@ -45,7 +55,7 @@ export function lineView(line: Line): LineView {
 	if (SNAPSHOT_LABEL.test(first)) {
 		return { ...plain, heads: [{ kind: "label", text: first }], body: rows.slice(1).join("\n") };
 	}
-	return plain;
+	return { ...plain, body: text };
 }
 
 /**

@@ -20,7 +20,13 @@ import {
 import { arr, obj, opt, str } from "@earendil-works/pi-schema";
 import { noteOnAsked } from "./audit.ts";
 import { nameIn } from "./character.ts";
-import { needsYouUrl } from "./conversation.ts";
+import {
+	type AnswerOutcome,
+	type NeedsYouAsked,
+	needsYouAnsweredText,
+	needsYouUrl,
+	type OpenGatedCall,
+} from "./conversation.ts";
 import { type PushMessage, pushToOwner } from "./push.ts";
 
 /** One Needs you, as the owner sees it. */
@@ -132,6 +138,10 @@ export function resumePrompt(data: NeedsYouResumeData, call?: GatedCall): string
 		"Carry on with the work you asked about, following the owner's choice. Say briefly what you do next.",
 	].join("\n");
 }
+
+/** The owner's answer, as the model is told it. */
+export const toldAnswer = ({ option, text }: { option?: number; text: string }) =>
+	option === undefined ? `in their own words, ${quoted(text)}` : `option ${option}, ${quoted(text)}`;
 
 type WaiterInput = { id: string; conversationId: number };
 type WaiterState = { phase: "wait" } | { phase: "resume" };
@@ -249,6 +259,21 @@ export async function raiseNeedsYou(tx: Tx, conversation: Admitter, ask: RaiseNe
 	return itemOf(record);
 }
 
+/** The Needs you `doc` holds as `id`: its item, whether it is open, and the owner's answer once there is one. */
+export function findNeedsYou(
+	doc: NeedsYouValue,
+	id: string,
+): { item: NeedsYouItem; open: boolean; answer?: { option?: number; text: string } } | undefined {
+	const record = doc.items.find((item) => item.id === id);
+	if (record === undefined) return undefined;
+	const { answer } = record;
+	return {
+		item: itemOf(record),
+		open: record.status === "open",
+		...(answer === undefined ? {} : { answer: { ...answer } }),
+	};
+}
+
 const itemOf = (record: Record): NeedsYouItem => ({
 	id: record.id,
 	decision: record.decision,
@@ -260,6 +285,16 @@ const itemOf = (record: Record): NeedsYouItem => ({
 /** The open Needs you items, oldest first. */
 export const openNeedsYou = (doc: NeedsYouValue): NeedsYouItem[] =>
 	doc.items.filter((item) => item.status === "open").map(itemOf);
+
+/** When each open Needs you was asked, oldest first. */
+export const openAsked = (doc: NeedsYouValue): NeedsYouAsked[] =>
+	openNeedsYou(doc).map(({ id, askedAt }) => ({ needsYou: id, at: askedAt }));
+
+/** The calls the open Needs you items would let through, oldest first, each with its whole arguments. */
+export const openGatedCalls = (doc: NeedsYouValue): OpenGatedCall[] =>
+	doc.items.flatMap(({ id, status, call }) =>
+		status === "open" && call !== undefined ? [{ needsYou: id, tool: call.tool, args: call.args }] : [],
+	);
 
 /**
  * Read the owner's answer against a Needs you's options: a whole number picks that option (1-based), anything else is
@@ -280,6 +315,10 @@ export type AnswerResult =
 	| { result: "already_answered"; item: NeedsYouItem }
 	| { result: "not_found" }
 	| { result: "invalid"; item: NeedsYouItem };
+
+/** What an answer came to, as the Conversation's `answerNeedsYou` resolves to it. */
+export const outcomeOf = (result: AnswerResult): AnswerOutcome =>
+	result.result === "answered" ? { result: "answered", ...result.answer } : { result: result.result };
 
 /**
  * Whether `answer` to the Needs you `id` can be delivered, as `doc` stands: its record and the read answer, or the
@@ -417,17 +456,19 @@ export function needsYouListText(items: readonly NeedsYouItem[]): string {
 	].join("\n");
 }
 
+/** What a plain reply that could be meant for more than one Needs you, or option, answers: which are open. */
+export const whichText = (items: readonly NeedsYouItem[]): string =>
+	[
+		"Which one do you mean? Nothing was answered.",
+		needsYouListText(items),
+		...(items[0] === undefined ? [] : [`Or name it in your reply, such as "${items[0].id} 1".`]),
+	].join("\n");
+
 /** What `/answer` answers: what was recorded. */
 export function answerText(id: string, result: AnswerResult): string {
 	switch (result.result) {
-		case "answered": {
-			const { answer } = result;
-			const chosen =
-				"option" in answer
-					? `with option ${answer.option}, ${quoted(answer.text)}`
-					: `in your own words, ${quoted(answer.text)}`;
-			return `Answered Needs you ${result.item.id} ${chosen}. Otto carries on with it.`;
-		}
+		case "answered":
+			return needsYouAnsweredText(result.item.id, result.answer);
 		case "already_answered":
 			return `Needs you ${result.item.id} was already answered: this answer changes nothing.`;
 		case "not_found":
@@ -458,6 +499,25 @@ const AskOwnerParameters = obj({
 	}),
 });
 
+/**
+ * What `ask_owner` finds already asked of the owner, in the same words with the same options: a Needs you still open, or
+ * the last one they answered. It raises no other then: an answer stands for that decision from then on.
+ */
+async function askedBefore(tx: Tx, conversation: ConversationId, decision: string, options: readonly string[]) {
+	const doc = (await tx.doc(NeedsYou)) as NeedsYouValue;
+	const same = doc.items.filter(
+		(item) =>
+			item.conversationId === conversation &&
+			item.decision.trim() === decision.trim() &&
+			item.options.length === options.length &&
+			item.options.every((option, i) => option === options[i]),
+	);
+	const open = same.find((item) => item.status === "open");
+	if (open !== undefined) return { id: open.id };
+	const last = same.findLast((item) => item.answer !== undefined);
+	return last?.answer === undefined ? undefined : { id: last.id, answer: { ...last.answer } };
+}
+
 /** The model's tool for a Needs you: it raises one and returns at once, so the run ends while the owner decides. */
 export const askOwner = defineTool<typeof AskOwnerParameters, JsonObject>({
 	name: "ask_owner",
@@ -480,17 +540,23 @@ export const askOwner = defineTool<typeof AskOwnerParameters, JsonObject>({
 		if (options.length < 2) {
 			return { output: [{ type: "text", text: "Give at least two options that aren't empty." }], isError: true };
 		}
-		const item = await api.commit(
-			(tx) =>
-				raiseNeedsYou(tx, conversation, {
-					id,
-					decision: args.decision,
-					options,
-					reasoning: args.reasoning,
-					askedAt,
-				}),
-			context,
-		);
+		const { item, before } = await api.commit(async (tx) => {
+			// Its own, raised before a crash, is no repeat.
+			const own = findNeedsYou((await tx.doc(NeedsYou)) as NeedsYouValue, id);
+			const before = own === undefined ? await askedBefore(tx, api.conversationId, args.decision, options) : undefined;
+			if (before !== undefined) return { item: before, before };
+			const ask = { id, decision: args.decision, options, reasoning: args.reasoning, askedAt };
+			return { item: await raiseNeedsYou(tx, conversation, ask) };
+		}, context);
+		if (before !== undefined) {
+			const text =
+				before.answer === undefined
+					? `You already asked the owner this: Needs you ${item.id} is still open, so nothing new was asked. Stop here: ` +
+						"don't decide it yourself. When the owner answers, you'll be told their choice and carry on."
+					: `The owner already answered this, as Needs you ${item.id}: ${toldAnswer(before.answer)}. Nothing new was ` +
+						"asked. Follow that answer.";
+			return { output: [{ type: "text", text }], details: { needsYou: item.id } };
+		}
 		return {
 			output: [
 				{

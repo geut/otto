@@ -3,6 +3,8 @@
 // less the total at the day's start, kept in Otto's own document so it commits with the Harness and outlives a restart.
 // The owner sees it with `/budget` and sets it with `/budget <n>`, answered by Otto without a model run.
 import { defineDoc, type EntryRecord, type JsonObject, type UsageState } from "@earendil-works/pi-durable";
+import { compile } from "@earendil-works/pi-schema";
+import { AnswerOutcome } from "./conversation.ts";
 
 /** The daily budget when the owner set none and the host gives none: 2,000,000 tokens. */
 export const DEFAULT_DAILY_BUDGET_TOKENS = 2_000_000;
@@ -139,12 +141,26 @@ export type OwnerCommandData = {
 	reply: string;
 	/** The budget notice, when this line was the first today to see the spend at or over the budget. */
 	notice?: string;
+	/** What an `/answer` came to, so the same request again gets it without answering twice. */
+	outcome?: AnswerOutcome;
+	/** The Needs you whose answer this line recorded: the same request again sees to the delivery of that one alone. */
+	needsYou?: string;
 };
+
+const answerOutcome = compile(AnswerOutcome);
 
 /** The line and reply of an owner command entry; undefined for any other entry. */
 export function ownerCommandOf(entry: EntryRecord): OwnerCommandData | undefined {
 	if (entry.kind !== OWNER_COMMAND_ENTRY) return undefined;
-	const { text, reply, notice } = (entry.data ?? {}) as { text?: unknown; reply?: unknown; notice?: unknown };
+	const { text, reply, notice, outcome, needsYou } = (entry.data ?? {}) as {
+		[key in keyof OwnerCommandData]?: unknown;
+	};
 	if (typeof text !== "string" || typeof reply !== "string") return undefined;
-	return typeof notice === "string" ? { text, reply, notice } : { text, reply };
+	return {
+		text,
+		reply,
+		...(typeof notice === "string" ? { notice } : {}),
+		...(answerOutcome.check(outcome) ? { outcome } : {}),
+		...(typeof needsYou === "string" ? { needsYou } : {}),
+	};
 }

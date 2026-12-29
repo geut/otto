@@ -549,6 +549,8 @@ describe("the gate's Second opinion", () => {
 
 describe("the owner's go-ahead", () => {
 	const args = { path: "a.txt", content: "[disagree]" };
+	/** Told the owner's answer, the model makes that call again. */
+	const AGAIN: ScriptedToolCall = { line: /^The owner answered Needs you/, tool: "write", args };
 
 	it("lets the same call through once, without another Second opinion", async () => {
 		const { call, answer, opinions, file, audit, otto } = await openOtto();
@@ -568,19 +570,134 @@ describe("the owner's go-ahead", () => {
 			verdict: { kind: "owner_approved", needsYou },
 			outcome: { kind: "ran", isError: false },
 		});
-		// Once.
-		await call("write", args);
-		expect(opinions).toHaveLength(3);
-		expect(await otto.needsYou()).toHaveLength(2);
+		// Once, and the owner isn't asked again.
+		expect(await call("write", args)).toContain("That let it through once, and it was used.");
+		expect(opinions).toHaveLength(2);
+		expect(await otto.needsYou()).toMatchObject([{ decision: expect.stringContaining("b.txt") }]);
 	});
 
 	it.each(["2", "go ahead, but later"])("isn't the answer %j", async (text) => {
-		const { call, answer, opinions, file } = await openOtto();
+		const { otto, call, answer, opinions, file } = await openOtto();
 		await call("write", args);
 		await answer(text);
 		await call("write", args);
-		expect(opinions).toHaveLength(2);
+		// The answer stands: neither judged nor asked about again.
+		expect(opinions).toHaveLength(1);
+		expect(await otto.needsYou()).toEqual([]);
 		expect(file("a.txt")).toBeUndefined();
+	});
+
+	it("is a plain yes, and don't a plain no", async () => {
+		const { say, call, file, otto, requests } = await openOtto({ models: { toolCalls: [AGAIN, ...TOOLS] } });
+		await call("write", args);
+		const before = requests.length;
+		expect(await say("Yes, go ahead")).toMatch(/^Answered Needs you \w+ with option 1, "go ahead"\./);
+		await vi.waitFor(() => expect(file("a.txt")).toBe("[disagree]"), { timeout: 5_000 });
+		await vi.waitFor(() => expect(otto.wake().active).toBe(false), { timeout: 5_000 });
+		// The resumed run alone: the call, and its result.
+		expect(requests).toHaveLength(before + 2);
+		await call("write", { ...args, path: "b.txt" });
+		expect(await say("don't")).toMatch(/^Answered Needs you \w+ with option 2, "don't"\./);
+		await vi.waitFor(() => expect(otto.wake().active).toBe(false), { timeout: 5_000 });
+		expect(file("b.txt")).toBeUndefined();
+	});
+
+	it("isn't asked for again while the call's Needs you is open: that run ends too, and nothing new is raised", async () => {
+		const { otto, call, opinions, requests, audit, file, say } = await openOtto();
+		await call("write", args);
+		const [item] = await otto.needsYou();
+		const before = requests.length;
+		// The same Needs you is what the owner reads.
+		expect(await call("write", { ...args, why: "Once more." })).toContain(`[Needs you ${item?.id}: `);
+		expect(requests).toHaveLength(before + 1);
+		expect(await otto.needsYou()).toEqual([item]);
+		expect(opinions).toHaveLength(1);
+		expect(file("a.txt")).toBeUndefined();
+		const [again] = await audit();
+		expect(again).toMatchObject({
+			verdict: { kind: "already_asked", needsYou: item?.id },
+			outcome: { kind: "not_run" },
+		});
+		expect(await say("/audit")).toContain(`write: already waiting on Needs you ${item?.id}; not run`);
+		// The model hears it once it has a request again.
+		await say("hello");
+		expect(JSON.stringify(requests.at(-1))).toContain(`still waits on the owner, as Needs you ${item?.id}`);
+	});
+
+	it("is asked for once when the same call is made twice in one turn", async () => {
+		const twice = { line: /^twice$/, tool: "write", args, also: [{ tool: "write", args }] };
+		const { otto, say, audit } = await openOtto({ models: { toolCalls: [twice] } });
+		await say("twice");
+		expect(await otto.needsYou()).toHaveLength(1);
+		expect((await audit()).map(({ verdict }) => verdict.kind).sort()).toEqual(["already_asked", "disagreed"]);
+	});
+
+	it.each([
+		["2", 'option 2, "don\'t"'],
+		["go ahead, but later", 'in their own words, "go ahead, but later"'],
+	])("isn't asked for again after the answer %j, in the work it resumed or later", async (text, told) => {
+		const { otto, call, answer, opinions, file, audit, requests, say } = await openOtto({
+			models: { toolCalls: [AGAIN, ...TOOLS] },
+		});
+		await call("write", args);
+		const needsYou = await answer(text);
+		expect(opinions).toHaveLength(1);
+		expect(await otto.needsYou()).toEqual([]);
+		expect(file("a.txt")).toBeUndefined();
+		const [refused] = await audit();
+		expect(refused).toMatchObject({ verdict: { kind: "already_asked", needsYou }, outcome: { kind: "not_run" } });
+		expect(await say(`/audit ${refused?.id}`)).toContain(`Owner's answer: ${told}`);
+		expect(JSON.stringify(requests.at(-1)?.messages.at(-1))).toContain(
+			`the owner already answered Needs you ${needsYou} about this same call`,
+		);
+		await call("write", args);
+		expect(opinions).toHaveLength(1);
+		expect(await otto.needsYou()).toEqual([]);
+		expect(file("a.txt")).toBeUndefined();
+	});
+
+	it.each([
+		["ends first", 200, 0, ["already_asked", "disagreed"]],
+		["ends last", 0, 200, ["agreed", "disagreed"]],
+	])(
+		"holds a copy of the call that is agreed with once the one beside it was sent, whose judgment %s",
+		async (_, agreeMs, disagreeMs, verdicts) => {
+			// One call to the gate, which goes by its arguments: only the reasons differ.
+			const same = { path: "a.txt", content: "A" };
+			const write = (why: string) => ({ tool: "write", args: { ...same, why } });
+			const { otto, say, answer, audit, file, opinions } = await openOtto({
+				models: {
+					toolCalls: [
+						{ line: /^both$/, ...write("Fine."), also: [write("[disagree]")] },
+						{ ...AGAIN, args: same },
+					],
+					secondOpinionMs: (prompt) => (prompt.includes("[disagree]") ? disagreeMs : agreeMs),
+				},
+			});
+			await say("both");
+			expect(opinions).toHaveLength(2);
+			expect((await audit()).map(({ verdict }) => verdict.kind).sort()).toEqual(verdicts);
+			expect(await otto.needsYou()).toHaveLength(1);
+			// It ran only if it was let through before the owner was asked.
+			expect(file("a.txt")).toBe(verdicts[0] === "agreed" ? "A" : undefined);
+			await answer("1");
+			expect(file("a.txt")).toBe("A");
+		},
+	);
+
+	it("runs the call once in the work it resumed, and asks nothing more there", async () => {
+		const { otto, call, answer, opinions, audit } = await openOtto({
+			models: { toolCalls: [{ ...AGAIN, next: [{ tool: "write", args }] }, ...TOOLS] },
+		});
+		await call("write", args);
+		await answer("1");
+		expect((await audit()).map(({ verdict }) => verdict.kind)).toEqual([
+			"already_asked",
+			"owner_approved",
+			"disagreed",
+		]);
+		expect(opinions).toHaveLength(1);
+		expect(await otto.needsYou()).toEqual([]);
 	});
 
 	it("doesn't lift a hard limit", async () => {

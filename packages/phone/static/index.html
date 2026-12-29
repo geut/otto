@@ -33,8 +33,14 @@
 			<p id="notifications-text" role="status" aria-live="polite"></p>
 			<button id="notifications-on" type="button" hidden>Turn on notifications</button>
 		</section>
-		<!-- Opened at a Needs you that can't be shown (answered already, or older than the lines shown): what became of it. -->
+		<!--
+			Opened at a Needs you that can't be shown (answered already, or older than the lines shown): what became of it, and
+			the controls of one that is still open.
+		-->
 		<p id="opened" role="status" aria-live="polite" hidden></p>
+		<section id="opened-controls" aria-label="The Needs you you opened" hidden></section>
+		<!-- What becomes of each answer to a Needs you, for a screen reader: its line shows it too. -->
+		<p id="answered" class="visually-hidden" role="status" aria-live="polite"></p>
 		<main>
 			<ol id="log" aria-label="Conversation" aria-live="polite"></ol>
 			<section id="answer" class="answering" aria-label="Otto's answer, as Otto writes it" hidden></section>
@@ -42,10 +48,29 @@
 			<ol id="outbox" aria-label="Your lines not yet in the Conversation"></ol>
 		</main>
 		<form id="composer" autocomplete="off">
+			<!-- The commands that start as the typed text does; the focus stays in the text, and arrow keys choose. -->
+			<div id="suggestions" role="listbox" aria-label="Commands" hidden></div>
+			<p id="suggested" class="visually-hidden" role="status" aria-live="polite"></p>
+			<!-- Shown while a Needs you is open. -->
+			<button id="answer-one" type="button" aria-haspopup="dialog" hidden>Answer<span class="what"> a Needs you</span> <span id="answer-count"></span></button>
 			<label for="input" class="visually-hidden">Say to Otto</label>
-			<textarea id="input" name="text" rows="1" placeholder="Say to Otto" enterkeyhint="send" required></textarea>
+			<textarea id="input" name="text" rows="1" placeholder="Say to Otto" enterkeyhint="send" aria-autocomplete="list" aria-controls="suggestions" required></textarea>
 			<button id="send" type="submit">Send</button>
 		</form>
+		<!-- Picks an open Needs you to answer, then shows its controls. -->
+		<dialog id="picker" aria-labelledby="picker-title" aria-describedby="picker-text">
+			<div class="head">
+				<h2 id="picker-title">Answer a Needs you</h2>
+				<button id="picker-close" type="button">Close</button>
+			</div>
+			<p id="picker-text" role="status" aria-live="polite"></p>
+			<!-- biome-ignore lint/a11y/noRedundantRoles: Safari drops a list's own role when it shows no markers. -->
+			<ul id="picker-list" role="list" aria-label="Open Needs you items, oldest first"></ul>
+			<div id="picker-item" hidden></div>
+			<button id="picker-back" type="button" hidden>Back to the list</button>
+			<!-- As `answered`, which a screen reader doesn't reach while this is open. -->
+			<p id="picker-answered" class="visually-hidden" role="status" aria-live="polite"></p>
+		</dialog>
 		<noscript>Otto's app needs JavaScript.</noscript>
 	</body>
 </html>

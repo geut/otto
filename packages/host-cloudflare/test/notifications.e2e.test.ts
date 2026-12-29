@@ -372,7 +372,7 @@ describe("the owner turns notifications on from the phone", () => {
 			const confirmations = pushes().length;
 			// Otto raises a Needs you (the scripted model calls `ask_owner` for "unsure …").
 			await page.getByLabel("Say to Otto").fill("unsure PR 9");
-			await page.getByRole("button", { name: "Send" }).click();
+			await page.getByRole("button", { name: "Send", exact: true }).click();
 			await eventually(() => pushes().length > confirmations);
 			const [pushed] = (await payloads()).filter((payload) => payload.tag.startsWith("needs-you:"));
 			if (pushed === undefined) throw new Error("no Needs you push");
@@ -403,7 +403,7 @@ describe("the owner turns notifications on from the phone", () => {
 			await eventually(async () => (await marked.count()) === 1);
 			expect(await marked.locator(".text").textContent()).toContain(`[Needs you ${id}: "What to do about PR 9?"]`);
 			expect(await marked.getAttribute("aria-current")).toBe("true");
-			// In view, within the Conversation's scrolled area.
+			// In view, controls and all, within the Conversation's scrolled area.
 			await eventually(() =>
 				page.evaluate(() => {
 					const line = document.querySelector("#log .line.marked")?.getBoundingClientRect();
@@ -411,13 +411,17 @@ describe("the owner turns notifications on from the phone", () => {
 					return line !== undefined && main !== undefined && line.top >= main.top && line.bottom <= main.bottom;
 				}),
 			);
+			// Its controls have the keyboard's focus.
+			const controls = marked.locator(".controls");
+			await eventually(() => controls.evaluate((node) => node === document.activeElement));
+			expect(await controls.getByRole("button", { name: "Merge PR 9: What to do about PR 9?" }).count()).toBe(1);
 			// Used, the ID leaves the URL; nothing says it can't be shown.
 			await eventually(() => page.url() === appUrl());
 			expect(await page.locator("#opened").isHidden()).toBe(true);
 
 			// Answered, then opened from the notification again: the app says so, and shows the Conversation.
 			await page.getByLabel("Say to Otto").fill(`/answer ${id} 1`);
-			await page.getByRole("button", { name: "Send" }).click();
+			await page.getByRole("button", { name: "Send", exact: true }).click();
 			await eventually(
 				async () => (await page.locator("#log").textContent())?.includes(`Answered Needs you ${id}`) ?? false,
 			);
@@ -439,7 +443,7 @@ describe("the owner turns notifications on from the phone", () => {
 		const { context, page } = await turnedOn(["named-phone"], keys);
 		const say = async (text: string) => {
 			await page.getByLabel("Say to Otto").fill(text);
-			await page.getByRole("button", { name: "Send" }).click();
+			await page.getByRole("button", { name: "Send", exact: true }).click();
 		};
 		const labels = () => page.locator("#log .line.otto > .who").allTextContents();
 		const renamed = async (name: string) => {
@@ -519,7 +523,7 @@ describe("the owner turns notifications on from the phone", () => {
 		}
 	});
 
-	it("opens a Needs you taller than the screen, and older than the newest lines, at its decision", async () => {
+	it("opens a Needs you taller than the screen, and older than the newest lines, at its decision and controls", async () => {
 		// A short screen: the test worker's model writes at 10 tokens a second, so the Needs you stays short too.
 		const context = await browser.newContext({ viewport: { width: 320, height: 400 } });
 		try {
@@ -527,7 +531,7 @@ describe("the owner turns notifications on from the phone", () => {
 			// A long topic: the decision, both options and the reasoning each hold it, so the line is taller than the view.
 			const topic = "PR 12, the one that moves the storage of every ticket";
 			await page.getByLabel("Say to Otto").fill(`unsure ${topic}`);
-			await page.getByRole("button", { name: "Send" }).click();
+			await page.getByRole("button", { name: "Send", exact: true }).click();
 			let id = "";
 			await eventually(async () => {
 				id =
@@ -539,7 +543,7 @@ describe("the owner turns notifications on from the phone", () => {
 			// Lines after it, so the newest lines fill the view.
 			for (const line of ["one", "two", "three", "four"]) {
 				await page.getByLabel("Say to Otto").fill(line);
-				await page.getByRole("button", { name: "Send" }).click();
+				await page.getByRole("button", { name: "Send", exact: true }).click();
 				await eventually(async () => (await page.locator("#log").textContent())?.includes(`heard "${line}"`) ?? false);
 			}
 			/** Where the Needs you's line is, against the Conversation's view: its top (the decision) shown or not. */
@@ -550,10 +554,16 @@ describe("the owner turns notifications on from the phone", () => {
 						each.textContent?.includes(`[Needs you ${id}:`),
 					);
 					const box = line?.getBoundingClientRect();
-					if (main === undefined || box === undefined) return undefined;
+					// The controls start with the decision too: a line taller than the view is opened at them.
+					const decision = line?.querySelector(".controls .decision")?.getBoundingClientRect();
+					const button = line?.querySelector(".controls button")?.getBoundingClientRect();
+					if (main === undefined || box === undefined || decision === undefined || button === undefined)
+						return undefined;
 					return {
 						taller: box.height > main.height,
-						decisionShown: box.top >= main.top - 1 && box.top + 40 <= main.bottom,
+						decisionShown: decision.top >= main.top - 1 && decision.bottom <= main.bottom,
+						controlsShown: button.top >= main.top && button.bottom <= main.bottom,
+						focused: line?.querySelector(".controls") === document.activeElement,
 						marked: line?.classList.contains("marked") ?? false,
 					};
 				}, id);
@@ -577,7 +587,13 @@ describe("the owner turns notifications on from the phone", () => {
 			await eventually(async () => (await where())?.marked === true);
 			// It stays there while the rest of the Conversation settles.
 			await sleep(500);
-			expect(await where()).toEqual({ taller: true, decisionShown: true, marked: true });
+			expect(await where()).toEqual({
+				taller: true,
+				decisionShown: true,
+				controlsShown: true,
+				focused: true,
+				marked: true,
+			});
 		} finally {
 			await context.close();
 		}
@@ -750,7 +766,7 @@ describe("the owner turns notifications on from the phone", () => {
 			await page.evaluate(() => 1);
 			expect(Date.now() - started).toBeLessThan(1_000);
 			await page.getByLabel("Say to Otto").fill("still here");
-			await page.getByRole("button", { name: "Send" }).click();
+			await page.getByRole("button", { name: "Send", exact: true }).click();
 			await eventually(async () => (await page.locator("#log").textContent())?.includes('heard "still here"') ?? false);
 		} finally {
 			await context.close();

@@ -48,7 +48,7 @@ import {
 } from "./budget.ts";
 import { applyCharacter, type CharacterCommand, CharacterDoc, characterCommand, nameIn } from "./character.ts";
 import { DEFAULT_NAME } from "./character-contract.ts";
-import { needsYouText, type OttoPrincipal } from "./conversation.ts";
+import { type AnswerOutcome, type AnswerRequest, needsYouText, type OttoPrincipal } from "./conversation.ts";
 import {
 	applyDigest,
 	composeDigest,
@@ -115,9 +115,11 @@ import {
 	needsYouRequestId,
 	needsYouUsage,
 	openNeedsYou,
+	outcomeOf,
 	pendingAnswers,
 	takeAnswer,
 	uncheckedResumes,
+	whichText,
 } from "./needs-you.ts";
 import { NO_NOTION, type NotionReads, notionExtension } from "./notion.ts";
 import {
@@ -133,6 +135,7 @@ import {
 	sentBefore,
 	takeResends,
 } from "./parked.ts";
+import { plainReply } from "./plain-reply.ts";
 import {
 	type AckOutcome,
 	type CancelMessage,
@@ -178,7 +181,14 @@ type OwnerCommand =
 	| { kind: "character"; command: CharacterCommand }
 	| { kind: "digest"; command: DigestCommand }
 	| { kind: "memory"; command: MemoryCommand }
-	| { kind: "needs"; command: NeedsYouCommand };
+	/**
+	 * `which`: a plain reply that could be meant for more than one Needs you or option (see `plainReply`). An answer with
+	 * its `line` was read from a plain reply, and is taken only if that line is still plain when it is recorded.
+	 */
+	| {
+			kind: "needs";
+			command: NeedsYouCommand | { kind: "answer"; id: string; answer: string; line: string } | { kind: "which" };
+	  };
 
 function ownerCommand(text: string): OwnerCommand | undefined {
 	const audit = auditCommand(text);
@@ -468,15 +478,32 @@ export class Otto {
 	async say({ sayId, text: said }: { sayId: SayId; text: string }): Promise<SayOutcome> {
 		const text = this.#scrub(said);
 		const command = ownerCommand(text);
+		const requestId = `say:${sayId}`;
 		if (command !== undefined) {
-			return { kind: "answer", text: await this.#ownerCommand(command, text, `say:${sayId}`) };
+			const answered = await this.#ownerCommand(command, text, requestId);
+			if (answered !== undefined) return { kind: "answer", text: answered.reply };
 		}
+		const replied = await this.#plainReply(text, requestId);
+		if (replied !== undefined) return { kind: "answer", text: replied.reply };
 		const submission = await this.#admission(async () => {
 			await this.#wakeHost({ ...this.#harness.wake(), active: true });
 			// A new UTC day starts its spend before this work spends anything.
 			await this.#startDay();
-			return this.#root.submit({ type: "input", content: text, requestId: `say:${sayId}` }, context);
+			// Another copy of this say may have been answered as an owner command since: then the model doesn't get it.
+			const id = await this.#root.commit(async (tx) => {
+				if ((await tx.submissionByRequest(this.#root.id, requestId))?.type === "write") return undefined;
+				return this.#root.admit(tx, { type: "input", content: text, requestId });
+			}, context);
+			if (id !== undefined) return this.#harness.submission(id, context);
+			// Nothing started here: the host's wake-up goes back to what is due, unless an answer is still to be delivered.
+			if ((await this.#pendingAnswers()).length === 0) this.#restore = true;
+			return undefined;
 		});
+		if (submission === undefined) {
+			const stored = await this.#plainReply(text, requestId);
+			if (stored === undefined) throw new Error("a say was stored without its reply");
+			return { kind: "answer", text: stored.reply };
+		}
 		const settled = await submission.wait(context);
 		// The answer may have crossed the budget: the notice goes in before the answer is returned.
 		await this.#checkBudget();
@@ -662,6 +689,7 @@ export class Otto {
 				say: (text, waitForAnswer, ctx) => this.#sayOverChord(text, waitForAnswer, ctx),
 				// As a say through the bridge, under a fresh say ID: its outcome is this submission's own answer.
 				ask: (text) => this.say({ sayId: newSayId(), text }),
+				answerNeedsYou: (request) => this.answerRequest(request),
 				onError: options.onError,
 				reach: this.#reach,
 				subscribe: async (subscription) => {
@@ -741,6 +769,7 @@ export class Otto {
 			await this.#ownerCommand(command, text, undefined);
 			return;
 		}
+		if ((await this.#plainReply(text, undefined)) !== undefined) return;
 		const submission = await this.#admission(async () => {
 			await this.#wakeHost({ ...this.#harness.wake(), active: true });
 			// A new UTC day starts its spend before this work spends anything.
@@ -1067,12 +1096,18 @@ export class Otto {
 	}
 
 	/**
-	 * Answer an owner command (`/audit`, `/budget`, `/character`, `/digest`, `/memory`, `/needs`, `/answer`) without the model: the line and
+	 * Answer an owner command (`/audit`, `/budget`, `/character`, `/digest`, `/memory`, `/needs`, `/answer`, or a plain
+	 * reply to a Needs you, see `#plainReply`) without the model: the line and
 	 * Otto's reply go in the Conversation as one entry (an owner line and Otto's), in the commit that reads or changes what it is about. A
-	 * `requestId` seen before finds the reply given then instead. Only an `/answer` starts work: the answer it takes is
+	 * `requestId` seen before finds the line and reply stored then instead, or undefined when the model got that line, and
+	 * nothing is done here. Only an answer starts work: the answer it takes is
 	 * delivered to the Needs you's waiter after the reply is stored, with the host's wake-up armed first.
 	 */
-	async #ownerCommand(command: OwnerCommand, text: string, requestId: string | undefined): Promise<string> {
+	async #ownerCommand(
+		command: OwnerCommand,
+		text: string,
+		requestId: string | undefined,
+	): Promise<OwnerCommandData | undefined> {
 		const needs = command.kind === "needs" ? command.command : undefined;
 		// Read committed Memory, or the audit log, before opening the Conversation write transaction.
 		const read =
@@ -1085,30 +1120,31 @@ export class Otto {
 			this.#root.commit(async (tx) => {
 				if (requestId !== undefined) {
 					const known = await tx.submissionByRequest(this.#root.id, requestId);
+					if (known?.type === "input") return undefined;
 					const entry = known?.entry === undefined ? undefined : await tx.entry(known.entry);
 					const data = entry === undefined ? undefined : ownerCommandOf(entry);
-					if (data !== undefined) return data.reply;
+					if (data !== undefined) return data;
 				}
 				const data: OwnerCommandData =
 					command.kind === "budget"
 						? await this.#budgetReply(tx, text, command.command)
-						: {
-								text,
-								reply:
-									command.kind === "needs"
-										? await this.#needsYouReply(tx, command.command)
-										: command.kind === "digest"
+						: command.kind === "needs"
+							? { text, ...(await this.#needsYouReply(tx, command.command)) }
+							: {
+									text,
+									reply:
+										command.kind === "digest"
 											? await applyDigest(tx, command.command, this.#now())
 											: command.kind === "character"
 												? await applyCharacter(tx, command.command)
 												: (read ?? ""),
-							};
+								};
 				await this.#root.admit(tx, {
 					type: "write",
 					entry: { kind: OWNER_COMMAND_ENTRY, data },
 					...(requestId === undefined ? {} : { requestId }),
 				});
-				return data.reply;
+				return data;
 			}, context);
 		if (needs?.kind !== "answer") return write();
 		// An answer that takes nothing (unknown, already answered, invalid, or this say's own, stored before) starts no work:
@@ -1118,20 +1154,58 @@ export class Otto {
 			async (tx) => "record" in checkAnswer((await tx.doc(NeedsYou)) as NeedsYouValue, needs.id, needs.answer),
 			context,
 		);
+		// Only a request whose own answer was recorded delivers: any other leaves the answers still pending to theirs, or to
+		// `resume`. An `/answer` stored before outcomes were kept has none, and may be one that was recorded; a plain reply
+		// without one was asked which it means.
+		const recorded = ({ outcome }: OwnerCommandData) =>
+			outcome === undefined ? !("line" in needs) : outcome.result === "answered";
+		/** Deliver the answer `data` recorded, and no other. Whether it did. */
+		const deliver = async (data: OwnerCommandData | undefined) =>
+			data !== undefined && recorded(data) && (await this.#deliverAnswers(data.needsYou ?? needs.id));
 		if (!valid) {
-			const reply = await write();
+			const data = await write();
 			// The same say before a restart may have taken an answer it never delivered.
-			await this.#deliverAnswers();
-			return reply;
+			await deliver(data);
+			return data;
 		}
 		return this.#admission(async () => {
 			await this.#wakeHost({ ...this.#harness.wake(), active: true });
-			const reply = await write();
-			// The answer taken above resumes the work now. Taken meanwhile by another caller: nothing started here, so the
-			// host's wake-up goes back to what is due once no other call is in flight (see `answer`).
-			if (!(await this.#deliverAnswers())) this.#restore = true;
-			return reply;
+			const data = await write();
+			// The answer taken above resumes the work now. Taken meanwhile by another caller, or by another copy of this
+			// request: nothing started here, so the host's wake-up goes back to what is due once no other call is in flight
+			// (see `answer`). While another answer is still pending, the host stays armed instead: its wake-up delivers that
+			// one (`resume`).
+			if (!(await deliver(data)) && (await this.#pendingAnswers()).length === 0) this.#restore = true;
+			return data;
 		});
+	}
+
+	/**
+	 * Take a line that plainly answers an open Needs you as that `/answer`, or ask which one it means, both as an owner
+	 * command. Undefined for any other line, which the model gets. A `requestId` seen before gets what it came to then,
+	 * whatever is open now: the reply stored for it, or undefined when the model got the line.
+	 */
+	async #plainReply(text: string, requestId: string | undefined): Promise<OwnerCommandData | undefined> {
+		const { known, stored, reply } = await this.#root.commit(async (tx) => {
+			const known = requestId === undefined ? undefined : await tx.submissionByRequest(this.#root.id, requestId);
+			const entry = known?.entry === undefined ? undefined : await tx.entry(known.entry);
+			return {
+				known: known !== undefined,
+				stored: entry === undefined ? undefined : ownerCommandOf(entry),
+				reply: plainReply(text, openNeedsYou((await tx.doc(NeedsYou)) as NeedsYouValue)),
+			};
+		}, context);
+		if (known) {
+			// Before a restart, it may have taken an answer it never delivered.
+			if (stored?.needsYou !== undefined) await this.#deliverAnswers(stored.needsYou);
+			return stored;
+		}
+		if (reply === undefined) return undefined;
+		const command =
+			reply.kind === "which"
+				? reply
+				: { kind: "answer" as const, id: reply.id, answer: String(reply.option), line: text };
+		return this.#ownerCommand({ kind: "needs", command }, text, requestId);
 	}
 
 	/** The reply to a `/budget` line in `tx`, which reads or sets the budget. */
@@ -1154,15 +1228,31 @@ export class Otto {
 		return { text, reply, ...(notify ? { notice: budgetNotice(today, spent, limit) } : {}) };
 	}
 
-	/** The reply to a `/needs` or `/answer` line in `tx`: the open items, or what was recorded for the answer. */
-	async #needsYouReply(tx: Tx, command: NeedsYouCommand): Promise<string> {
+	/** The reply to a `/needs` or `/answer` line, or a plain reply, in `tx`: the open items, or what the answer came to. */
+	async #needsYouReply(
+		tx: Tx,
+		command: Extract<OwnerCommand, { kind: "needs" }>["command"],
+	): Promise<Pick<OwnerCommandData, "reply" | "outcome" | "needsYou">> {
 		switch (command.kind) {
 			case "list":
-				return needsYouListText(openNeedsYou((await tx.doc(NeedsYou)) as NeedsYouValue));
-			case "answer":
-				return answerText(command.id, await takeAnswer(tx, command.id, command.answer));
+				return { reply: needsYouListText(openNeedsYou((await tx.doc(NeedsYou)) as NeedsYouValue)) };
+			case "which":
+				return { reply: whichText(openNeedsYou((await tx.doc(NeedsYou)) as NeedsYouValue)) };
+			case "answer": {
+				if ("line" in command) {
+					// Another Needs you may have opened since the line was read: then it no longer says which one it means.
+					const open = openNeedsYou((await tx.doc(NeedsYou)) as NeedsYouValue);
+					if (plainReply(command.line, open)?.kind === "which") return { reply: whichText(open) };
+				}
+				const result = await takeAnswer(tx, command.id, command.answer);
+				return {
+					reply: answerText(command.id, result),
+					outcome: outcomeOf(result),
+					...(result.result === "answered" ? { needsYou: result.item.id } : {}),
+				};
+			}
 			case "malformed":
-				return needsYouUsage(command.command);
+				return { reply: needsYouUsage(command.command) };
 			default: {
 				const _exhaustive: never = command;
 				return _exhaustive;
@@ -1170,17 +1260,19 @@ export class Otto {
 		}
 	}
 
+	/** The Needs you items whose recorded answer is not delivered to its waiter yet. */
+	#pendingAnswers(): Promise<string[]> {
+		return this.#root.commit(async (tx) => pendingAnswers((await tx.doc(NeedsYou)) as NeedsYouValue), context);
+	}
+
 	/**
 	 * Deliver the answers owner commands took and haven't delivered yet (see `takeAnswer`), each to its waiter in a commit
 	 * of its own, with the host's wake-up armed first: each wakes its waiter, which resumes the work, and the budget is
 	 * checked once that run is answered, as after an owner's line. Nothing pending leaves the host's wake-up as it is.
-	 * Whether it delivered any.
+	 * Whether it delivered any. With `only`, it sees to that Needs you's answer and leaves the others as they are.
 	 */
-	async #deliverAnswers(): Promise<boolean> {
-		const pending = await this.#root.commit(
-			async (tx) => pendingAnswers((await tx.doc(NeedsYou)) as NeedsYouValue),
-			context,
-		);
+	async #deliverAnswers(only?: string): Promise<boolean> {
+		const pending = (await this.#pendingAnswers()).filter((id) => only === undefined || id === only);
 		if (pending.length === 0) return false;
 		return this.#admission(async () => {
 			await this.#wakeHost({ ...this.#harness.wake(), active: true });
@@ -1193,8 +1285,9 @@ export class Otto {
 				delivered = true;
 			}
 			await this.#checkResumes();
-			// Delivered meanwhile by another caller: nothing started here (see `answer`).
-			if (!delivered) this.#restore = true;
+			// Delivered meanwhile by another caller: nothing started here (see `answer`). The host stays armed for an answer
+			// still pending.
+			if (!delivered && (await this.#pendingAnswers()).length === 0) this.#restore = true;
 			return delivered;
 		});
 	}
@@ -1228,6 +1321,23 @@ export class Otto {
 				.catch(() => {})
 				.finally(() => this.#checking.delete(id));
 		}
+	}
+
+	/**
+	 * Answer one Needs you as the owner's `/answer` line does, for a client that needs to know what it came to: the line
+	 * and Otto's reply go in the Conversation, and a recorded answer resumes the work. The same `requestId` again for the
+	 * same Needs you, also after a restart, resolves to the first outcome, writes nothing and resumes nothing more.
+	 */
+	async answerRequest(request: AnswerRequest): Promise<AnswerOutcome> {
+		const id = this.#scrub(request.needsYou);
+		const answer = this.#scrub(request.answer).trim();
+		const answered = await this.#ownerCommand(
+			{ kind: "needs", command: { kind: "answer", id, answer } },
+			`/answer ${id} ${answer}`.trimEnd(),
+			`answer:${JSON.stringify([id, request.requestId])}`,
+		);
+		if (answered?.outcome === undefined) throw new Error("an /answer was stored without its outcome");
+		return answered.outcome;
 	}
 
 	/**
