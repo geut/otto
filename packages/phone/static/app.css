@@ -98,10 +98,12 @@ header {
 
 h1 {
 	margin: 0;
-	/* Otto's name, which may be one long word. */
+	/* Otto's name, on one line whatever its length and the buttons beside it: Otto's lines and Settings have it whole. */
 	min-width: 0;
 	font-size: 1.125rem;
-	overflow-wrap: anywhere;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
 }
 
 #status {
@@ -134,11 +136,11 @@ body[data-reach="logged_out"] #status {
 	display: none;
 }
 
-/* As tall as a finger needs, without making the header taller. */
+/* As tall as a finger needs, without making the header taller; right beside Settings, as both have room of their own. */
 #activity-open {
 	position: relative;
 	flex: none;
-	margin: -0.5rem -0.5rem -0.625rem 0;
+	margin: -0.5rem -0.5rem -0.625rem -0.75rem;
 	align-self: center;
 	font: inherit;
 	font-size: 0.875rem;
@@ -155,6 +157,14 @@ body[data-reach="logged_out"] #status {
 #activity-open:focus-visible {
 	outline: 2px solid var(--accent);
 	outline-offset: -2px;
+}
+
+/* Beside the buttons there may be no room for all of it: cut short, but its first word stays, whatever Otto's name. */
+body[data-reach="connecting"] #status {
+	flex: 1 0 4.5rem;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
 }
 
 /* Why Otto can't be reached is long: a row of its own, under the name and the buttons. */
@@ -1208,6 +1218,8 @@ body[data-short] #attachment {
 #settings-unsaved {
 	color: var(--label);
 	font-size: 0.75rem;
+	/* Above why Otto can't be reached, in the row under it. */
+	line-height: 1;
 }
 
 #settings-open:focus-visible,
@@ -1216,8 +1228,14 @@ body[data-short] #attachment {
 	outline-offset: 2px;
 }
 
+/* Close beside each other there: Otto's name keeps the rest. */
+#login:not([hidden]) {
+	margin-left: -0.375rem;
+}
+
 #login:not([hidden]) + #settings-open {
-	margin-left: 0;
+	margin-left: -0.375rem;
+	padding: 0;
 }
 
 /* Beside "Log in again", an icon: what the page says of the login needs the room. */

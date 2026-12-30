@@ -637,7 +637,8 @@ describe("the owner turns notifications on from the phone", () => {
 				);
 			await eventually(async () => (await titles()).includes("Ada needs you"));
 
-			// The longest name, unspaced and wider than this 360 px page: it wraps, in the labels and in the note.
+			// The longest name, unspaced and wider than this 360 px page: it wraps, in the labels and in the note. The header cuts it on
+			// its one line.
 			const long = "W".repeat(32);
 			await renamed(long);
 			await say("with a long name");
@@ -647,14 +648,22 @@ describe("the owner turns notifications on from the phone", () => {
 			const seen = await page.evaluate(() => ({
 				notes: (window as unknown as { notes: string[] }).notes,
 				clipped: (window as unknown as { clipped: string[] }).clipped,
-				labels: [...document.querySelectorAll("h1, #log .line.otto > .who")].map((node) => ({
+				header: [...document.querySelectorAll("header, h1")].map((node) => ({
+					text: node.querySelector("h1")?.textContent ?? node.textContent,
+					inside: node.getBoundingClientRect().right <= innerWidth,
+				})),
+				labels: [...document.querySelectorAll("#log .line.otto > .who")].map((node) => ({
 					text: node.textContent,
 					over: node.scrollWidth - node.clientWidth,
 				})),
 			}));
 			expect(seen.notes).toContain(`${long} is answering…`);
 			expect(seen.clipped).toEqual([]);
-			expect(seen.labels.length).toBeGreaterThan(1);
+			expect(seen.header).toEqual([
+				{ text: long, inside: true },
+				{ text: long, inside: true },
+			]);
+			expect(seen.labels.length).toBeGreaterThan(0);
 			for (const label of seen.labels) expect(label).toEqual({ text: long, over: 0 });
 		} finally {
 			// The other tests share this Otto.
