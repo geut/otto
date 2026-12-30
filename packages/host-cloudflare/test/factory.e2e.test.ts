@@ -10,6 +10,8 @@ import { promisify } from "node:util";
 import { createHost, webSocketLink } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { Conversation, type OttoPrincipal } from "@otto/core/conversation";
+import { FactoryActivity } from "@otto/core/factory-activity";
+import { livenessOf } from "@otto/core/factory-liveness";
 import { FactoryReach } from "@otto/core/factory-reach";
 import { type BridgePrincipal, OttoView } from "@otto/factory-bridge/v1";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFailed } from "vitest";
@@ -121,6 +123,7 @@ describe("Otto answers what's running from the factory", () => {
 			bridges: number;
 			chords: number;
 			received: string[];
+			modelCalls: number;
 		};
 	const bridgeUrl = () => `ws://127.0.0.1:${port}/bridge`;
 
@@ -174,6 +177,31 @@ describe("Otto answers what's running from the factory", () => {
 			},
 			async close() {
 				reach.release();
+				await client.close(BACKGROUND_CONTEXT);
+			},
+		};
+	};
+
+	/** A Chord client on `/chord` holding `FactoryActivity`: Otto's kept Factory view, and whether it is live. */
+	const holdActivity = async () => {
+		const client = createHost<OttoPrincipal>({ onError: (error) => console.error("chord client", error) });
+		await client.load([], BACKGROUND_CONTEXT);
+		const socket = new WebSocket(`ws://127.0.0.1:${port}/chord`);
+		client.connect(webSocketLink(socket as never), { principal: { kind: "otto" } }, BACKGROUND_CONTEXT);
+		const held = await client.get(FactoryActivity, {}, BACKGROUND_CONTEXT);
+		const now = () => ({ ...held.activity.value, liveness: livenessOf(held.activity.value, Date.now()) });
+		return {
+			now,
+			async until(check: (value: ReturnType<typeof now>) => boolean, timeoutMs = 30_000) {
+				const deadline = Date.now() + timeoutMs;
+				while (!check(now())) {
+					if (Date.now() > deadline) throw new Error(`FactoryActivity never matched; last ${JSON.stringify(now())}`);
+					await sleep(50);
+				}
+				return now();
+			},
+			async close() {
+				held.release();
 				await client.close(BACKGROUND_CONTEXT);
 			},
 		};
@@ -252,6 +280,15 @@ describe("Otto answers what's running from the factory", () => {
 		}
 	});
 
+	it("serves FactoryActivity: with no bridge linked, no data, which isn't an empty view", async () => {
+		const activity = await holdActivity();
+		try {
+			expect(activity.now()).toMatchObject({ view: null, liveness: { state: "no_data", why: "no_bridge" } });
+		} finally {
+			await activity.close();
+		}
+	});
+
 	it("answers at once when the only welcomed bridge was replaced, and the new one isn't welcomed yet", async () => {
 		const first = await rawBridge(bridgeUrl());
 		first.send({ type: "hello", protocol: 7 });
@@ -281,6 +318,31 @@ describe("Otto answers what's running from the factory", () => {
 			`${NO_STATUS_LABEL}\nbridge_unreachable: the factory bridge can't be reached (the bridge didn't answer in time), so the factory can't be read right now. ${NO_SNAPSHOT_YET}`,
 		);
 		await silent.close();
+	});
+
+	it("serves FactoryActivity without an agent's task that is a path: the ticket's progress step instead", async () => {
+		const activity = await holdActivity();
+		const raw = await rawBridge(bridgeUrl());
+		try {
+			raw.send({ type: "hello", protocol: 7 });
+			await raw.next("welcome");
+			const ticket = "geut-otto-7-ab6b5d15";
+			const progress = { done: 0, total: 5, current: "01/05 Bridge proxy" };
+			const waits = { statusReason: null, needsUser: false, updatedAt: "2026-12-13T10:30:00.000Z", waiting: null };
+			const agent = { stage: "work", task: "/home/owner/factory/tasks/01-task.md", model: "m", startedAt: null };
+			const view = {
+				readAt: Date.now(),
+				tickets: [{ key: ticket, title: "A ticket", stage: "work", status: "active", progress, ...waits }],
+				agents: [{ runId: "run-1", ticket, ...agent }],
+			};
+			raw.send({ type: "view", view });
+			const seen = await activity.until((value) => value.view !== null);
+			expect(seen.view?.running).toMatchObject([{ key: ticket, task: "01/05 Bridge proxy" }]);
+			expect(JSON.stringify(seen)).not.toContain("/home/owner");
+		} finally {
+			await raw.close();
+			await activity.close();
+		}
 	});
 
 	it("serves FactoryReach: one held reference turns reachable as the bridge links and reports the factory up", async () => {
@@ -334,6 +396,24 @@ describe("Otto answers what's running from the factory", () => {
 			expect(seen.snapshotAt).toBeGreaterThan(Date.now() - 60_000);
 		} finally {
 			await reach.close();
+		}
+	});
+
+	it("serves FactoryActivity: the running ticket with its agent's task, live, and no path, token or model call", async () => {
+		const { modelCalls } = await debug();
+		const activity = await holdActivity();
+		try {
+			const { view } = await activity.until(({ liveness }) => liveness.state === "live");
+			expect(view).toMatchObject({
+				decisions: [],
+				running: [{ ref: "geut/otto#7", stage: "work", status: "active", task: "01-task-bridge-factory-proxy" }],
+				queued: [],
+				paused: [],
+			});
+			expect(JSON.stringify(view)).not.toMatch(/sessionFile|\/home\/owner|fct_/);
+			expect((await debug()).modelCalls).toBe(modelCalls);
+		} finally {
+			await activity.close();
 		}
 	});
 
@@ -557,15 +637,23 @@ describe("Otto answers what's running from the factory", () => {
 
 	it("serves FactoryReach: the factory can't be reached once it stops behind the linked bridge, live", async () => {
 		const reach = await holdReach();
+		const activity = await holdActivity();
 		try {
 			await reach.until(({ reachable }) => reachable);
 			const { snapshotAt } = reach.now();
+			// Not always live by now: the follower may have found the quiet stream dead, and no view has come since.
+			const { view } = await activity.until((value) => value.view !== null);
 			await factory.stop();
 			// The bridge's follower loses the stream, can't open it again, and tells Otto.
 			const down = await reach.until(({ reachable }) => !reachable, 30_000);
 			expect(down.snapshotAt).toBe(snapshotAt);
 			expect((await debug()).bridges).toBe(1);
+			// Its last view stays, as last known.
+			const last = await activity.until(({ link }) => link.since === undefined);
+			expect(last.liveness).toMatchObject({ state: "last_known", why: "factory_unreachable" });
+			expect(last.view?.running).toEqual(view?.running);
 		} finally {
+			await activity.close();
 			await reach.close();
 		}
 	});

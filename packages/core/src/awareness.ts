@@ -3,7 +3,16 @@
 // of the updates. The functions that decide are pure; `otto.ts` applies them in the commit that writes the update.
 import { defineDoc, type EntryRecord, type JsonObject } from "@earendil-works/pi-durable";
 import { bandOf } from "./character.ts";
-import { headlineFor, openQuestion } from "./judgment.ts";
+import {
+	HELD_JUDGMENT_ENTRY,
+	happenedOf,
+	headlineFor,
+	headlineParts,
+	JUDGMENT_ENTRY,
+	type JudgmentEntryData,
+	judgmentRequestId,
+	openQuestion,
+} from "./judgment.ts";
 import type { FactoryView, JudgmentEvent, JudgmentKind, ViewTicket } from "./protocol.ts";
 
 /** How many open items are tracked, and how many settled identities are remembered: the oldest go first. */
@@ -32,6 +41,16 @@ export type TrackedItem = Waiting & {
 	readonly openAt: number;
 	/** Whether Otto told the owner. Decided once, when it opens, by initiative as of then. */
 	readonly reported: boolean;
+	/**
+	 * When `reported`, the headline Otto told the owner of it with, though the item has gone on since under another; null
+	 * when no line of Otto's has it. Absent in an item kept before this was: see {@link ToldLines}.
+	 */
+	readonly toldAs?: string | null;
+	/**
+	 * Which of Otto's posts told the owner of it ({@link toldKeyOf}): another decision's may have the same headline, as when
+	 * an agent asks the same again. Absent when none did, or none was found.
+	 */
+	readonly toldBy?: string;
 };
 
 /** `ticket` and `kind` when a view ruled out all the ticket waited for of that kind, whatever its identity. */
@@ -47,6 +66,8 @@ export type AwarenessValue = {
 	open: TrackedItem[];
 	/** The identities that are over, and as of when (the bridge's clock, as judgment events are ordered by it): a late judgment event or view doesn't open them again. Oldest first. */
 	settled: Settled[];
+	/** Items let go past the bound though their tickets may still wait: only for whether and how Otto told of them. */
+	evicted?: TrackedItem[];
 };
 
 export const Awareness = defineDoc<AwarenessValue & JsonObject>({
@@ -90,10 +111,51 @@ const rulesOut = (waiting: ViewTicket["waiting"], kind: JudgmentKind) =>
 const waitingAt = (view: FactoryView, key: string) =>
 	view.tickets.find((ticket) => ticket.key === key)?.waiting ?? null;
 
-function bounded(open: readonly TrackedItem[], settled: AwarenessValue["settled"], at: number): AwarenessValue {
+type OfTicket = { readonly ticket?: string; readonly kind?: JudgmentKind };
+const alike = (one: OfTicket) => (other: OfTicket) => other.ticket === one.ticket && other.kind === one.kind;
+
+/** `evicted` as a field, left out when there is none. */
+const evictedField = (evicted: TrackedItem[]) => (evicted.length === 0 ? {} : { evicted });
+
+function bounded(
+	open: readonly TrackedItem[],
+	settled: AwarenessValue["settled"],
+	at: number,
+	evicted: readonly TrackedItem[] = [],
+): AwarenessValue {
 	// An item let go is settled, not forgotten: seen again, it would be told again.
-	const dropped = open.slice(0, Math.max(0, open.length - MAX_OPEN_ITEMS)).map(({ identity }) => ({ identity, at }));
-	return { open: open.slice(dropped.length), settled: [...settled, ...dropped].slice(-MAX_SETTLED) };
+	const gone = open.slice(0, Math.max(0, open.length - MAX_OPEN_ITEMS));
+	const dropped = gone.map(({ identity }) => ({ identity, at }));
+	return {
+		open: open.slice(gone.length),
+		settled: [...settled, ...dropped].slice(-MAX_SETTLED),
+		...evictedField([
+			// One of each ticket and kind, but never one told for the same one kept quiet.
+			...evicted.filter(
+				(item) => !gone.some((one) => alike(item)(one) && (one.reported || one.identity !== item.identity)),
+			),
+			...gone,
+		]),
+	};
+}
+
+/**
+ * Forget the evicted items that `view` shows are over. All that it may still show waiting stay, so the view bounds them;
+ * of those read open after it, only the last ones.
+ */
+function pruned(tracked: Readonly<AwarenessValue>, view: FactoryView | undefined): Readonly<AwarenessValue> {
+	const { evicted, ...rest } = tracked;
+	if (evicted === undefined) return tracked;
+	const waits = new Map(view?.tickets.map(({ key, waiting }) => [key, waiting]));
+	const inView = ({ ticket, kind, identity }: TrackedItem) => {
+		const waiting = waits.get(ticket) ?? null;
+		if (waiting !== null && waiting !== "unknown" && waiting.kind === kind) return waiting.identity === identity;
+		return !rulesOut(waiting, kind);
+	};
+	const newer = evicted.filter((item) => !inView(item) && (view === undefined || item.openAt > view.readAt));
+	const kept = new Set(newer.slice(-MAX_SETTLED));
+	const left = evicted.filter((item) => kept.has(item) || inView(item));
+	return left.length === evicted.length ? tracked : { ...rest, ...evictedField(left) };
 }
 
 /**
@@ -106,7 +168,7 @@ function bounded(open: readonly TrackedItem[], settled: AwarenessValue["settled"
 function track(
 	tracked: Readonly<AwarenessValue>,
 	waiting: Waiting,
-	{ readAt, openAt }: { readAt: number; openAt: number },
+	{ readAt, openAt, toldBy }: { readAt: number; openAt: number; toldBy: string },
 	initiative: number,
 	fromJudgment: boolean,
 ): { tracked: Readonly<AwarenessValue>; tell: boolean } {
@@ -121,17 +183,22 @@ function track(
 		};
 	}
 	const settled = tracked.settled.find(({ identity }) => identity === waiting.identity);
-	const alike = (other: { ticket?: string; kind?: JudgmentKind }) =>
-		other.ticket === waiting.ticket && other.kind === waiting.kind;
-	const same = tracked.open.find(alike);
+	const isAlike = alike(waiting);
+	const same = tracked.open.find(isAlike);
 	if (same !== undefined && openAt < same.openAt) return quiet;
-	if (tracked.settled.some((past) => alike(past) && readAt <= past.at)) return quiet;
+	if (tracked.settled.some((past) => isAlike(past) && readAt <= past.at)) return quiet;
 	if (same === undefined && settled !== undefined && !(fromJudgment && readAt > settled.at)) return quiet;
 	const goesOn = same !== undefined && (settled !== undefined || !(same.asked || waiting.asked));
 	const tell = !goesOn && tells(initiative, waiting);
 	const item: TrackedItem = goesOn
-		? { ...waiting, openAt, reported: same.reported }
-		: { ...waiting, openAt, reported: tell };
+		? {
+				...waiting,
+				openAt,
+				reported: same.reported,
+				...(same.toldAs === undefined ? {} : { toldAs: same.toldAs }),
+				...(same.toldBy === undefined ? {} : { toldBy: same.toldBy }),
+			}
+		: { ...waiting, openAt, reported: tell, ...(tell ? { toldAs: waiting.headline, toldBy } : {}) };
 	return {
 		tracked: bounded(
 			[...tracked.open.filter((other) => other !== same), item],
@@ -140,6 +207,8 @@ function track(
 				...(same === undefined ? [] : [{ identity: same.identity, at: readAt }]),
 			],
 			readAt,
+			// Told anew, what Otto told of it before is no longer the line to go to.
+			tell ? tracked.evicted?.filter((item) => !isAlike(item)) : tracked.evicted,
 		),
 		tell,
 	};
@@ -165,7 +234,9 @@ export function seeJudgment(
 	if (event.confirmation && !tracked.open.some((item) => item.identity === identity)) {
 		return { tracked, tell: false };
 	}
-	return track(tracked, waitingIn(event), { readAt, openAt: answeredAt }, initiative, true);
+	const toldBy = judgmentRequestId(event.revision);
+	const seen = track(tracked, waitingIn(event), { readAt, openAt: answeredAt, toldBy }, initiative, true);
+	return { ...seen, tracked: pruned(seen.tracked, view) };
 }
 
 /**
@@ -197,6 +268,7 @@ export function seeView(
 			before.open.filter((item) => !over.includes(item)),
 			[...before.settled, ...over.map(({ identity, ticket, kind }) => ({ identity, at: readAt, ticket, kind }))],
 			readAt,
+			before.evicted,
 		);
 	}
 	const opened: Change[] = [];
@@ -212,11 +284,11 @@ export function seeView(
 		) {
 			continue;
 		}
-		const seen = track(tracked, item, { readAt, openAt: readAt }, initiative, false);
+		const seen = track(tracked, item, { readAt, openAt: readAt, toldBy: updateKey(readAt) }, initiative, false);
 		tracked = seen.tracked;
 		if (seen.tell) opened.push({ change: "opened", item });
 	}
-	return { tracked, changes: [...opened, ...cleared] };
+	return { tracked: pruned(tracked, view), changes: [...opened, ...cleared] };
 }
 
 const linksOf = ({ issue, pullRequest }: Links): Links => ({
@@ -330,7 +402,20 @@ export function updateText(changes: readonly Change[], initiative: number): stri
 
 /** The entry kind of an update: a write the model never sees and that starts no run, shown as Otto's line. */
 export const AWARENESS_ENTRY = "otto.awareness-update";
-export type AwarenessEntryData = { text: string };
+/** `readAt`: of the view it tells of; absent in an entry kept before it was. */
+export type AwarenessEntryData = { text: string; readAt?: number };
+
+const updateKey = (readAt: number) => `update:${readAt}`;
+
+/** What tells one of Otto's posts about what waits on the owner from any other, for {@link TrackedItem.toldBy}; undefined for any other entry. */
+export function toldKeyOf(entry: EntryRecord): string | undefined {
+	if (entry.kind === JUDGMENT_ENTRY || entry.kind === HELD_JUDGMENT_ENTRY) {
+		return judgmentRequestId((entry.data as JudgmentEntryData).revision);
+	}
+	if (entry.kind !== AWARENESS_ENTRY) return undefined;
+	const { readAt } = entry.data as AwarenessEntryData;
+	return readAt === undefined ? `entry:${entry.id}` : updateKey(readAt);
+}
 
 /** The request ID of the update for a view read at `readAt`. Decided in one commit with the record, it can't repeat. */
 export const awarenessRequestId = (readAt: number, [first]: readonly Change[]) =>
@@ -341,4 +426,151 @@ export function awarenessOf(entry: EntryRecord): string | undefined {
 	if (entry.kind !== AWARENESS_ENTRY) return undefined;
 	const text = (entry.data as { text?: unknown } | undefined)?.text;
 	return typeof text === "string" ? text : undefined;
+}
+
+/** One item that a line of Otto's told the owner of. `ticket` is its key, when the entry says it. */
+type Told = {
+	readonly ticket?: string;
+	readonly name: string;
+	readonly kind: JudgmentKind;
+	readonly headline: string;
+	readonly lines: readonly string[];
+	/** The post it is in ({@link toldKeyOf}). */
+	readonly by: string;
+};
+
+/** What `entry` tells the owner is open. One change of an update is the whole line; each of several is a paragraph. */
+function toldIn(entry: EntryRecord): Told[] {
+	const by = toldKeyOf(entry);
+	if (by === undefined) return [];
+	if (entry.kind === JUDGMENT_ENTRY || entry.kind === HELD_JUDGMENT_ENTRY) {
+		const { ticket, kind, headline } = entry.data as JudgmentEntryData;
+		return [{ ticket, name: headlineParts(headline)?.name ?? ticket, kind, headline, lines: [], by }];
+	}
+	return (awarenessOf(entry) ?? "").split("\n\n").flatMap((part) => {
+		// A headline is one line, and starts its paragraph.
+		const [headline = "", ...lines] = part.split("\n");
+		const parts = headlineParts(headline);
+		return parts === undefined ? [] : [{ ...parts, headline, lines, by }];
+	});
+}
+
+/** A ticket's key is `<slug>-<hash8>`, the slug made of the ref it started with, whatever its ref is now. */
+const slugOfKey = (key: string) => key.replace(/-[0-9a-f]{8}$/, "");
+const slugOfRef = (ref: string) => ref.replace(/[^a-z0-9]+/gi, "-").toLowerCase();
+
+/** The link lines a ticket's updates may have. */
+const linkLines = (links: Links) =>
+	(["handoff", undefined] as const).flatMap((kind) => linkLine({ ...linksOf(links), kind }) ?? []);
+
+/** As an update of several changes writes a headline. */
+const inUpdate = (headline: string) => headline.replaceAll("](", "] (");
+
+/** What tells a ticket in a line of Otto's: the names it is known by now, and its links. */
+type Marks = { readonly names: Set<string>; readonly links: Set<string> };
+
+/**
+ * Finds the lines that told of `items`, from Otto's entries read newest first: the newest that told of an item is the one
+ * to go to, as an item told anew takes the old one's place. An update names a ticket by its ref as of then, and links to
+ * its issue or pull request as of then. Either may have changed, or be another ticket's by now, so a line is a ticket's
+ * when both tell it, or its key does; what only one of them tells is a guess, for an item with no line of its own.
+ */
+export class ToldLines {
+	readonly #missing: Set<TrackedItem>;
+	readonly #tickets = new Map<string, Marks>();
+	readonly #own = new Map<TrackedItem, Told>();
+	/** The newest line that may have told of each item. */
+	readonly #guessed = new Map<TrackedItem, Told>();
+
+	constructor(items: readonly TrackedItem[], view: FactoryView | undefined) {
+		this.#missing = new Set(items);
+		const mark = (ticket: string, name: string, links: Links) => {
+			const marks = this.#tickets.get(ticket) ?? { names: new Set([ticket]), links: new Set() };
+			marks.names.add(name);
+			for (const line of linkLines(links)) marks.links.add(line);
+			this.#tickets.set(ticket, marks);
+		};
+		for (const item of items) mark(item.ticket, item.name, item);
+		for (const ticket of view?.tickets ?? []) mark(ticket.key, ticket.displayRef ?? ticket.key, ticket);
+	}
+
+	/** Whether every item has a line of its own: older entries change nothing. */
+	get done(): boolean {
+		return this.#missing.size === 0;
+	}
+
+	read(entry: EntryRecord): void {
+		if (this.done) return;
+		for (const told of toldIn(entry)) {
+			const items = [...this.#missing].filter((item) => fits(told, item));
+			if (items.length === 0) continue;
+			const { owner, guesses } = this.#ticketsOf(told);
+			for (const item of items) {
+				if (item.ticket === owner) {
+					this.#own.set(item, told);
+					this.#missing.delete(item);
+				} else if (guesses.includes(item.ticket) && !this.#guessed.has(item)) {
+					this.#guessed.set(item, told);
+				}
+			}
+		}
+	}
+
+	/** The headline each item was told with and the post that told it, by its identity, once the entries are read; none for one it can't tell. */
+	found(): Map<string, { toldAs: string; toldBy: string }> {
+		const guessed = [...this.#guessed].filter(([item]) => this.#missing.has(item));
+		// A line told of one ticket: two that have nothing else can't both have it.
+		const alone = guessed.filter(([item, told]) => !guessed.some(([other, line]) => other !== item && line === told));
+		return new Map(
+			[...this.#own, ...alone].map(([item, { headline, by }]) => [
+				item.identity,
+				// As the item has it, not as an update of several writes it.
+				{ toldAs: headline === inUpdate(item.headline) ? item.headline : headline, toldBy: by },
+			]),
+		);
+	}
+
+	/** The ticket a line is sure to be of, or else those it may be of: the one with its name, and the one with its link. */
+	#ticketsOf(told: Told): { owner?: string; guesses: string[] } {
+		if (told.ticket !== undefined) return { owner: told.ticket, guesses: [] };
+		if (this.#tickets.has(told.name)) return { owner: told.name, guesses: [] };
+		const slug = slugOfRef(told.name);
+		const having = (has: (key: string, marks: Marks) => boolean) =>
+			[...this.#tickets].filter(([key, marks]) => has(key, marks)).map(([key]) => key);
+		const named = having((_key, { names }) => names.has(told.name));
+		const made = having((key) => slugOfKey(key) === slug);
+		const linked = having((_key, { links }) => told.lines.some((line) => links.has(line)));
+		const both = linked.filter((key) => named.includes(key) || made.includes(key));
+		// The surest that tell any; two tickets that are as sure tell nothing.
+		const sure = both.length > 0 ? both : made;
+		if (sure.length > 0) return { ...(sure.length === 1 ? { owner: sure[0] as string } : {}), guesses: [] };
+		return { guesses: [named, linked].flatMap((tickets) => (tickets.length === 1 ? tickets : [])) };
+	}
+}
+
+/** Whether a line may have told of `item`, by what it says happened. */
+function fits(told: Told, item: TrackedItem): boolean {
+	if (told.kind !== item.kind) return false;
+	// An item let go may not have been told, or another of its kind was since: its own words tell. A failure or a limit
+	// that nothing asks about is always told, and goes on under other words.
+	if (item.reported || !(item.asked || item.kind === "handoff")) return true;
+	const words = happenedOf(told);
+	return words === happenedOf(item) || words === happenedOf({ name: item.name, headline: inUpdate(item.headline) });
+}
+
+/**
+ * What `view` shows waiting that is settled and has no item: let go before Otto kept `evicted`, or over and seen again.
+ * Whether Otto told of it is only in the Conversation. `reported` is false until it is found there.
+ */
+export function unrecorded(
+	{ open, settled, evicted = [] }: Readonly<AwarenessValue>,
+	view: FactoryView,
+): TrackedItem[] {
+	const known = new Set([...open, ...evicted].map(({ identity }) => identity));
+	const past = new Set(settled.map(({ identity }) => identity));
+	return view.tickets.flatMap((ticket) => {
+		const item = waitingOn(ticket);
+		if (item === undefined || known.has(item.identity) || !past.has(item.identity)) return [];
+		return [{ ...item, openAt: view.readAt, reported: false }];
+	});
 }

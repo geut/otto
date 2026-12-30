@@ -9,6 +9,8 @@
 		"./age": "./src/age.ts",
 		"./character": "./src/character-contract.ts",
 		"./conversation": "./src/conversation.ts",
+		"./factory-activity": "./src/factory-activity.ts",
+		"./factory-liveness": "./src/factory-liveness.ts",
 		"./factory-reach": "./src/factory-reach.ts",
 		"./image-type": "./src/image-type.ts",
 		"./protocol": "./src/protocol.ts",

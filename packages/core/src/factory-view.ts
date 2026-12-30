@@ -2,6 +2,8 @@
 // that was, and starts with a label when it may no longer be so: why, and as of when.
 import { asOfText } from "./age.ts";
 import { linkLine, type TrackedItem } from "./awareness.ts";
+import { type Group, type Grouped, groupTickets } from "./factory-groups.ts";
+import { type FactoryLink, type NoViewReason, type StaleReason, whyNoView, whyStale } from "./factory-liveness.ts";
 import { happened, happenedOf } from "./judgment.ts";
 import type { ViewTicket } from "./protocol.ts";
 import type { SnapshotValue } from "./snapshot.ts";
@@ -20,30 +22,26 @@ export const FACTORY_USAGE =
 	"Usage: /factory shows Otto's last view of the factory: what waits on your decision, and the other open tickets. " +
 	"/factory <page> shows a further page of a long one. It changes nothing.";
 
-/** How the factory can be reached now: whether a bridge is linked, and since when it reaches the factory, if it does. */
-export type FactoryLink = { readonly linked: boolean; readonly since?: number };
+export type { FactoryLink } from "./factory-liveness.ts";
 
-/** How often the bridge reads a view at least, for a view that doesn't say. */
-const DEFAULT_EVERY_MS = 5 * 60_000;
 /** The most tickets in one reply: the rest are on further pages. */
 export const PAGE_TICKETS = 50;
 
-type KeptView = NonNullable<SnapshotValue["view"]>;
+/** Why the view can't be taken for how the factory is now. */
+const STALE: Readonly<Record<StaleReason, string>> = {
+	no_bridge: "no factory bridge is linked",
+	factory_unreachable: "the linked bridge doesn't reach the factory",
+	no_view_since: "the factory can be reached again, but no view of it has come since",
+	read_failed: "the bridge's last try to read the factory failed (`otto status` on the laptop says why)",
+	too_old: "no newer view has come for too long",
+};
 
-/** Why `view` can't be taken for how the factory is now; undefined when it can. */
-function whyStale(
-	{ at, receivedAt, data }: KeptView,
-	failed: boolean,
-	{ linked, since }: FactoryLink,
-	now: number,
-): string | undefined {
-	if (!linked) return "no factory bridge is linked";
-	if (since === undefined) return "the linked bridge doesn't reach the factory";
-	if (receivedAt < since) return "the factory can be reached again, but no view of it has come since";
-	if (failed) return "the bridge's last try to read the factory failed (`otto status` on the laptop says why)";
-	if (now - at > 2 * (data.everyMs ?? DEFAULT_EVERY_MS)) return "no newer view has come for too long";
-	return undefined;
-}
+const NO_VIEW: Readonly<Record<NoViewReason, string>> = {
+	no_bridge: "no factory bridge is linked. Run `otto link` where the factory runs",
+	factory_unreachable: "the linked bridge doesn't reach the factory, so none has been read",
+	read_failed: "the bridge's last try to read the factory failed. `otto status` on the laptop says why",
+	none_yet: "none has been read since the bridge linked. `otto status` on the laptop says why if none comes",
+};
 
 /** What breaks a line, controls a terminal, or sets the direction of the text around it. */
 const CONTROLS = /[\p{Cc}\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/gu;
@@ -58,36 +56,20 @@ const shown = (text: string) => plain(JSON.stringify(text));
 /** A stage, a status or a name: as it is when it is one plain word, as the factory's own are, else quoted. */
 const word = (text: string) => (/^[\w./#-]+$/.test(text) ? text : shown(text));
 
-const SECTIONS = [
-	"Waiting on your decision",
-	"Running",
-	"Queued",
-	"Paused",
-	"Ready for handoff",
-	"Other open",
-] as const;
-type Section = (typeof SECTIONS)[number];
-const SECTION_OF: Readonly<Record<string, Section>> = {
-	active: "Running",
-	resuming: "Running",
-	queued: "Queued",
-	paused: "Paused",
-	ready_for_handoff: "Ready for handoff",
-};
+/** The groups' headings, in the order shown. */
+const SECTIONS: ReadonlyArray<readonly [Group, string]> = [
+	["decisions", "Waiting on your decision"],
+	["running", "Running"],
+	["queued", "Queued"],
+	["paused", "Paused"],
+	["readyForHandoff", "Ready for handoff"],
+	["other", "Other open"],
+];
 
-/** A ticket paused or ready for handoff has a heading of its own, unless something in it asks for a decision. */
-const decides = (status: string, asked: boolean) => asked || (status !== "paused" && status !== "ready_for_handoff");
-
-const otherSection = ({ status }: { status: string }): Section =>
-	Object.hasOwn(SECTION_OF, status) ? (SECTION_OF[status] ?? "Other open") : "Other open";
-
-type Listed = { readonly section: Section; readonly text: string };
-
-function entry(
-	section: Section,
+function ticketEntry(
 	ticket: Pick<ViewTicket, "key" | "displayRef" | "title" | "stage" | "status" | "issue" | "pullRequest">,
 	what: string | undefined,
-): Listed {
+): string {
 	const { key, displayRef, title, stage, status, issue, pullRequest } = ticket;
 	const link = linkLine({
 		kind: status === "ready_for_handoff" ? "handoff" : undefined,
@@ -95,33 +77,26 @@ function entry(
 		...(pullRequest === undefined ? {} : { pullRequest }),
 	});
 	const text = `- ${word(displayRef ?? key)} ${shown(title)} (stage ${word(stage)}, status ${word(status)})`;
-	return { section, text: `${text}${what === undefined ? "" : `: ${what}`}${link === undefined ? "" : `\n  ${link}`}` };
+	return `${text}${what === undefined ? "" : `: ${what}`}${link === undefined ? "" : `\n  ${link}`}`;
 }
 
-function listed(ticket: ViewTicket): Listed {
-	const { waiting, status, statusReason } = ticket;
-	if (waiting === "unknown") {
-		return entry("Waiting on your decision", ticket, "needs you; its details weren't read, so Otto can't say for what");
-	}
-	if (waiting !== null && decides(status, waiting.question !== null)) {
-		const what = plain(happened(waiting.kind, ticket, waiting.question ?? undefined));
-		return entry("Waiting on your decision", ticket, what);
-	}
-	return entry(otherSection(ticket), ticket, statusReason === null ? undefined : shown(statusReason));
-}
-
-/** A ticket that a judgment event, read after the view, found waiting: `seen` is the ticket as last read, if known. */
-function listedSince(item: TrackedItem, seen: Omit<ViewTicket, "waiting"> | undefined): Listed {
-	const what = `${plain(happenedOf(item))} (since this view)`;
-	if (seen === undefined) {
+function entry(one: Grouped): string {
+	if (one.from === "judgment") {
+		const { item, ticket } = one;
+		const what = `${plain(happenedOf(item))} (since this view)`;
+		if (ticket !== undefined) return ticketEntry(ticket, what);
 		const link = linkLine(item);
-		const text = `- ${word(item.name)}: ${what}${link === undefined ? "" : `\n  ${link}`}`;
-		return { section: "Waiting on your decision", text };
+		return `- ${word(item.name)}: ${what}${link === undefined ? "" : `\n  ${link}`}`;
 	}
-	const { issue = seen.issue, pullRequest = seen.pullRequest } = item;
-	const links = { ...(issue === undefined ? {} : { issue }), ...(pullRequest === undefined ? {} : { pullRequest }) };
-	const section = decides(seen.status, item.asked) ? "Waiting on your decision" : otherSection(seen);
-	return entry(section, { ...seen, ...links }, what);
+	const { ticket, group } = one;
+	const { waiting, statusReason } = ticket;
+	if (waiting === "unknown") {
+		return ticketEntry(ticket, "needs you; its details weren't read, so Otto can't say for what");
+	}
+	if (waiting !== null && group === "decisions") {
+		return ticketEntry(ticket, plain(happened(waiting.kind, ticket, waiting.question ?? undefined)));
+	}
+	return ticketEntry(ticket, statusReason === null ? undefined : shown(statusReason));
 }
 
 /**
@@ -136,31 +111,17 @@ export function factoryText(
 	now: number,
 	page = 1,
 ): string {
-	if (view === undefined) {
-		const why = !link.linked
-			? "no factory bridge is linked. Run `otto link` where the factory runs"
-			: link.since === undefined
-				? "the linked bridge doesn't reach the factory, so none has been read"
-				: viewFailed
-					? "the bridge's last try to read the factory failed. `otto status` on the laptop says why"
-					: "none has been read since the bridge linked. `otto status` on the laptop says why if none comes";
-		return `Otto has no view of the factory yet: ${why}.`;
-	}
-	const since = new Map(open.filter(({ openAt }) => openAt > view.data.readAt).map((item) => [item.ticket, item]));
-	const inView = new Map(view.data.tickets.map((ticket) => [ticket.key, ticket]));
-	const newer = [...since.values()].map((item) => {
-		const read = tickets.find(({ data }) => data.ticket.key === item.ticket)?.data.ticket;
-		const before = inView.get(item.ticket);
-		return listedSince(item, read === undefined ? before : { ...before, ...read });
-	});
-	const all = [...newer, ...view.data.tickets.filter(({ key }) => !since.has(key)).map(listed)];
+	if (view === undefined) return `Otto has no view of the factory yet: ${NO_VIEW[whyNoView({ link, viewFailed })]}.`;
+	const all = groupTickets(view.data, tickets, open);
 
-	const why = whyStale(view, viewFailed, link, now);
+	const { at, receivedAt, data } = view;
+	const kept = { at, receivedAt, ...(data.everyMs === undefined ? {} : { everyMs: data.everyMs }) };
+	const why = whyStale(kept, { link, viewFailed }, now);
 	const asOf = `as of ${asOfText(view.at, now)}`;
 	const lines = [
 		why === undefined
 			? `The factory ${asOf}:`
-			: `[Not live: ${why}. This is Otto's last view of the factory, ${asOf}.]`,
+			: `[Not live: ${STALE[why]}. This is Otto's last view of the factory, ${asOf}.]`,
 	];
 	if (all.length === 0) return [...lines, "No open tickets, and nothing waiting on you."].join("\n");
 	const pages = Math.ceil(all.length / PAGE_TICKETS);
@@ -170,13 +131,13 @@ export function factoryText(
 	const [from, to] = [(page - 1) * PAGE_TICKETS, page * PAGE_TICKETS];
 	/** Where the section starts among all the tickets, in the order shown. */
 	let start = 0;
-	for (const section of SECTIONS) {
-		const entries = all.filter((one) => one.section === section);
+	for (const [group, section] of SECTIONS) {
+		const entries = all.filter((one) => one.group === group);
 		const here = entries.slice(Math.max(0, from - start), Math.max(0, to - start));
 		if (here.length > 0) {
 			const count = `${entries.length}${start < from ? ", continued" : ""}`;
-			lines.push("", `${section} (${count}):`, ...here.map(({ text }) => text));
-		} else if (entries.length === 0 && page === 1 && section === "Waiting on your decision") {
+			lines.push("", `${section} (${count}):`, ...here.map(entry));
+		} else if (entries.length === 0 && page === 1 && group === "decisions") {
 			lines.push("", `${section}: none.`);
 		}
 		start += entries.length;

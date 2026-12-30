@@ -116,6 +116,25 @@ describe("what a Factory view changes", () => {
 		expect(tells).toEqual([["opened 1 failure"], [], ["cleared 1 failure"]]);
 	});
 
+	it("keeps the headline it told an item with while the item goes on under others, and none for a quiet one", () => {
+		const failed = (identity: number, statusReason: string) => [
+			listed(1, waits("failure", identity), { statusReason }),
+		];
+		const steps = [failed(1, "Out of memory"), failed(2, "Timed out"), failed(3, "Lost its worktree")];
+		expect(seen(steps).tracked.open).toMatchObject([
+			{
+				headline: '[Ticket geut/otto#1 failed (status failed): "Lost its worktree".]',
+				toldAs: '[Ticket geut/otto#1 failed (status failed): "Out of memory".]',
+				reported: true,
+			},
+		]);
+		// A handoff in the lowest band isn't told.
+		const ready = (identity: number, statusReason: string) => [listed(1, waits("handoff", identity), { statusReason })];
+		const [quiet] = seen([ready(1, "Done"), ready(2, "Done again")], 10).tracked.open;
+		expect(quiet).toMatchObject({ reported: false });
+		expect(quiet).not.toHaveProperty("toldAs");
+	});
+
 	it("takes another question, and a handoff after its approval, as new", () => {
 		const asked = seen([[listed(1, waits("question", 1, "A?"))], [listed(1, waits("question", 2, "B?"))]]);
 		expect(asked.tells).toEqual([["opened 1 question"], ["opened 1 question"]]);
@@ -169,6 +188,16 @@ describe("what a Factory view changes", () => {
 		const { tells, tracked } = seen([many, many]);
 		expect(tells.map((lines) => lines.length)).toEqual([many.length, 0]);
 		expect(tracked.open).toHaveLength(MAX_OPEN_ITEMS);
+		// What it told of those it let go is kept while their tickets may still wait, and no longer.
+		const evicted = (value: Readonly<AwarenessValue>) => value.evicted?.map(({ ticket }) => ticket);
+		expect(evicted(tracked)).toEqual([1, 2, 3, 4, 5].map(key));
+		const [, , , fourth, , ...rest] = many;
+		const later = view(NOW + 5, listed(1, null), listed(2, waits("failure", 999)), listed(3, "unknown"), ...rest);
+		expect(evicted(seeView(tracked, later, 50).tracked)?.slice(0, 1)).toEqual([key(3)]);
+		expect(evicted(seeView(tracked, view(NOW + 5, ...(fourth === undefined ? [] : [fourth])), 50).tracked)).toEqual([
+			key(4),
+		]);
+		expect(seeView(tracked, view(NOW + 5), 50).tracked).not.toHaveProperty("evicted");
 		const settled = Array.from({ length: MAX_SETTLED }, (_, i) => ({ identity: id(10_000 + i), at: 1 }));
 		const after = seeView({ open: tracked.open, settled }, view(NOW + 9), 50).tracked;
 		expect(after.settled).toHaveLength(MAX_SETTLED);

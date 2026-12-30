@@ -3,6 +3,8 @@
 // HTML; a link Otto writes is an `<a>` made here, its label text too.
 import { type WebSocketLike, webSocketLink } from "@earendil-works/chord";
 import { needsYouUrl } from "@otto/core/conversation";
+import { newsOf, type Panel, panelOf } from "./activity.ts";
+import { drawGroups } from "./activity-panel.ts";
 import { Answers, type Choice, type Controls, controlsOf, lineControls } from "./answers.ts";
 import { type Attached, Attachment } from "./attach.ts";
 import { BANNER_TICK_MS, factoryText } from "./banner.ts";
@@ -57,6 +59,14 @@ const dismissAllSays = $<HTMLParagraphElement>("dismiss-all-text");
 const dismissAllAnswered = $<HTMLParagraphElement>("dismiss-all-answered");
 const dismissAllSend = $<HTMLButtonElement>("dismiss-all-send");
 const dismissAllLeave = $<HTMLButtonElement>("dismiss-all-leave");
+const activity = $<HTMLDialogElement>("activity");
+const activityOpen = $<HTMLButtonElement>("activity-open");
+const activityClose = $<HTMLButtonElement>("activity-close");
+const activityState = $<HTMLParagraphElement>("activity-state");
+const activityAge = $<HTMLParagraphElement>("activity-age");
+const activityNews = $<HTMLParagraphElement>("activity-news");
+const activityNeedsYou = $<HTMLButtonElement>("activity-needs-you");
+const activityGroups = $<HTMLElement>("activity-groups");
 
 const said = new Outbox<Attached>();
 const answers = new Answers();
@@ -222,7 +232,7 @@ function showName(name: string): void {
 // the Conversation is live, its line is marked and scrolled to, or the page says why it can't be. The ID stays in the
 // URL until then, so a reload or a login on the way keeps it; used, it leaves the URL.
 let opening = deepLinkOf(location.href);
-/** The line of the Needs you the app opened at, marked. */
+/** The marked line: the one of the Needs you the app opened at, or of the decision last opened from the panel. */
 let marked: string | undefined;
 /**
  * The marked line, kept with its top (the decision) in view while lines still arrive around it, until the owner
@@ -248,6 +258,22 @@ function toMarked(): void {
 function mark(item: HTMLLIElement): void {
 	item.classList.add("marked");
 	item.setAttribute("aria-current", "true");
+}
+
+/** Marks the line `id` in place of the one marked before, scrolls to it and gives it the focus. */
+function goTo(id: string): void {
+	const item = lineOf(id);
+	if (item === null) return;
+	const before = marked === undefined ? null : lineOf(marked);
+	before?.classList.remove("marked");
+	before?.removeAttribute("aria-current");
+	marked = id;
+	pinned = id;
+	mark(item);
+	// Focused by the page, not by Tab.
+	item.tabIndex = -1;
+	item.focus({ preventScroll: true });
+	toMarked();
 }
 
 /** Uses the deep link, if any, once the Conversation can say where its Needs you is. */
@@ -448,6 +474,60 @@ pickerList.addEventListener("keydown", (event) => {
 	buttons[step(at, event.key === "ArrowDown" ? 1 : -1, buttons.length)]?.focus();
 });
 
+/** What the open panel shows; undefined while it is closed. */
+let panel: Panel | undefined;
+/** While the panel is open, its age is worded again, and a view that grew too old is no longer live. */
+let activityTick: ReturnType<typeof setInterval> | undefined;
+
+function drawActivity(state: PhoneState = phone.state): void {
+	if (!activity.open) return;
+	const now = Date.now();
+	const next = panelOf(state, now);
+	activity.dataset.state = next.state;
+	if (activityState.textContent !== next.says) activityState.textContent = next.says;
+	if (activityAge.textContent !== next.age) activityAge.textContent = next.age;
+	const news = panel === undefined ? "" : newsOf(panel, next);
+	if (news !== "") activityNews.textContent = news;
+	panel = next;
+
+	const asked = state.needsYou === undefined ? 0 : pickerEntries(state.needsYou, answers, now).length;
+	const text = `Otto's own questions: ${asked} Needs you`;
+	if (activityNeedsYou.textContent !== text) activityNeedsYou.textContent = text;
+	const hadFocus = document.activeElement === activityNeedsYou;
+	activityNeedsYou.hidden = asked === 0;
+	if (hadFocus && asked === 0) activityClose.focus();
+
+	drawGroups(activityGroups, next, { openLine: openDecision, fallback: activityClose });
+}
+
+/** Back in the Conversation, at Otto's line about a decision. */
+function openDecision(line: string): void {
+	activity.close();
+	goTo(line);
+}
+
+activityOpen.addEventListener("click", () => {
+	if (activity.open) return;
+	// A tap doesn't focus a button everywhere, and closing the panel gives the focus back to what had it.
+	activityOpen.focus();
+	activityNews.textContent = "";
+	activity.showModal();
+	drawActivity();
+	activity.scrollTop = 0;
+	activityClose.focus({ preventScroll: true });
+	activityTick = setInterval(() => drawActivity(), BANNER_TICK_MS);
+});
+activityClose.addEventListener("click", () => activity.close());
+activityNeedsYou.addEventListener("click", () => {
+	activity.close();
+	openPicker();
+});
+// Escape closes it too.
+activity.addEventListener("close", () => {
+	clearInterval(activityTick);
+	panel = undefined;
+});
+
 /** Sends the owner's `choice` for `item`, unless an answer to it is on its way or settled. */
 async function answerNeedsYou(item: OpenNeedsYou, choice: Choice): Promise<void> {
 	if (!answers.begin(item, choice)) return;
@@ -642,6 +722,7 @@ function render(state: PhoneState = phone.state): void {
 	if (inPicker !== undefined) shown.push(inPicker);
 	drawDismissAll(state);
 	settings.draw();
+	drawActivity(state);
 	announce(shown);
 
 	const writing = state.answering && state.answer !== "";

@@ -4,6 +4,7 @@ export { Character } from "./character-contract.ts";
 export { Conversation, OttoHost, type OttoPrincipal } from "./conversation.ts";
 export { ottoExtension } from "./extension.ts";
 export { type FactoryReads, factoryExtension, NO_BRIDGE } from "./factory.ts";
+export { FactoryActivity } from "./factory-activity.ts";
 export { FactoryReach } from "./factory-reach.ts";
 export { createGate, type Gate, type GateOptions } from "./gate.ts";
 export {

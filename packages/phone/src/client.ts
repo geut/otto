@@ -28,6 +28,7 @@ import {
 	type OttoPrincipal,
 	type RunningTool,
 } from "@otto/core/conversation";
+import { type Activity, FactoryActivity } from "@otto/core/factory-activity";
 import { FactoryReach } from "@otto/core/factory-reach";
 import { Push } from "@otto/core/push";
 import type { Session } from "./session.ts";
@@ -67,6 +68,8 @@ export type PhoneState = {
 	 * undefined until Otto said it. Live only while `reach` is `up`.
 	 */
 	readonly factory?: FactoryState;
+	/** Otto's `FactoryActivity`, as Otto last said it; undefined until Otto said it. */
+	readonly activity?: ActivityState;
 	/**
 	 * Otto's push notifications (Otto's `Push`): the VAPID key a browser subscribes with, and whether Otto keeps a
 	 * subscription; undefined until Otto said both. Live only while `reach` is `up`.
@@ -90,6 +93,9 @@ export type PushSubscriptionJson = {
 
 /** Otto's `FactoryReach`: whether the factory can be reached, and when the Snapshot was taken (null: no Snapshot yet). */
 export type FactoryState = { readonly reachable: boolean; readonly snapshotAt: number | null };
+
+/** Otto's Factory activity: `live` while Otto serves it now; else `value` is the last one the phone had, kept. */
+export type ActivityState = { readonly value: Activity; readonly live: boolean };
 
 export type PhoneLinkOptions = {
 	/** Opens the Chord link to Otto's object. */
@@ -170,6 +176,7 @@ export class PhoneLink {
 	#host: Host<OttoPrincipal> | undefined;
 	#conversation: ReturnType<Host<OttoPrincipal>["hold"]> | undefined;
 	#factoryReach: ReturnType<typeof holdFactoryReach> | undefined;
+	#factoryActivity: ReturnType<typeof holdFactoryActivity> | undefined;
 	#push: ReturnType<typeof holdPush> | undefined;
 	#character: ReturnType<typeof holdCharacter> | undefined;
 	/** The open (or opening) link, if any. */
@@ -276,6 +283,22 @@ export class PhoneLink {
 		this.#follow(factory.snapshotAt, (value) => {
 			snapshotAt = value;
 			known();
+		});
+		// And the factory's activity, whose last value is kept across a drop, as not live.
+		const activity = holdFactoryActivity(host);
+		this.#factoryActivity = activity;
+		let activityLive = false;
+		let activityValue: Activity | undefined;
+		const activityKnown = () => {
+			if (activityValue !== undefined) this.#set({ activity: { value: activityValue, live: activityLive } });
+		};
+		this.#follow(activity.state, ({ kind }) => {
+			activityLive = kind === "live";
+			activityKnown();
+		});
+		this.#follow(activity.activity, (value) => {
+			activityValue = value;
+			activityKnown();
 		});
 		// Push too, on the same link.
 		const push = holdPush(host);
@@ -503,6 +526,7 @@ export class PhoneLink {
 		this.#stopped = true;
 		this.#conversation?.release();
 		this.#factoryReach?.release();
+		this.#factoryActivity?.release();
 		this.#push?.release();
 		this.#character?.release();
 		await this.#host?.close(context);
@@ -614,6 +638,7 @@ export class PhoneLink {
 }
 
 const holdFactoryReach = (host: Host<OttoPrincipal>) => host.hold(FactoryReach, {}, context);
+const holdFactoryActivity = (host: Host<OttoPrincipal>) => host.hold(FactoryActivity, {}, context);
 const holdPush = (host: Host<OttoPrincipal>) => host.hold(Push, {}, context);
 const holdCharacter = (host: Host<OttoPrincipal>) => host.hold(Character, {}, context);
 
