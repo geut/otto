@@ -7,6 +7,7 @@
 	"exports": {
 		".": "./src/index.ts",
 		"./age": "./src/age.ts",
+		"./avatar": "./src/avatar.ts",
 		"./character": "./src/character-contract.ts",
 		"./conversation": "./src/conversation.ts",
 		"./factory-activity": "./src/factory-activity.ts",
@@ -19,6 +20,7 @@
 		"./webpush": "./src/webpush.ts"
 	},
 	"scripts": {
+		"avatars": "node scripts/avatar-sheet.ts",
 		"typecheck": "tsc -p ."
 	},
 	"dependencies": {
