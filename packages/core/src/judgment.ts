@@ -33,24 +33,26 @@ export const openQuestion = (kind: JudgmentKind, data: TicketData) =>
 
 type Stopped = Pick<TicketBrief, "status" | "statusReason">;
 
+/** What each kind's words start with, which tell a headline's kind. */
+const HAPPENED: Readonly<Record<JudgmentKind, string>> = {
+	question: "an agent asks a question",
+	limit: "reached a limit",
+	handoff: "is ready for handoff",
+	failure: "failed (status ",
+};
+
+/** The ticket's name and the kind in a headline that {@link headlineFor} made; undefined for any other line. */
+export function headlineParts(line: string): { name: string; kind: JudgmentKind } | undefined {
+	const [, name, rest] = /^\[Ticket (\S+) (.*)$/.exec(line) ?? [];
+	const kind = (Object.keys(HAPPENED) as JudgmentKind[]).find((one) => rest?.startsWith(HAPPENED[one]));
+	return name === undefined || kind === undefined ? undefined : { name, kind };
+}
+
 /** What happened, in words, with the open question or the status reason. */
 export function happened(kind: JudgmentKind, ticket: Stopped, question: string | undefined): string {
 	const text = question ?? ticket.statusReason ?? undefined;
 	const why = text === undefined ? "" : `: ${quoted(clipped(text))}`;
-	switch (kind) {
-		case "question":
-			return `an agent asks a question${why}`;
-		case "limit":
-			return `reached a limit${why}`;
-		case "handoff":
-			return `is ready for handoff${why}`;
-		case "failure":
-			return `failed (status ${ticket.status})${why}`;
-		default: {
-			const _exhaustive: never = kind;
-			return _exhaustive;
-		}
-	}
+	return `${HAPPENED[kind]}${kind === "failure" ? `${ticket.status})` : ""}${why}`;
 }
 
 const happenedIn = ({ kind, data }: Pick<JudgmentEvent, "kind" | "data">) =>

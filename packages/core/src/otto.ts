@@ -34,6 +34,9 @@ import {
 	judgmentFooter,
 	seeJudgment,
 	seeView,
+	ToldLines,
+	type TrackedItem,
+	unrecorded,
 	updateText,
 } from "./awareness.ts";
 import {
@@ -106,7 +109,7 @@ import {
 } from "./digest.ts";
 import { ottoExtension } from "./extension.ts";
 import { type FactoryReads, factoryExtension, NO_BRIDGE } from "./factory.ts";
-import { FACTORY_USAGE, type FactoryCommand, type FactoryLink, factoryCommand, factoryText } from "./factory-view.ts";
+import { FACTORY_USAGE, type FactoryCommand, factoryCommand, factoryText } from "./factory-view.ts";
 import { createGate, type Gate, gateNeedsYouOf } from "./gate.ts";
 import { type GitHubReads, githubExtension, NO_GITHUB } from "./github.ts";
 import { githubWritesExtension } from "./github-writes.ts";
@@ -361,9 +364,8 @@ export class Otto {
 	#digesting: Promise<void> | undefined;
 	/** The UTC day the budget's ledger is on, as this process last read or rebased it; null before the first check. */
 	#budgetDay: string | null = null;
+	/** How the factory can be reached, as the host last said. */
 	readonly #reach = new Reach();
-	/** The same, with what `/factory` says of it. */
-	#factoryLink: FactoryLink = { linked: false };
 	/**
 	 * Calls between arming the host's wake-up and committing what they start (a line, a judgment event, an answer): the
 	 * Harness's own wake-up doesn't show them yet, so nothing may set the host's wake-up back while one is in flight.
@@ -707,10 +709,11 @@ export class Otto {
 			const { initiative } = (await tx.doc(CharacterDoc)) as CharacterValue;
 			const { tracked, changes } = seeView(awareness, view, initiative);
 			keepTracked(awareness, tracked);
+			await this.#findToldLines(tx);
 			if (changes.length === 0) return;
 			const requestId = awarenessRequestId(view.readAt, changes);
 			if ((await tx.submissionByRequest(this.#root.id, requestId)) !== undefined) return;
-			const data: AwarenessEntryData = { text: updateText(changes, initiative) };
+			const data: AwarenessEntryData = { text: updateText(changes, initiative), readAt: view.readAt };
 			await this.#root.admit(tx, { type: "write", requestId, entry: { kind: AWARENESS_ENTRY, data } });
 		}, context);
 	}
@@ -726,7 +729,7 @@ export class Otto {
 	/**
 	 * Say whether the factory can be reached now: a welcomed bridge is linked and it last said it reaches the factory. The
 	 * host says so whenever that changes (a welcome, a report, a close, a replacement, a login's end) and when it starts;
-	 * the `FactoryReach` contract's holders see it. In memory only: nothing is stored, nothing runs.
+	 * the holders of the `FactoryReach` and `FactoryActivity` contracts see it. In memory only: nothing is stored, nothing runs.
 	 *
 	 * `linked`: whether a welcomed bridge is linked at all (by default, when the factory can be reached). `since`: when the
 	 * factory was first reachable without a break (Otto's clock; by default, when this first said so), which a host that
@@ -734,10 +737,42 @@ export class Otto {
 	 */
 	setFactoryReachable(
 		reachable: boolean,
-		{ linked = reachable, since = this.#factoryLink.since ?? Date.now() }: { linked?: boolean; since?: number } = {},
+		{ linked = reachable, since = this.#reach.value.since ?? Date.now() }: { linked?: boolean; since?: number } = {},
 	): void {
-		this.#factoryLink = reachable ? { linked, since } : { linked };
-		this.#reach.set(reachable);
+		this.#reach.set(reachable ? { linked, since } : { linked });
+	}
+
+	/**
+	 * Find in the Conversation what Otto told of the items whose record doesn't say, as those kept before it did: the
+	 * headline `FactoryActivity` serves, and whether Otto told of one it let go. Once for each: what is found, or that
+	 * nothing is, is kept.
+	 */
+	async #findToldLines(tx: Tx): Promise<void> {
+		const awareness = (await tx.doc(Awareness)) as AwarenessValue;
+		const view = ((await tx.doc(Snapshot)) as SnapshotValue).view?.data;
+		const isMissing = ({ reported, toldAs }: TrackedItem) => reported && toldAs === undefined;
+		const lost = view === undefined ? [] : unrecorded(awareness, view);
+		const missing = [...awareness.open, ...(awareness.evicted ?? [])].filter(isMissing);
+		if (missing.length + lost.length === 0) return;
+		const told = new ToldLines([...missing, ...lost], view);
+		let cursor: Cursor | undefined;
+		do {
+			const page = await tx.scanEntries({ conversationId: this.#root.id, order: "descending" }, 100, cursor);
+			for (const entry of page.items) told.read(entry);
+			cursor = page.next;
+		} while (cursor !== undefined && !told.done);
+		const found = told.found();
+		const withLine = (item: TrackedItem): TrackedItem =>
+			isMissing(item) ? { ...item, ...(found.get(item.identity) ?? { toldAs: null }) } : item;
+		const evicted = [
+			...(awareness.evicted ?? []).map(withLine),
+			...lost.map((item) => {
+				const line = found.get(item.identity);
+				return line === undefined ? item : { ...item, reported: true, ...line };
+			}),
+		];
+		awareness.open = awareness.open.map(withLine);
+		if (evicted.length > 0) awareness.evicted = evicted;
 	}
 
 	/** The Needs you texts of the calls the gate sent to the owner in the round of the turn `turn`, which ended its run. */
@@ -794,11 +829,13 @@ export class Otto {
 	 * A Chord host serving Otto's Conversation (`Conversation` in `./conversation.ts`): the host accepts Chord links. Its
 	 * says go to the same root Conversation as `say`, behind a running answer. The same host serves `FactoryReach`
 	 * (`./factory-reach.ts`): whether the factory can be reached (`setFactoryReachable`) and when the Snapshot was taken;
-	 * and `Character` (`./character-contract.ts`): Otto's name, and the owner's settings.
+	 * `FactoryActivity` (`./factory-activity.ts`): the kept Factory view in groups, and what decides whether it is live;
+	 * and `Character` (`./character-contract.ts`): Otto's name and the owner's settings.
 	 */
 	async serveConversation(options: Pick<ServeOptions, "onError">): Promise<Host<OttoPrincipal>> {
 		// The Snapshot document exists from here on (its initial value, with no part yet), so it can be followed.
 		await this.#root.commit(async (tx) => void (await tx.doc(Snapshot)), context);
+		await this.#root.commit((tx) => this.#findToldLines(tx), context);
 		await this.vapidPublicKey();
 		return serveConversation(
 			{
@@ -1414,7 +1451,7 @@ export class Otto {
 		if (command.kind === "malformed") return FACTORY_USAGE;
 		const { open } = (await tx.doc(Awareness)) as AwarenessValue;
 		// On the clock views are stamped with (`refreshView`).
-		return factoryText((await tx.doc(Snapshot)) as SnapshotValue, open, this.#factoryLink, Date.now(), command.page);
+		return factoryText((await tx.doc(Snapshot)) as SnapshotValue, open, this.#reach.value, Date.now(), command.page);
 	}
 
 	/** The reply to a `/budget` line in `tx`, which reads or sets the budget. */
@@ -1730,4 +1767,6 @@ function keepTracked(doc: AwarenessValue, tracked: Readonly<AwarenessValue>): vo
 	if (tracked === doc) return;
 	doc.open = tracked.open;
 	doc.settled = tracked.settled;
+	if (tracked.evicted === undefined) delete doc.evicted;
+	else doc.evicted = tracked.evicted;
 }

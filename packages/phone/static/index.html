@@ -31,6 +31,7 @@
 				<!-- Shown while Character holds changes Otto hasn't saved. -->
 				<span id="settings-unsaved" hidden>not saved</span>
 			</button>
+			<button id="activity-open" type="button" aria-haspopup="dialog" aria-label="Factory activity">Factory</button>
 		</header>
 		<!-- Shown while Otto says the factory can't be reached: how old Otto's Snapshot is. -->
 		<p id="factory" role="status" aria-live="polite" hidden></p>
@@ -174,6 +175,21 @@
 					</div>
 				</form>
 			</div>
+		</dialog>
+		<!-- What Otto last saw of the factory, live or not: it changes nothing there. -->
+		<dialog id="activity" aria-labelledby="activity-title" aria-describedby="activity-state activity-age">
+			<div class="head">
+				<h2 id="activity-title">Factory activity</h2>
+				<button id="activity-close" type="button">Close</button>
+			</div>
+			<p id="activity-state" role="status" aria-live="polite"></p>
+			<!-- Apart from the state: an age that grows isn't announced. -->
+			<p id="activity-age"></p>
+			<!-- Which tickets came, went or moved, for a screen reader. -->
+			<p id="activity-news" class="visually-hidden" role="status" aria-live="polite"></p>
+			<!-- Otto's own questions, which aren't the factory's: it leads to the picker. -->
+			<button id="activity-needs-you" type="button" aria-haspopup="dialog" hidden></button>
+			<div id="activity-groups"></div>
 		</dialog>
 		<!-- An image of the Conversation at its own size: it scrolls when it is larger than the screen. -->
 		<dialog id="viewer" class="viewer" aria-label="Your image, at full size">

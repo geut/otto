@@ -634,6 +634,58 @@ describe("the phone's word from Otto on the factory", () => {
 	});
 });
 
+describe("Factory activity on the phone", () => {
+	const view = (title: string, readAt = Date.now()) => ({
+		readAt,
+		tickets: [
+			{
+				key: "geut-otto-1-0badc0de",
+				title,
+				stage: "work",
+				status: "active",
+				statusReason: null,
+				needsUser: false,
+				progress: { done: 0, total: 1, current: null },
+				updatedAt: "2026-12-18T09:00:00.000Z",
+				waiting: null,
+			},
+		],
+		agents: [],
+	});
+	const title = ({ activity }: PhoneState) => activity?.value.view?.running[0]?.title;
+
+	it("says there is no view yet, then follows Otto's, with no model call", async () => {
+		const calls = { count: 0 };
+		const { otto, phone } = await linked({ calls });
+		await until(() => phone.state.activity?.live === true);
+		expect(phone.state.activity?.value).toEqual({ link: { linked: false }, viewFailed: false, view: null });
+		otto.setFactoryReachable(true);
+		await otto.refreshView(view("One"));
+		await until(() => title(phone.state) === "One");
+		await until(() => phone.state.activity?.value.link.since !== undefined);
+		await otto.refreshView(view("Two", Date.now() + 1));
+		await until(() => title(phone.state) === "Two");
+		expect(calls.count).toBe(0);
+	});
+
+	it("keeps the last one across a drop, as not live, and never shows it as live once linked again", async () => {
+		const { otto, phone, states, unreachable, drop } = await linked();
+		otto.setFactoryReachable(true);
+		await otto.refreshView(view("Before"));
+		await until(() => title(phone.state) === "Before" && phone.state.activity?.live === true);
+		unreachable(true);
+		drop();
+		await until(() => phone.state.reach === "down" && phone.state.activity?.live === false);
+		expect(title(phone.state)).toBe("Before");
+		await otto.refreshView(view("After", Date.now() + 1));
+		const dropped = states.length;
+		unreachable(false);
+		await until(() => phone.state.activity?.live === true && title(phone.state) === "After");
+		const again = states.slice(dropped).filter(({ reach, activity }) => reach === "up" && activity?.live);
+		expect(new Set(again.map(title))).toEqual(new Set(["After"]));
+	});
+});
+
 describe("Otto's name on the phone", () => {
 	it('is "Otto" until the owner names it, then follows a rename live, and again after a redial', async () => {
 		const { otto, phone, drop } = await linked();

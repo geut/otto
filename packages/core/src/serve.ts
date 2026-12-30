@@ -12,7 +12,7 @@ import {
 	ROOT_CONVERSATION_ID,
 	type Conversation as Transcript,
 } from "@earendil-works/pi-durable";
-import { awarenessOf } from "./awareness.ts";
+import { Awareness, type AwarenessValue, awarenessOf, toldKeyOf } from "./awareness.ts";
 import { budgetNoticeOf, ownerCommandOf } from "./budget.ts";
 import { CharacterDoc, type CharacterValue } from "./character.ts";
 import { Character, type CharacterChange, type CharacterOutcome, type CharacterRead } from "./character-contract.ts";
@@ -37,6 +37,9 @@ import {
 	withImageMarker,
 } from "./conversation.ts";
 import { Digest, type DigestValue, digestOf } from "./digest.ts";
+import { FactoryActivity } from "./factory-activity.ts";
+import { activityOf } from "./factory-groups.ts";
+import type { FactoryLink } from "./factory-liveness.ts";
 import { FactoryReach } from "./factory-reach.ts";
 import { imageEntryOf } from "./image.ts";
 import {
@@ -73,7 +76,7 @@ export type ServeOptions = {
 	/** The image a line carries (`Otto.readImage`). */
 	readonly readImage: (line: string) => Promise<ImageRead>;
 	readonly onError: (error: HostError) => void;
-	/** Whether the factory can be reached, as the host last said: the `FactoryReach` contract's `reachable`. */
+	/** How the factory can be reached, as the host last said: for `FactoryReach` and `FactoryActivity`. */
 	readonly reach: Reach;
 	/** Keep a push subscription (`Push.subscribe`); rejects with a `PluginError` for one Otto refuses. */
 	readonly subscribe: (subscription: { endpoint: string; keys: { p256dh: string; auth: string } }) => Promise<void>;
@@ -88,26 +91,26 @@ export type ServeOptions = {
 };
 
 /**
- * Whether the factory can be reached, as the host sets it: in memory, with no timer. The host sets it from what it keeps
+ * How the factory can be reached, as the host sets it: in memory, with no timer. The host sets it from what it keeps
  * with its sockets (a welcomed bridge, and what that bridge last said), so it is set again when the host starts.
  */
 export class Reach {
-	#value = false;
-	readonly #observers = new Set<(value: boolean) => void>();
+	#value: FactoryLink = { linked: false };
+	readonly #observers = new Set<(value: FactoryLink) => void>();
 
-	get value(): boolean {
+	get value(): FactoryLink {
 		return this.#value;
 	}
 
-	set(value: boolean): void {
-		if (value === this.#value) return;
+	set(value: FactoryLink): void {
+		if (value.linked === this.#value.linked && value.since === this.#value.since) return;
 		this.#value = value;
 		for (const observer of this.#observers) observer(value);
 	}
 
 	/** Follow it as a Chord source: the value now, and each change. */
-	observe(observer: { advance(call: WatchCall<boolean>, context: Context): void }, context: Context) {
-		const listener = (value: boolean) =>
+	observe(observer: { advance(call: WatchCall<FactoryLink>, context: Context): void }, context: Context) {
+		const listener = (value: FactoryLink) =>
 			observer.advance({ kind: "value", value, ops: [["r", value]], retired: false }, context);
 		this.#observers.add(listener);
 		return { value: this.#value, detach: () => void this.#observers.delete(listener) };
@@ -299,14 +302,31 @@ type Live = {
 const live = (view: ConversationView) => (view.docs["pi.live"] ?? {}) as Live;
 
 /**
- * The rest of a run after the entry at `index`: whether the run is over, and whether Otto says something in it. A run's
+ * The rest of a run after the entry at `index`: whether the run is over, whether Otto says something in it, and its last words. A run's
  * entries come before the next input, so it is over once there is one, or nothing runs.
  */
-function restOfRun(view: ConversationView, index: number): { over: boolean; spoke: boolean } {
+function restOfRun(view: ConversationView, index: number): { over: boolean; spoke: boolean; last?: EntryRecord } {
 	const after = view.entries.slice(index + 1);
 	const next = after.findIndex(isInputEntry);
 	const rest = next === -1 ? after : after.slice(0, next);
-	return { over: next !== -1 || live(view).run === undefined, spoke: rest.some(isOttoLine) };
+	const last = rest.findLast(isOttoLine);
+	const over = next !== -1 || live(view).run === undefined;
+	return { over, spoke: last !== undefined, ...(last === undefined ? {} : { last }) };
+}
+
+/**
+ * The line each of Otto's posts about the factory shows as, by its key. A judgment event's is at its run's last words, or
+ * at the event itself without any, and there is none until the run is over.
+ */
+function postLines(view: ConversationView): Record<string, string> {
+	const lines: Record<string, string> = {};
+	for (const [i, entry] of view.entries.entries()) {
+		const key = toldKeyOf(entry);
+		if (key === undefined) continue;
+		const { over, last } = isInputEntry(entry) ? restOfRun(view, i) : { over: true, last: undefined };
+		if (over) lines[key] = String((last ?? entry).id);
+	}
+	return lines;
 }
 
 /** The tool calls of the current round that run now: not those still to start, parked (they hold no output) or done. */
@@ -328,6 +348,7 @@ export async function serveConversation(options: ServeOptions, context: Context)
 		await tx.doc(NeedsYou);
 		await tx.doc(Digest);
 		await tx.doc(CharacterDoc);
+		await tx.doc(Awareness);
 	}, context);
 	const facet = defineFacet<OttoPrincipal>((host) => {
 		host.serve(
@@ -424,13 +445,35 @@ export async function serveConversation(options: ServeOptions, context: Context)
 	// a Snapshot commit), so nothing here wakes the host.
 	const reach = defineFacet<OttoPrincipal>((host) => {
 		host.serve(FactoryReach, (_params, _principal, self) => {
-			const reachable = self.follow<boolean>(async (observer, ctx) => options.reach.observe(observer, ctx));
+			const link = self.follow<FactoryLink>(async (observer, ctx) => options.reach.observe(observer, ctx));
 			const snapshot = self.follow<Readonly<SnapshotValue>>((observer, ctx) =>
 				harness.observeDoc(Snapshot, observer, ctx),
 			);
 			return {
-				reachable,
+				reachable: self.derive([link], ([value]) => value.since !== undefined),
 				snapshotAt: self.derive([snapshot], ([value]) => snapshotAt(value)),
+			};
+		});
+	});
+	// The kept Factory view in groups: pushed as the Snapshot or the tracked items commit, or the host's sockets change.
+	const activity = defineFacet<OttoPrincipal>((host) => {
+		host.serve(FactoryActivity, (_params, _principal, self) => {
+			const link = self.follow<FactoryLink>(async (observer, ctx) => options.reach.observe(observer, ctx));
+			const snapshot = self.follow<Readonly<SnapshotValue>>((observer, ctx) =>
+				harness.observeDoc(Snapshot, observer, ctx),
+			);
+			const tracked = self.follow<Readonly<AwarenessValue>>((observer, ctx) =>
+				harness.observeDoc(Awareness, observer as Observer<Readonly<AwarenessValue>>, ctx),
+			);
+			// Twice the Conversation's window: a post in it may be of a run that started before it.
+			const view = self.follow<ConversationView>((observer, ctx) =>
+				harness.observeConversation(ROOT_CONVERSATION_ID, observer, ctx, { min: 2 * WINDOW }),
+			);
+			const lines = self.derive([view], ([value]) => postLines(value));
+			return {
+				activity: self.derive([snapshot, tracked, link, lines], ([value, awareness, reached, posts]) =>
+					activityOf(value, awareness, reached, posts),
+				),
 			};
 		});
 	});
@@ -501,6 +544,7 @@ export async function serveConversation(options: ServeOptions, context: Context)
 		[
 			{ name: "otto.conversation", facet },
 			{ name: "otto.factory_reach", facet: reach },
+			{ name: "otto.factory_activity", facet: activity },
 			{ name: "otto.push", facet: push },
 			{ name: "otto.character", facet: character },
 		],
