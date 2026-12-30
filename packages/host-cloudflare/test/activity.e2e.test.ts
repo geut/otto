@@ -173,124 +173,142 @@ describe("the phone's Factory activity panel", () => {
 
 	it("fits the header beside Settings and the login, a finger's worth each, without making it taller", async () => {
 		await closePanel();
-		const reaches = ["up", "connecting", "down", "logged_out"] as const;
-		for (const width of [320, 360]) {
-			await page.setViewportSize({ width, height: 640 });
-			// Letters wider than CI's fonts too.
-			for (const letterSpacing of ["normal", "0.1em"]) {
-				for (const reach of reaches) {
-					for (const [unsaved, called] of [
-						[false, "Otto"],
-						[true, "Otto"],
-						// Longer names, up to the longest: cut on their one line, they push nothing out.
-						[false, "Bartholomew"],
-						[true, "Bartholomew"],
-						[false, "W".repeat(32)],
-						[true, "W".repeat(32)],
-					] as const) {
-						// Laid out and measured in one go, then put back: the page draws its own state in between.
-						const seen = await page.evaluate(
-							({ letterSpacing, reach, unsaved, called }) => {
-								const $ = (id: string) => document.getElementById(id) as HTMLElement;
-								const header = document.querySelector("header") as HTMLElement;
-								const name = document.querySelector("h1") as HTMLElement;
-								const [status, login, settings, factory] = [
-									$("status"),
-									$("login"),
-									$("settings-open"),
-									$("activity-open"),
-								];
-								const mark = $("settings-unsaved");
-								const before = {
-									name: name.textContent,
-									reach: document.body.dataset.reach,
-									status: status.textContent,
-									hidden: [status, login, mark].map((node) => node.hidden),
-								};
-								name.textContent = called;
-								document.body.dataset.reach = reach;
-								status.hidden = reach === "up";
-								status.textContent = {
-									up: "",
-									connecting: "Linking to Otto…",
-									down: "Otto can't be reached since 10:22 PM. Trying again; the Conversation is as of then.",
-									logged_out: "Your login ended. Log in again to link to Otto; the Conversation is as of then.",
-								}[reach];
-								login.hidden = reach !== "logged_out";
-								mark.hidden = !unsaved;
-								const spaced = [document.body, login, settings, factory];
-								for (const node of spaced) node.style.letterSpacing = letterSpacing;
-
-								const height = () => header.getBoundingClientRect().height;
-								const shown = height();
-								const buttons = [login, settings, factory].filter((node) => !node.hidden);
-								const boxes = buttons.map((node) => node.getBoundingClientRect());
-								const sizes = [settings, factory].map((node) => {
-									const box = node.getBoundingClientRect();
-									const x = box.left + box.width / 2;
-									return {
-										id: node.id,
-										finger: box.width >= 44 && box.height >= 44,
-										spills: node.scrollWidth > node.clientWidth + 1,
-										// Its whole height takes a tap, also where it reaches past the header.
-										hit: [box.top + 0.5, box.bottom - 0.5].every((y) => node.contains(document.elementFromPoint(x, y))),
+		try {
+			const reaches = ["up", "connecting", "down", "logged_out"] as const;
+			for (const width of [320, 360]) {
+				await page.setViewportSize({ width, height: 640 });
+				// The system's font, also with wider letters, and one wider than CI's (DejaVu Sans) on any machine: 0.6em a letter.
+				for (const [font, letterSpacing] of [
+					["", "normal"],
+					["", "0.1em"],
+					['"Liberation Mono", "DejaVu Sans Mono", monospace', "0.05em"],
+				] as const) {
+					for (const reach of reaches) {
+						for (const [unsaved, called] of [
+							[false, "Otto"],
+							[true, "Otto"],
+							// Longer names, up to the longest: cut on their one line, they push nothing out.
+							[false, "Bartholomew"],
+							[true, "Bartholomew"],
+							[false, "W".repeat(32)],
+							[true, "W".repeat(32)],
+						] as const) {
+							// Laid out and measured in one go, then put back: the page draws its own state in between.
+							const seen = await page.evaluate(
+								({ font, letterSpacing, reach, unsaved, called }) => {
+									const $ = (id: string) => document.getElementById(id) as HTMLElement;
+									const header = document.querySelector("header") as HTMLElement;
+									const name = document.querySelector("h1") as HTMLElement;
+									const [status, login, settings, factory] = [
+										$("status"),
+										$("login"),
+										$("settings-open"),
+										$("activity-open"),
+									];
+									const mark = $("settings-unsaved");
+									const before = {
+										name: name.textContent,
+										reach: document.body.dataset.reach,
+										status: status.textContent,
+										hidden: [status, login, mark].map((node) => node.hidden),
 									};
-								});
-								// "not saved" ends above what the page says in the row under it: its last 2px are below its letters.
-								const says = document.createRange();
-								says.selectNodeContents(status);
-								const under = status.hidden || reach === "connecting" ? Infinity : says.getBoundingClientRect().top;
-								const clear = mark.hidden || mark.getBoundingClientRect().bottom <= under + 2;
-								const nameLines = Math.round(
-									name.getBoundingClientRect().height / Number.parseFloat(getComputedStyle(name).lineHeight),
-								);
-								const nameEnds = name.getBoundingClientRect().right;
-								const nameCut = name.scrollWidth > name.clientWidth;
-								// The first word of "Linking to Otto…" shows, with room for the ellipsis after it.
-								if (reach === "connecting") says.setEnd(status.firstChild as Text, "Linking".length);
-								const cue =
-									reach !== "connecting" ||
-									says.getBoundingClientRect().right + 12 <= status.getBoundingClientRect().right;
-								const inside = boxes.every(
-									({ left, right, top }) => left >= nameEnds && right <= innerWidth && top >= 0,
-								);
-								const apart = boxes.every((box, i) => i === 0 || box.left >= (boxes[i - 1]?.right ?? 0) - 0.01);
-								const sideways = header.scrollWidth - header.clientWidth;
-								factory.style.display = "none";
-								const without = height();
-								factory.style.display = "";
+									name.textContent = called;
+									document.body.dataset.reach = reach;
+									status.hidden = reach === "up";
+									status.textContent = {
+										up: "",
+										connecting: "Linking to Otto…",
+										down: "Otto can't be reached since 10:22 PM. Trying again; the Conversation is as of then.",
+										logged_out: "Your login ended. Log in again to link to Otto; the Conversation is as of then.",
+									}[reach];
+									login.hidden = reach !== "logged_out";
+									mark.hidden = !unsaved;
+									const spaced = [document.body, login, settings, factory];
+									document.body.style.fontFamily = font;
+									for (const node of spaced) node.style.letterSpacing = letterSpacing;
 
-								for (const node of spaced) node.style.letterSpacing = "";
-								name.textContent = before.name;
-								document.body.dataset.reach = before.reach;
-								status.textContent = before.status;
-								for (const [i, node] of [status, login, mark].entries()) node.hidden = before.hidden[i] ?? false;
-								return { taller: shown - without, nameLines, nameCut, cue, clear, inside, apart, sideways, sizes };
-							},
-							{ letterSpacing, reach, unsaved, called },
-						);
-						const where = `${width}px, letters ${letterSpacing}, ${reach}${unsaved ? ", not saved" : ""}, ${called}`;
-						const fits = { finger: true, spills: false, hit: true };
-						expect(seen, where).toMatchObject({
-							taller: 0,
-							nameLines: 1,
-							...(called === "Otto" && letterSpacing === "normal" ? { nameCut: false } : {}),
-							cue: true,
-							clear: true,
-							inside: true,
-							apart: true,
-							sideways: 0,
-							sizes: [
-								{ id: "settings-open", ...fits },
-								{ id: "activity-open", ...fits },
-							],
-						});
+									const height = () => header.getBoundingClientRect().height;
+									const shown = height();
+									const buttons = [login, settings, factory].filter((node) => !node.hidden);
+									const boxes = buttons.map((node) => node.getBoundingClientRect());
+									const sizes = [settings, factory].map((node) => {
+										const box = node.getBoundingClientRect();
+										const x = box.left + box.width / 2;
+										return {
+											id: node.id,
+											finger: box.width >= 44 && box.height >= 44,
+											spills: node.scrollWidth > node.clientWidth + 1,
+											// Its whole height takes a tap, also where it reaches past the header.
+											hit: [box.top + 0.5, box.bottom - 0.5].every((y) =>
+												node.contains(document.elementFromPoint(x, y)),
+											),
+										};
+									});
+									// "not saved" ends above what the page says in the row under it: its last 2px are below its letters.
+									const says = document.createRange();
+									says.selectNodeContents(status);
+									const under = status.hidden || reach === "connecting" ? Infinity : says.getBoundingClientRect().top;
+									const clear = mark.hidden || mark.getBoundingClientRect().bottom <= under + 2;
+									const nameLines = Math.round(
+										name.getBoundingClientRect().height / Number.parseFloat(getComputedStyle(name).lineHeight),
+									);
+									const nameEnds = name.getBoundingClientRect().right;
+									const nameCut = name.scrollWidth > name.clientWidth;
+									// The first word of "Linking to Otto…" shows, with room for the ellipsis after it, as wide as the font draws it.
+									if (reach === "connecting") says.setEnd(status.firstChild as Text, "Linking".length);
+									const ellipsis = document.createElement("span");
+									ellipsis.textContent = "…";
+									ellipsis.style.cssText = "position: absolute; font-size: 0.875rem";
+									header.append(ellipsis);
+									const dots = ellipsis.getBoundingClientRect().width;
+									ellipsis.remove();
+									const cue =
+										reach !== "connecting" ||
+										says.getBoundingClientRect().right + dots <= status.getBoundingClientRect().right + 0.1;
+									const inside = boxes.every(
+										({ left, right, top }) => left >= nameEnds && right <= innerWidth && top >= 0,
+									);
+									const apart = boxes.every((box, i) => i === 0 || box.left >= (boxes[i - 1]?.right ?? 0) - 0.01);
+									const sideways = header.scrollWidth - header.clientWidth;
+									factory.style.display = "none";
+									const without = height();
+									factory.style.display = "";
+
+									document.body.style.fontFamily = "";
+									for (const node of spaced) node.style.letterSpacing = "";
+									name.textContent = before.name;
+									document.body.dataset.reach = before.reach;
+									status.textContent = before.status;
+									for (const [i, node] of [status, login, mark].entries()) node.hidden = before.hidden[i] ?? false;
+									return { taller: shown - without, nameLines, nameCut, cue, clear, inside, apart, sideways, sizes };
+								},
+								{ font, letterSpacing, reach, unsaved, called },
+							);
+							const where = `${width}px, ${font === "" ? "" : "wide font, "}letters ${letterSpacing}, ${reach}${unsaved ? ", not saved" : ""}, ${called}`;
+							const fits = { finger: true, spills: false, hit: true };
+							expect(seen, where).toMatchObject({
+								taller: 0,
+								nameLines: 1,
+								...(called === "Otto" && letterSpacing === "normal" ? { nameCut: false } : {}),
+								cue: true,
+								clear: true,
+								inside: true,
+								apart: true,
+								sideways: 0,
+								sizes: [
+									{ id: "settings-open", ...fits },
+									{ id: "activity-open", ...fits },
+								],
+							});
+						}
 					}
 				}
 			}
+		} finally {
+			// The next tests go on from here, also when this one fails.
+			await page.setViewportSize({ width: 360, height: 640 });
+			await openPanel();
 		}
-		await page.setViewportSize({ width: 360, height: 640 });
-		await openPanel();
 	});
 
 	it("lists every Factory decision, then what runs, is queued and is paused, with no model call", async () => {

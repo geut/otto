@@ -159,11 +159,26 @@ body[data-reach="logged_out"] #status {
 	outline-offset: -2px;
 }
 
-/* Beside the buttons there may be no room for all of it: cut short, but its first word stays, whatever Otto's name. */
+/*
+ * Beside the buttons there may be no room for all of it: cut short on its one line, but its first word stays, whatever
+ * Otto's name and the font. It never gets narrower than that word and the ellipsis, as the font draws them.
+ */
 body[data-reach="connecting"] #status {
-	flex: 1 0 4.5rem;
+	flex: 1 0 min-content;
+	display: -webkit-box;
+	-webkit-box-orient: vertical;
+	-webkit-line-clamp: 1;
+	line-clamp: 1;
 	overflow: hidden;
-	text-overflow: ellipsis;
+	overflow-wrap: normal;
+}
+
+/* Only its width counts, not its line: neither seen nor read out. After the text, it would add an ellipsis to one that fits. */
+body[data-reach="connecting"] #status::before {
+	content: "Linking…";
+	display: flow-root;
+	height: 0;
+	visibility: hidden;
 	white-space: nowrap;
 }
 
