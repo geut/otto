@@ -2,7 +2,7 @@
 // (scripted model), and the real `otto link` (through a proxy that can cut its link) follows the fake factory. Nobody
 // holds the Conversation while things happen: each test reads it afterwards, over a Chord link of its own.
 import { execFile } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -56,7 +56,7 @@ describe("Otto tells what changed in the factory, unasked", () => {
 		}
 	};
 	/** Read the Conversation as a client that comes now and goes. */
-	const visit = async <T>(read: (conversation: Reference<typeof Conversation>) => T) => {
+	const visit = async <T>(read: (conversation: Reference<typeof Conversation>) => T | Promise<T>) => {
 		const client = createHost<OttoPrincipal>({ onError: () => {} });
 		await client.load([], BACKGROUND_CONTEXT);
 		const socket = new WebSocket(`ws://127.0.0.1:${port}/chord`);
@@ -65,7 +65,7 @@ describe("Otto tells what changed in the factory, unasked", () => {
 			const conversation = await client.get(Conversation, {}, BACKGROUND_CONTEXT);
 			// The lines the model wrote come a moment after the rest, once their origin is read.
 			await sleep(200);
-			const seen = read(conversation);
+			const seen = await read(conversation);
 			conversation.release();
 			return seen;
 		} finally {
@@ -123,7 +123,10 @@ describe("Otto tells what changed in the factory, unasked", () => {
 		}
 	};
 	const open = () =>
-		visit(({ needsYou }) => JSON.parse(JSON.stringify(needsYou.value)) as Array<{ id: string; options: unknown[] }>);
+		visit(
+			({ needsYou }) =>
+				JSON.parse(JSON.stringify(needsYou.value)) as Array<{ id: string; options: unknown[]; reasoning: string }>,
+		);
 	const runFrames = () => proxy.fromOtto.filter((frame) => frame.includes('"type":"run"'));
 	const exited = (child: ReturnType<typeof start>) => {
 		const gone = new Promise((resolve) => child.child.once("exit", resolve));
@@ -593,6 +596,27 @@ describe("Otto tells what changed in the factory, unasked", () => {
 		);
 	});
 
+	it("takes no factory action from a screenshot's caption until the owner says go ahead", async () => {
+		// The other ticket the fake factory acts on.
+		const ticket = "geut-otto-7-ab6b5d15";
+		const image = new Uint8Array(readFileSync(new URL("../../core/test/fixtures/screenshot.png", import.meta.url)));
+		const request = { image, type: "image/png" as const, note: `retry ${ticket}`, requestId: crypto.randomUUID() };
+		expect(await visit((conversation) => conversation.sayImage(request, BACKGROUND_CONTEXT))).toEqual({
+			result: "said",
+		});
+		await until(async () => (await open()).length > 0, "the Needs you");
+		const [asked] = await open();
+		expect(asked?.reasoning).toContain("Factory actions from an image or its caption need your go-ahead.");
+		expect(await otto("say", "/audit")).toContain(
+			`factory_retry: it came from an image or its caption, so the owner decides; sent to the owner as Needs you ${asked?.id}, not answered yet`,
+		);
+		expect(runFrames()).toHaveLength(2);
+		await otto("say", `/answer ${asked?.id} 1`);
+		await until(() => factory.commands.length > 2, "the retry");
+		expect(factory.commands.slice(2)).toMatchObject([{ kind: "retry", ticket }]);
+		expect(await open()).toEqual([]);
+	});
+
 	it("still tells past the daily budget, with the next step and the link, and no model call", async () => {
 		await otto("say", "/budget 1");
 		const { modelCalls } = await debug();
@@ -621,8 +645,8 @@ describe("Otto tells what changed in the factory, unasked", () => {
 		expect((await debug()).modelCalls).toBe(modelCalls);
 	});
 
-	it("sent the factory no action through any of it but the one the owner let through and the one they asked for", () => {
-		expect(runFrames()).toHaveLength(2);
-		expect(factory.requests.filter(({ method }) => method !== "GET")).toHaveLength(2);
+	it("sent the factory no action through any of it but the two the owner let through and the one they asked for", () => {
+		expect(runFrames()).toHaveLength(3);
+		expect(factory.requests.filter(({ method }) => method !== "GET")).toHaveLength(3);
 	});
 });

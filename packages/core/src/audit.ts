@@ -21,8 +21,11 @@ export type AuditVerdict =
 	| { kind: "agreed" | "disagreed"; reasoning: string; model: string }
 	/** No Second opinion could be had, and why. */
 	| { kind: "unavailable"; reasoning: string; model?: string }
-	/** A factory action in a run nobody asked for: the owner decides, and no Second opinion was asked for. */
-	| { kind: "unprompted" }
+	/**
+	 * A factory action in a run that no line of the owner's asked for, `image` when it answers an image of theirs: the
+	 * owner decides, and no Second opinion was asked for.
+	 */
+	| { kind: "unprompted"; image?: true }
 	/** A hard limit refused it. */
 	| { kind: "refused"; limit: string }
 	/** The owner's go-ahead on the Needs you `needsYou` let it through. */
@@ -231,6 +234,10 @@ const answerText = ({ option, text }: { option?: number; text: string }) =>
 /** What became of a call whose Needs you was dismissed. */
 const DISMISSED = "dismissed by the owner, so it never ran";
 
+/** Why a factory action went to the owner with no Second opinion asked for. */
+export const unpromptedWhy = ({ image }: Extract<AuditVerdict, { kind: "unprompted" }>) =>
+	image ? "it came from an image or its caption" : "nobody asked for it";
+
 /** A verdict in a few words. */
 function verdictText(verdict: AuditVerdict): string {
 	switch (verdict.kind) {
@@ -245,7 +252,7 @@ function verdictText(verdict: AuditVerdict): string {
 		case "unavailable":
 			return "no Second opinion";
 		case "unprompted":
-			return "nobody asked for it, so the owner decides";
+			return `${unpromptedWhy(verdict)}, so the owner decides`;
 		case "refused":
 			return "refused by a hard limit";
 		case "owner_approved":

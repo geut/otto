@@ -1270,8 +1270,8 @@ export class Otto {
 
 	/**
 	 * Answer an owner command (`/audit`, `/budget`, `/character`, `/digest`, `/factory`, `/memory`, `/needs`, `/answer`,
-	 * `/dismiss`, or a plain reply to a Needs you, see `#plainReply`) without the model: it goes in the Conversation
-	 * as one entry (an owner line and Otto's), in the commit that reads or changes what it is about. A `requestId` seen before finds the line and reply stored then instead, or undefined when the model got that line, and
+	 * `/dismiss`, or a plain reply to a Needs you, see `#plainReply`) without the model: the line and Otto's reply go in the
+	 * Conversation as one entry (an owner line and Otto's), in the commit that reads or changes what it is about. A `requestId` seen before finds the line and reply stored then instead, or undefined when the model got that line, and
 	 * nothing is done here. Only an answer or a dismissal starts anything: the waiter of each Needs you it closes is woken
 	 * after the reply is stored, with the host's wake-up armed first, to resume the work or, dismissed, only to end.
 	 * With `unlessDismissed`, an answer the write finds its Needs you dismissed for stores nothing: only its outcome is

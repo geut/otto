@@ -282,20 +282,65 @@ describe("a factory action", () => {
 		},
 	);
 
-	it("asks for a go-ahead before retrying from a screenshot caption", async () => {
-		const { otto, opinions, runs } = await openOtto({
+	/** Otto with a retry it makes of a caption or a judgment event, and one of the owner's own line (`call`). */
+	const openWithImages = async () => {
+		const open = await openOtto({
 			images: await createNodePiImages({ worker: false }),
-			models: { toolCalls: [{ line: /retry from screenshot/, tool: "factory_retry", args: retry }] },
+			models: {
+				toolCalls: [
+					{ line: /^(A judgment event|retry from screenshot)/, tool: "factory_retry", args: retry },
+					...TOOLS,
+				],
+			},
 		});
 		const image = new Uint8Array(readFileSync(new URL("fixtures/screenshot.png", import.meta.url)));
-		expect(
-			await otto.sayImage({ image, type: "image/png", note: "retry from screenshot", requestId: "retry-image" }),
-		).toEqual({ result: "said" });
+		const sayCaption = () =>
+			open.otto.sayImage({ image, type: "image/png", note: "retry from screenshot", requestId: "retry-image" });
+		return { ...open, sayCaption };
+	};
+
+	it("from a screenshot's caption waits for the owner and says why, and their separate text gets a Second opinion", async () => {
+		const { otto, opinions, requests, runs, audit, answer, call, say, sayCaption } = await openWithImages();
+		expect(await sayCaption()).toEqual({ result: "said" });
 		await vi.waitFor(async () => expect(await otto.needsYou()).toHaveLength(1), { timeout: 5_000 });
 		expect((await otto.needsYou())[0]?.reasoning).toContain("from an image or its caption need your go-ahead");
 		expect(opinions).toEqual([]);
 		expect(runs).toEqual([]);
+		// The caption is the owner's: neither the log nor the model is told that nobody asked.
+		const [record] = await audit();
+		expect(await say(`/audit ${record?.id}`)).toContain(
+			"Verdict: it came from an image or its caption, so the owner decides",
+		);
+		await answer("2");
+		const told = JSON.stringify(requests.at(-1)?.messages);
+		expect(told).toContain("factory_retry didn't run: it came from an image or its caption, so the owner decides");
+		expect(told).not.toContain("nobody asked for it");
+
+		const asked = call("factory_retry", retry);
+		await vi.waitFor(() => expect(runs).toHaveLength(1), { timeout: 5_000 });
+		await otto.deliverRun(runs[0]?.requestId ?? "", ACCEPTED);
+		await asked;
+		expect(opinions).toHaveLength(1);
+		expect((await audit())[0]).toMatchObject({ verdict: { kind: "agreed" }, outcome: { kind: "ran" } });
 	});
+
+	it.each(["a screenshot's caption", "a judgment event"])(
+		"from %s stays dismissed for good, also when the owner's own line asks for it",
+		async (from) => {
+			const { otto, opinions, runs, audit, call, say, sayCaption } = await openWithImages();
+			await (from === "a judgment event" ? otto.judge(judged) : sayCaption());
+			await vi.waitFor(async () => expect(await otto.needsYou()).toHaveLength(1), { timeout: 5_000 });
+			const id = (await otto.needsYou())[0]?.id;
+			await say(`/dismiss ${id}`);
+			expect(await call("factory_retry", retry)).toContain(
+				`Needs you ${id}, about this same call, was dismissed by the owner`,
+			);
+			expect((await audit())[0]?.verdict).toEqual({ kind: "already_asked", needsYou: id, dismissed: true });
+			expect(await otto.needsYou()).toEqual([]);
+			expect(opinions).toEqual([]);
+			expect(runs).toEqual([]);
+		},
+	);
 
 	it.each([
 		{ said: "go ahead", option: "1", ran: 1 },

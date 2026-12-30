@@ -1,10 +1,12 @@
 // The gate every write tool of Otto's goes through (see the ticket's adr.md, #12). In order: the hard limits
 // (`hard-limits.ts`), which nothing overrides; the owner's go-ahead on this exact call, which lets it through once; and a
 // Second opinion, on a model other than Otto's. When it agrees, the tool runs. When it disagrees, or can't be had, the
-// tool doesn't run and the call goes to the owner as a Needs you with both views. Factory actions in judgment or image
-// runs require the owner's go-ahead, without a Second opinion. Each call leaves an audit record (`audit.ts`). A prior
-// answer to an unprompted call may be reconsidered on an owner's new text request; a dismissal still stands. A tool
-// is gated by being registered through the gate: `tools: [gate(writeTool)]`.
+// tool doesn't run and the call goes to the owner as a Needs you with both views. A factory action in a run
+// that no line of the owner's asked for (a judgment event's, or an image's) goes to the owner whatever a Second opinion
+// would say, so none is asked for. Each call leaves an audit record (`audit.ts`). A call the owner was already asked about
+// isn't judged or asked about again: it waits on its Needs you, and then goes by their answer, or by their dismissing it,
+// which never lets it through. Only an answer to a call that no line of theirs had asked for gives way, once one does;
+// a dismissal never does. A tool is gated by being registered through the gate: `tools: [gate(writeTool)]`.
 import type { Context } from "@earendil-works/chord/context";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
@@ -37,6 +39,7 @@ import {
 	auditRecord,
 	cut,
 	noteOnAsked,
+	unpromptedWhy,
 	updateRecord,
 } from "./audit.ts";
 import { runInput } from "./digest.ts";
@@ -103,8 +106,9 @@ type Args<P extends object, D extends JsonValue, C extends JsonValue> = Paramete
 >[0];
 
 /**
- * The calls sent to the owner: a digest of each, its Needs you, whether its go-ahead was used, and whether it needed
- * owner approval without Second opinion. `last` is the tool task of the newest call that ended its run to wait on the owner.
+ * The calls sent to the owner: a digest of each, its Needs you, whether its go-ahead was used, and whether no line of
+ * theirs had asked for it. They are kept, as an answer or a dismissal stands for its call from then on. `last` is the
+ * tool task of the newest call that ended its run to wait on the owner.
  */
 type AskedValue = {
 	calls: Array<{ call: string; needsYou: string; used?: boolean; unprompted?: boolean }>;
@@ -121,7 +125,7 @@ const Asked = defineDoc<AskedValue>({
 /** The tools that change the factory: what the bridge may run, but for a laptop command. */
 const FACTORY_ACTIONS: ReadonlySet<string> = new Set(RUN_ACTIONS.filter((action) => action !== "command"));
 
-/** Whose run is under way: one that answers the owner's line, one their answer to a Needs you resumed, or neither. */
+/** What the run under way answers: the owner's line, an image of theirs, their answer to a Needs you, or none of these. */
 const runOf = async (tx: Tx, conversation: ConversationId): Promise<"line" | "image" | "resumed" | "unprompted"> => {
 	const kind = (await runInput(tx, conversation))?.kind;
 	if (kind === "pi.user") return "line";
@@ -180,8 +184,9 @@ type Known =
 	| { kind: "dismissed"; needsYou: string; dismissed: true };
 
 /**
- * What the owner was already asked about this call. A go-ahead is consumed unless `use` is false. An owner's text
- * request may reconsider an answer to an unprompted call, but not a dismissal.
+ * What the owner was already asked about `call`. A go-ahead is used up by it, unless `use` is false. With `ownersLine`,
+ * the call is asked for in a line of theirs: what they once answered to a call that none had asked for doesn't stand
+ * against it, but a dismissal does.
  */
 async function askedAbout(tx: Tx, call: string, ownersLine: boolean, use = true): Promise<Known | undefined> {
 	const asked = await tx.doc(Asked);
@@ -302,7 +307,7 @@ function sentToOwner(tool: string, verdict: AuditVerdict, audit: string, needsYo
 		verdict.kind === "disagreed"
 			? "the Second opinion disagreed"
 			: verdict.kind === "unprompted"
-				? "nobody asked for it"
+				? unpromptedWhy(verdict)
 				: "no Second opinion could be had";
 	return notRun(
 		`${tool} didn't run: ${why}, so the owner decides. It was sent to them as Needs you ${needsYou}. ` +
@@ -509,7 +514,7 @@ export function createGate({ secondOpinion, project, factory, runs, mayAsk, scru
 
 		const unprompted = (run === "unprompted" || run === "image") && FACTORY_ACTIONS.has(tool.name);
 		const { verdict: said, usage }: Awaited<ReturnType<typeof ask>> = unprompted
-			? { verdict: { kind: "unprompted" } }
+			? { verdict: { kind: "unprompted", ...(run === "image" ? { image: true } : {}) } }
 			: await ask(tool, args, why, api, context);
 		// Its reasoning, or a provider's error, is as much the model's text as a call is.
 		const verdict = mapStrings(said, scrub) as AuditVerdict;
@@ -521,7 +526,7 @@ export function createGate({ secondOpinion, project, factory, runs, mayAsk, scru
 				: verdict.kind === "unavailable"
 					? `No Second opinion: ${verdict.reasoning}`
 					: verdict.kind === "unprompted"
-						? run === "image"
+						? verdict.image
 							? "Factory actions from an image or its caption need your go-ahead. No Second opinion was asked for."
 							: "You didn't ask for this: Otto came to it on its own, so you decide. No Second opinion was asked for."
 						: undefined;
