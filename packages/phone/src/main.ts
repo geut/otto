@@ -17,6 +17,7 @@ import { isIos, type NotificationState, notificationState, notificationText } fr
 import { DismissAll, pickerEntries, pickerText, type Suggestion, step, suggestionsFor } from "./picker.ts";
 import { Pictures } from "./pictures.ts";
 import { checkSession, START_URL } from "./session.ts";
+import { SettingsScreen } from "./settings.ts";
 import { bodyParts, type LineView, lineView, Outbox, type Said, toolViews, visible } from "./view.ts";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -640,6 +641,7 @@ function render(state: PhoneState = phone.state): void {
 	const inPicker = drawPicker(state);
 	if (inPicker !== undefined) shown.push(inPicker);
 	drawDismissAll(state);
+	settings.draw();
 	announce(shown);
 
 	const writing = state.answering && state.answer !== "";
@@ -878,6 +880,15 @@ const pictures = new Pictures(
 		else if (follow) toEnd();
 	},
 );
+
+const settings = new SettingsScreen({
+	state: () => phone.state,
+	read: () => phone.characterSettings(),
+	update: (change) => phone.updateCharacter(change),
+	announce: (text) => {
+		answered.textContent = text;
+	},
+});
 
 /** The image attached in the composer. The Conversation stays at its end as the composer grows and shrinks around it. */
 const attachment = new Attachment(form, (apply) => {

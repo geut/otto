@@ -70,6 +70,8 @@ Say how Otto talks and how readily it acts unasked with `/character`:
 
 Each Dial is read in five bands: 0–19, 20–39, 40–59, 60–79 and 80–100. Each band gives Otto one fixed instruction, so 81 and 99 are the same. All three start at 50, which is how Otto is without any setting. Low honesty makes Otto gentler, never untruthful. Initiative also decides what Otto does about a [judgment event](GLOSSARY.md): in the lowest band it only reports it, in the middle it suggests what you could do, and in the two highest it may take steps on its own outside the factory. It only recommends factory actions nobody asked for: a reply, a retry or a start in such a run always waits for your go-ahead. Its writes still get the [Second opinion and hard limits](#second-opinion-and-hard-limits), whatever the Dial says.
 
+The phone app has the same settings in a form: "Settings" in its header, then "Character". It explains each Dial's value as you move it, says "Saved" only once Otto confirmed it, and adds no line to the Conversation. A value Otto refuses shows its reason under the field. When Otto can't be reached or the link drops, your changes stay there, to try again or discard.
+
 A change counts from Otto's next request to the model. Otto answers `/character` itself, without the model, past the daily budget too, in `otto say`, the TUI and the phone. Anything it can't read answers how to use it and changes nothing.
 
 ### On the phone

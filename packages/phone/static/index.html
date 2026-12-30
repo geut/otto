@@ -25,6 +25,12 @@
 			<p id="status" role="status" aria-live="polite">Linking to Otto…</p>
 			<!-- Shown once the owner's Access login ended: a tap takes the app through Access again, and back. -->
 			<button id="login" type="button" hidden>Log in again</button>
+			<button id="settings-open" type="button" aria-haspopup="dialog">
+				<svg id="settings-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M4 7h9m5 0h2M4 17h2m5 0h9" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" /><circle cx="15.5" cy="7" r="2.5" fill="none" stroke="currentColor" stroke-width="2" /><circle cx="8.5" cy="17" r="2.5" fill="none" stroke="currentColor" stroke-width="2" /></svg>
+				<span class="label">Settings</span>
+				<!-- Shown while Character holds changes Otto hasn't saved. -->
+				<span id="settings-unsaved" hidden>not saved</span>
+			</button>
 		</header>
 		<!-- Shown while Otto says the factory can't be reached: how old Otto's Snapshot is. -->
 		<p id="factory" role="status" aria-live="polite" hidden></p>
@@ -99,6 +105,75 @@
 			</div>
 			<!-- What came meanwhile of one left before: a screen reader doesn't reach `picker-answered` while this is open. -->
 			<p id="dismiss-all-answered" class="visually-hidden" role="status" aria-live="polite"></p>
+		</dialog>
+		<!-- What can be set, then the form of the one picked. -->
+		<dialog id="settings" aria-labelledby="settings-title">
+			<div class="head">
+				<button id="settings-back" type="button" aria-label="Back to Settings" hidden>Back</button>
+				<h2 id="settings-title" tabindex="-1">Settings</h2>
+				<button id="settings-close" type="button">Close</button>
+			</div>
+			<div id="settings-list">
+				<button id="settings-character" type="button">
+					<span class="setting">Character</span>
+					<span class="hint">Otto's name, description, humor, honesty and initiative</span>
+				</button>
+				<p id="settings-status" role="status" aria-live="polite"></p>
+			</div>
+			<div id="character" hidden>
+				<p id="character-reading" role="status" aria-live="polite"></p>
+				<button id="character-read-again" type="button" hidden>Try again</button>
+				<!-- Otto checks what is saved, and its reasons show under the fields. -->
+				<form id="character-form" autocomplete="off" novalidate hidden>
+					<div class="field">
+						<label for="character-name">Name</label>
+						<input id="character-name" type="text" aria-describedby="character-name-problem character-name-hint" />
+						<p id="character-name-problem" class="problem" hidden></p>
+						<p id="character-name-hint" class="hint">At most 32 characters.</p>
+					</div>
+					<div class="field">
+						<label for="character-description">Description</label>
+						<textarea id="character-description" rows="3" aria-describedby="character-description-problem character-description-hint"></textarea>
+						<p id="character-description-problem" class="problem" hidden></p>
+						<p id="character-description-hint" class="hint">In your words, at most 500 characters. Empty for none.</p>
+					</div>
+					<div class="field">
+						<div class="named">
+							<label for="character-humor">Humor</label>
+							<span id="character-humor-value" class="value" aria-hidden="true"></span>
+						</div>
+						<input id="character-humor" type="range" min="0" max="100" step="1" aria-describedby="character-humor-problem" />
+						<p id="character-humor-band" class="hint"></p>
+						<p id="character-humor-problem" class="problem" hidden></p>
+					</div>
+					<div class="field">
+						<div class="named">
+							<label for="character-honesty">Honesty</label>
+							<span id="character-honesty-value" class="value" aria-hidden="true"></span>
+						</div>
+						<input id="character-honesty" type="range" min="0" max="100" step="1" aria-describedby="character-honesty-problem" />
+						<p id="character-honesty-band" class="hint"></p>
+						<p id="character-honesty-problem" class="problem" hidden></p>
+					</div>
+					<div class="field">
+						<div class="named">
+							<label for="character-initiative">Initiative</label>
+							<span id="character-initiative-value" class="value" aria-hidden="true"></span>
+						</div>
+						<input id="character-initiative" type="range" min="0" max="100" step="1" aria-describedby="character-initiative-problem character-initiative-note" />
+						<p id="character-initiative-band" class="hint"></p>
+						<p id="character-initiative-note" class="hint">Initiative changes what Otto does unprompted. It does not bypass approvals: Otto's writes are checked, and wait for you when they must, at any value.</p>
+						<p id="character-initiative-problem" class="problem" hidden></p>
+					</div>
+					<div id="character-foot">
+						<p id="character-status" role="status" aria-live="polite"></p>
+						<div class="buttons">
+							<button id="character-save" type="submit">Save</button>
+							<button id="character-discard" type="button" hidden>Discard changes</button>
+						</div>
+					</div>
+				</form>
+			</div>
 		</dialog>
 		<!-- An image of the Conversation at its own size: it scrolls when it is larger than the screen. -->
 		<dialog id="viewer" class="viewer" aria-label="Your image, at full size">

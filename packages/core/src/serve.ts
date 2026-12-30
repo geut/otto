@@ -15,7 +15,7 @@ import {
 import { awarenessOf } from "./awareness.ts";
 import { budgetNoticeOf, ownerCommandOf } from "./budget.ts";
 import { CharacterDoc, type CharacterValue } from "./character.ts";
-import { Character } from "./character-contract.ts";
+import { Character, type CharacterChange, type CharacterOutcome, type CharacterRead } from "./character-contract.ts";
 import {
 	type AnswerOutcome,
 	type AnswerRequest,
@@ -81,6 +81,10 @@ export type ServeOptions = {
 	readonly keepsPush: (endpoint: string) => Promise<boolean>;
 	/** Push the confirmation to every kept subscription (`Push.test`). */
 	readonly testPush: () => Promise<void>;
+	/** The owner's Character settings (`Otto.characterSettings`). */
+	readonly characterSettings: () => Promise<CharacterRead>;
+	/** Change the settings named, or none when one is refused (`Otto.updateCharacter`). */
+	readonly updateCharacter: (change: CharacterChange) => Promise<CharacterOutcome>;
 };
 
 /**
@@ -461,14 +465,32 @@ export async function serveConversation(options: ServeOptions, context: Context)
 			};
 		});
 	});
-	// Otto's name, followed as the owner's `/character name` commits.
+	// Otto's name, followed as each change of it commits, and the owner's Character settings.
 	const character = defineFacet<OttoPrincipal>((host) => {
-		host.serve(Character, (_params, _principal, self) => {
-			const doc = self.follow<Readonly<CharacterValue>>((observer, ctx) =>
-				harness.observeDoc(CharacterDoc, observer as Observer<Readonly<CharacterValue>>, ctx),
-			);
-			return { name: self.derive([doc], ([value]) => value.name) };
-		});
+		host.serve(
+			Character,
+			(_params, principal, self) => {
+				// The bridge's token needs the name alone: the rest is the owner's own login's to read and change.
+				const ownerOnly = () => {
+					if (principal.kind !== "owner") throw forbidden("Only the owner's login may read or change Otto's Character");
+				};
+				const doc = self.follow<Readonly<CharacterValue>>((observer, ctx) =>
+					harness.observeDoc(CharacterDoc, observer as Observer<Readonly<CharacterValue>>, ctx),
+				);
+				return {
+					name: self.derive([doc], ([value]) => value.name),
+					settings: async () => {
+						ownerOnly();
+						return options.characterSettings();
+					},
+					update: async (change) => {
+						ownerOnly();
+						return options.updateCharacter(change);
+					},
+				};
+			},
+			{ accepts: { 1: {} } },
+		);
 	});
 	const host = createHost<OttoPrincipal>({
 		address: OttoHost(),

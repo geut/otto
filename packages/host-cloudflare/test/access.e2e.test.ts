@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { createHost, webSocketLink } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { Character } from "@otto/core/character";
 import { Conversation, type OttoPrincipal } from "@otto/core/conversation";
 import { Push } from "@otto/core/push";
 import { testSubscriber } from "@otto/core/testing";
@@ -694,6 +695,68 @@ describe("Otto behind Cloudflare Access", () => {
 		} finally {
 			for (const { client, push } of [bridge, owner]) {
 				push.release();
+				await client.close(BACKGROUND_CONTEXT);
+			}
+		}
+	});
+
+	it("lets only the owner's login, not the bridge's token, read and change the Character settings", async () => {
+		const hold = async (headers: Record<string, string>) => {
+			const client = createHost<OttoPrincipal>({ onError: () => {} });
+			await client.load([], BACKGROUND_CONTEXT);
+			const socket = new WebSocket(`ws://127.0.0.1:${port}/chord`, { headers } as unknown as string[]);
+			client.connect(webSocketLink(socket as never), { principal: { kind: "otto" } }, BACKGROUND_CONTEXT);
+			return {
+				client,
+				character: await client.get(Character, {}, BACKGROUND_CONTEXT),
+				conversation: await client.get(Conversation, {}, BACKGROUND_CONTEXT),
+			};
+		};
+		const bridge = await hold({ "Cf-Access-Jwt-Assertion": await access.mint(bridgeLogin) });
+		const owner = await hold({
+			"Cf-Access-Jwt-Assertion": await access.mint({ email: ownerEmail, type: "app", sub: "owner" }),
+			Origin: `http://127.0.0.1:${port}`,
+		});
+		const settings = async () => (await owner.character.settings({}, BACKGROUND_CONTEXT)).settings;
+		const defaults = { name: "Otto", description: "", humor: 50, honesty: 50, initiative: 50 };
+		try {
+			await expect(bridge.character.settings({}, BACKGROUND_CONTEXT)).rejects.toMatchObject({ code: "forbidden" });
+			await expect(bridge.character.update({ name: "Eve" }, BACKGROUND_CONTEXT)).rejects.toMatchObject({
+				code: "forbidden",
+			});
+			expect(await settings()).toEqual(defaults);
+
+			const { modelCalls } = await debug();
+			const lines = owner.conversation.entries.value;
+			expect(await owner.character.update({ name: "Eve", humor: 101 }, BACKGROUND_CONTEXT)).toEqual({
+				result: "invalid",
+				problems: [{ field: "humor", problem: "A Dial is a whole number from 0 to 100." }],
+			});
+			expect(await settings()).toEqual(defaults);
+			const changed = { ...defaults, name: "Ada", humor: 90 };
+			expect(await owner.character.update({ name: "Ada", humor: 90 }, BACKGROUND_CONTEXT)).toEqual({
+				result: "saved",
+				settings: changed,
+			});
+			// The bridge's link holds the name, and follows it.
+			await eventually(() => owner.character.name.value === "Ada" && bridge.character.name.value === "Ada");
+			expect((await debug()).modelCalls).toBe(modelCalls);
+			expect(owner.conversation.entries.value).toEqual(lines);
+
+			await owner.conversation.say({ text: "/character", waitForAnswer: true }, BACKGROUND_CONTEXT);
+			await eventually(() =>
+				owner.conversation.entries.value.some(({ text }) =>
+					text.startsWith("Name: Ada\nDescription: none\nHumor: 90 (band 80–100)\n"),
+				),
+			);
+			// `/character` changes the same settings.
+			await owner.conversation.say({ text: "/character honesty 10", waitForAnswer: true }, BACKGROUND_CONTEXT);
+			expect(await settings()).toEqual({ ...changed, honesty: 10 });
+		} finally {
+			await owner.character.update(defaults, BACKGROUND_CONTEXT);
+			for (const { client, character, conversation } of [bridge, owner]) {
+				character.release();
+				conversation.release();
 				await client.close(BACKGROUND_CONTEXT);
 			}
 		}

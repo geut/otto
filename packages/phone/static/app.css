@@ -702,6 +702,7 @@ ol {
 
 #answer-one,
 #picker button,
+#settings button,
 #dismiss-all-dialog button {
 	font: inherit;
 	font-size: 0.9375rem;
@@ -734,12 +735,14 @@ body[data-short] #answer-one .what {
 
 #answer-one[hidden],
 #picker [hidden],
+#settings [hidden],
 #dismiss-all-dialog [hidden] {
 	display: none;
 }
 
-/* The picker, and its "Dismiss all" confirmation over it, within what is visible above an open on-screen keyboard. */
+/* The picker, its "Dismiss all" confirmation over it, and Settings, within what is visible above an open on-screen keyboard. */
 #picker,
+#settings,
 #dismiss-all-dialog {
 	position: fixed;
 	top: calc(var(--visible-top) + env(safe-area-inset-top) + 0.5rem);
@@ -759,11 +762,13 @@ body[data-short] #answer-one .what {
 }
 
 #picker::backdrop,
+#settings::backdrop,
 #dismiss-all-dialog::backdrop {
 	background: rgb(0 0 0 / 50%);
 }
 
-#picker .head {
+#picker .head,
+#settings .head {
 	display: flex;
 	align-items: center;
 	justify-content: space-between;
@@ -771,6 +776,7 @@ body[data-short] #answer-one .what {
 }
 
 #picker h2,
+#settings h2,
 #dismiss-all-dialog h2 {
 	margin: 0;
 	font-size: 1.125rem;
@@ -1035,6 +1041,220 @@ body[data-short] #answer-count {
 /* Above "Answer", which stays on the text's row. */
 body[data-short] #attachment {
 	order: -1;
+}
+
+/*
+ * A finger's worth, over the header's own padding and a little past its end: the header stays as low as Otto's name
+ * beside it, and the Conversation keeps its height.
+ */
+#settings-open {
+	position: relative;
+	flex: none;
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	justify-content: center;
+	align-self: center;
+	min-width: 2.75rem;
+	min-height: 2.75rem;
+	margin: -0.5rem -0.5rem -0.625rem auto;
+	padding: 0 0.5rem;
+	font: inherit;
+	font-size: 0.875rem;
+	line-height: 1.2;
+	border: 0;
+	border-radius: 0.5rem;
+	background: transparent;
+	color: var(--accent);
+}
+
+#settings-icon,
+#settings-unsaved[hidden] {
+	display: none;
+}
+
+#settings-unsaved {
+	color: var(--label);
+	font-size: 0.75rem;
+}
+
+#settings-open:focus-visible,
+#settings :is(button, input, textarea):focus-visible {
+	outline: 2px solid var(--accent);
+	outline-offset: 2px;
+}
+
+#login:not([hidden]) + #settings-open {
+	margin-left: 0;
+}
+
+/* Beside "Log in again", an icon: what the page says of the login needs the room. */
+#login:not([hidden]) + #settings-open svg {
+	display: block;
+}
+
+#login:not([hidden]) + #settings-open .label {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	overflow: hidden;
+	clip-path: inset(50%);
+	white-space: nowrap;
+}
+
+/* The title takes what the buttons leave, and the focus when the dialog's page changes: it isn't a control. */
+#settings h2 {
+	flex: 1;
+	min-width: 0;
+}
+
+#settings h2:focus {
+	outline: none;
+}
+
+#settings #settings-character {
+	display: block;
+	width: 100%;
+	margin-top: 0.75rem;
+	padding: 0.5rem 0.75rem;
+	border-radius: 0.75rem;
+	text-align: left;
+}
+
+#settings-character span {
+	display: block;
+}
+
+#settings-character .setting,
+#settings label {
+	font-weight: 600;
+}
+
+#settings .hint {
+	margin: 0;
+	color: var(--muted);
+	font-size: 0.875rem;
+}
+
+#settings #character-initiative-note {
+	margin-top: 0.5rem;
+}
+
+#settings .problem {
+	margin: 0;
+	color: var(--error);
+	font-size: 0.875rem;
+	overflow-wrap: anywhere;
+}
+
+#character-reading,
+#settings-status,
+#character-status {
+	margin: 0;
+	overflow-wrap: anywhere;
+}
+
+#character-reading:not(:empty),
+#settings-status:not(:empty) {
+	margin: 0.75rem 0;
+}
+
+#character-status {
+	font-size: 0.875rem;
+}
+
+/* Empty, it takes no room, but stays there for a screen reader to hear what comes. */
+#character-status:not(:empty) {
+	margin-bottom: 0.5rem;
+}
+
+#settings .field {
+	margin-top: 0.75rem;
+}
+
+#settings .named {
+	display: flex;
+	justify-content: space-between;
+	gap: 0.75rem;
+}
+
+#settings .value {
+	font-variant-numeric: tabular-nums;
+}
+
+#settings :is(input, textarea) {
+	display: block;
+	width: 100%;
+	min-height: 2.75rem;
+	margin: 0;
+	/* 16px or more, so iOS doesn't zoom the page when it takes focus. */
+	font: inherit;
+	font-size: 1rem;
+	color: var(--fg);
+	accent-color: var(--accent);
+}
+
+#settings :is(input[type="text"], textarea) {
+	margin: 0.25rem 0;
+	padding: 0.5rem 0.75rem;
+	border-radius: 0.75rem;
+	border: 1px solid color-mix(in srgb, var(--muted) 60%, transparent);
+	background: var(--bg);
+}
+
+#settings textarea {
+	resize: vertical;
+}
+
+#settings [aria-invalid="true"] {
+	border-color: var(--error);
+}
+
+/* "Save", and what came of it, stay in view as the fields scroll under them. */
+#settings {
+	padding-bottom: 0;
+	scroll-padding-bottom: 7rem;
+}
+
+#settings-list,
+#character-foot {
+	padding-bottom: 0.75rem;
+}
+
+#character-foot {
+	position: sticky;
+	bottom: 0;
+	margin-top: 0.75rem;
+	padding-top: 0.75rem;
+	border-top: 1px solid color-mix(in srgb, var(--muted) 30%, transparent);
+	background: var(--otto);
+}
+
+/* With little of the screen visible, above an open keyboard, the fields need that room. */
+body[data-short] #settings {
+	scroll-padding-bottom: 0;
+}
+
+body[data-short] #character-foot {
+	position: static;
+}
+
+#character-status.error {
+	color: var(--error);
+}
+
+#settings .buttons {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.5rem;
+}
+
+#settings #character-discard {
+	border-color: var(--muted);
+}
+
+#character-save[aria-disabled="true"] {
+	opacity: 0.5;
 }
 
 .visually-hidden {

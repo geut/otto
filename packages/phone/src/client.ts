@@ -6,7 +6,13 @@
 import { createHost, type Host, isChordError, type Link } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import type { NativeWatchable, Watchable } from "@earendil-works/chord/watch";
-import { Character, DEFAULT_NAME } from "@otto/core/character";
+import {
+	Character,
+	type CharacterChange,
+	type CharacterOutcome,
+	type CharacterRead,
+	DEFAULT_NAME,
+} from "@otto/core/character";
 import {
 	type AnswerOutcome,
 	Conversation,
@@ -98,6 +104,8 @@ export type PhoneLinkOptions = {
 	readonly session?: () => Promise<Session>;
 	/** How long a session check may take before its answer is taken as `unknown` (Otto out of reach): 5 s by default. */
 	readonly sessionTimeoutMs?: number;
+	/** How long to wait for Otto's word on a change of the Character settings (default 15 s). */
+	readonly saveTimeoutMs?: number;
 	/** The first wait before dialing again; it doubles per dial that didn't reach Otto, up to `retryMaxMs`, with jitter. */
 	readonly retryMinMs?: number;
 	readonly retryMaxMs?: number;
@@ -136,6 +144,20 @@ export class AnswerFailure extends Error {
 	constructor(outcome: "not_sent" | "unconfirmed", message: string) {
 		super(message);
 		this.name = "AnswerFailure";
+		this.outcome = outcome;
+	}
+}
+
+/**
+ * A change of the Character settings with no outcome from Otto: it never left the phone (`not_sent`), or it went out and
+ * Otto may have saved it (`unconfirmed`).
+ */
+export class SaveFailure extends Error {
+	readonly outcome: "not_sent" | "unconfirmed";
+
+	constructor(outcome: "not_sent" | "unconfirmed", message: string) {
+		super(message);
+		this.name = "SaveFailure";
 		this.outcome = outcome;
 	}
 }
@@ -436,6 +458,42 @@ export class PhoneLink {
 		const push = this.#push;
 		if (this.#stopped || push === undefined || this.#state.reach !== "up") throw new Error("Otto can't be reached");
 		return push.keeps({ endpoint }, context);
+	}
+
+	/** Otto's Character settings as stored now, and what each Dial's bands mean. Rejects when Otto can't be reached. */
+	async characterSettings(): Promise<CharacterRead> {
+		const character = this.#character;
+		if (this.#stopped || character === undefined || this.#state.reach !== "up") {
+			throw new Error("Otto can't be reached");
+		}
+		return character.settings({}, context);
+	}
+
+	/**
+	 * Changes the Character settings `change` carries, and resolves to what Otto says it came to: the settings as saved, or
+	 * why Otto refuses them. Rejects with a `SaveFailure` when Otto didn't say. It sets values, so the same change can be
+	 * made again after that.
+	 */
+	async updateCharacter(change: CharacterChange): Promise<CharacterOutcome> {
+		const character = this.#character;
+		if (this.#stopped || character === undefined || this.#state.reach !== "up") {
+			throw new SaveFailure("not_sent", "Otto can't be reached");
+		}
+		// A link can stay open with nothing coming over it.
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const timeout = new Promise<never>((_, reject) => {
+			timer = setTimeout(
+				() => reject(new SaveFailure("unconfirmed", "Otto didn't answer in time")),
+				this.#options.saveTimeoutMs ?? 15_000,
+			);
+		});
+		try {
+			return await Promise.race([character.update(change, context), timeout]);
+		} catch (error) {
+			throw error instanceof SaveFailure ? error : new SaveFailure("unconfirmed", this.#unconfirmed(error));
+		} finally {
+			clearTimeout(timer);
+		}
 	}
 
 	/** Closes the link, so the object sees it close, and releases the Conversation for good. */
