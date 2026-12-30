@@ -1043,8 +1043,12 @@ body[data-short] #attachment {
 	order: -1;
 }
 
-/* A finger's worth, over the header's own padding: the header stays as low as its text. */
+/*
+ * A finger's worth, over the header's own padding and a little past its end: the header stays as low as Otto's name
+ * beside it, and the Conversation keeps its height.
+ */
 #settings-open {
+	position: relative;
 	flex: none;
 	display: flex;
 	flex-direction: column;
@@ -1053,7 +1057,7 @@ body[data-short] #attachment {
 	align-self: center;
 	min-width: 2.75rem;
 	min-height: 2.75rem;
-	margin: -0.5rem -0.5rem -0.5rem auto;
+	margin: -0.5rem -0.5rem -0.625rem auto;
 	padding: 0 0.5rem;
 	font: inherit;
 	font-size: 0.875rem;

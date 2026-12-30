@@ -439,6 +439,22 @@ describe("Settings → Character in the phone app", () => {
 				}
 			}, spacing);
 			await check(`the header, ${spacing}`, "#settings-open");
+			// It takes no height from the Conversation: on a short screen, a Needs you's decision needs all of it.
+			const header = await page.evaluate(() => {
+				const height = () => (document.querySelector("header") as HTMLElement).getBoundingClientRect().height;
+				const settings = document.querySelector("#settings-open") as HTMLElement;
+				const { top, bottom, left } = settings.getBoundingClientRect();
+				// Its whole height takes a tap, also where it reaches past the header.
+				const hit = [top + 0.5, bottom - 0.5].map((y) => document.elementFromPoint(left + 10, y)?.id);
+				const shown = height();
+				settings.style.display = "none";
+				const without = height();
+				settings.style.display = "";
+				return { shown, without, top, hit };
+			});
+			expect(header.shown, spacing).toBe(header.without);
+			expect(header.top, spacing).toBeGreaterThanOrEqual(0);
+			expect(header.hit, spacing).toEqual(["settings-open", "settings-open"]);
 			await button(page, "Settings").click();
 			await check(`Settings, ${spacing}`, controls);
 			await page
