@@ -8,7 +8,7 @@ import { readNeedsYouAnswered } from "@otto/core/conversation";
 import { toSayId } from "@otto/core/protocol";
 import { BLIND_MODEL, ECHO_MODEL, echoModels, imageMarker, testSubscriber } from "@otto/core/testing";
 import { afterEach, describe, expect, it } from "vitest";
-import { AnswerFailure, chordUrl, PhoneLink, type PhoneState, SayFailure } from "../src/client.ts";
+import { AnswerFailure, chordUrl, PhoneLink, type PhoneState, SaveFailure, SayFailure } from "../src/client.ts";
 import type { Session } from "../src/session.ts";
 
 const cleanup: Array<() => Promise<void>> = [];
@@ -17,7 +17,11 @@ afterEach(async () => {
 });
 
 /** Otto serving its Conversation, and the phone's client linked to it as the owner. */
-async function linked(options: Parameters<typeof echoModels>[0] = {}, model: ModelRef = ECHO_MODEL) {
+async function linked(
+	options: Parameters<typeof echoModels>[0] = {},
+	model: ModelRef = ECHO_MODEL,
+	saveTimeoutMs = 5_000,
+) {
 	const otto = await Otto.open({
 		storage: new MemoryStorage(),
 		models: echoModels(options),
@@ -83,6 +87,7 @@ async function linked(options: Parameters<typeof echoModels>[0] = {}, model: Mod
 				return Promise.resolve(access.session);
 			},
 			sessionTimeoutMs: 50,
+			saveTimeoutMs,
 			retryMinMs: 20,
 			retryMaxMs: 100,
 			now: () => clock.now,
@@ -641,6 +646,84 @@ describe("Otto's name on the phone", () => {
 		expect(phone.state.name).toBe("Ada");
 		await otto.say({ sayId: toSayId("s1"), text: "/character name Grace" });
 		await until(() => phone.state.reach === "up" && phone.state.name === "Grace");
+	});
+});
+
+describe("Otto's Character settings from the phone", () => {
+	const DEFAULTS = { name: "Otto", description: "", humor: 50, honesty: 50, initiative: 50 };
+
+	it("are read as `/character` last set them, with their bands, and again after each redial", async () => {
+		const { phone, drop } = await linked();
+		await phone.say("/character honesty 90");
+		const { settings, bands } = await phone.characterSettings();
+		expect(settings).toEqual({ ...DEFAULTS, honesty: 90 });
+		expect(bands.honesty).toHaveLength(5);
+		for (let i = 0; i < 5; i++) {
+			drop();
+			await until(() => phone.state.reach === "down");
+			await until(() => phone.state.reach === "up");
+			// At once: the page reads as soon as Otto can be reached.
+			expect((await phone.characterSettings()).settings.honesty).toBe(90);
+		}
+	});
+
+	it("are changed with no line in the Conversation, and the new name shows on every phone", async () => {
+		const session = await linked();
+		const { phone } = session;
+		const other = await session.open();
+		expect(await phone.updateCharacter({ name: " Ada ", humor: 0 })).toEqual({
+			result: "saved",
+			settings: { ...DEFAULTS, name: "Ada", humor: 0 },
+		});
+		for (const each of [phone, other]) await until(() => each.state.name === "Ada");
+		expect(phone.state.entries).toEqual([]);
+	});
+
+	it("stay as they are when Otto refuses a change, resolving to which setting and why", async () => {
+		const { phone } = await linked();
+		expect(await phone.updateCharacter({ name: "a".repeat(33), humor: 1 })).toEqual({
+			result: "invalid",
+			problems: [{ field: "name", problem: "A name is at most 32 characters: this one has 33." }],
+		});
+		expect((await phone.characterSettings()).settings).toEqual(DEFAULTS);
+	});
+
+	it("aren't known to be saved when the link drops first; sent again, they are", async () => {
+		const { otto, phone, drop, deaf } = await linked();
+		deaf.on = true;
+		const failed = phone.updateCharacter({ name: "Ada" }).catch((error: unknown) => error);
+		const deadline = Date.now() + 5_000;
+		while ((await otto.characterSettings()).settings.name !== "Ada" && Date.now() < deadline) {
+			await new Promise((r) => setTimeout(r, 10));
+		}
+		drop();
+		deaf.on = false;
+		expect(await failed).toBeInstanceOf(SaveFailure);
+		expect(await failed).toMatchObject({ outcome: "unconfirmed" });
+		await until(() => phone.state.reach === "up");
+		expect(await phone.updateCharacter({ name: "Ada" })).toMatchObject({ result: "saved" });
+	});
+
+	it("aren't known to be saved when Otto's word doesn't come over an open link; sent again, they are", async () => {
+		const { phone, deaf } = await linked({}, ECHO_MODEL, 200);
+		deaf.on = true;
+		await expect(phone.updateCharacter({ name: "Ada" })).rejects.toMatchObject({
+			name: "SaveFailure",
+			outcome: "unconfirmed",
+			message: "Otto didn't answer in time",
+		});
+		expect(phone.state.reach).toBe("up");
+		deaf.on = false;
+		expect(await phone.updateCharacter({ name: "Ada" })).toMatchObject({ result: "saved" });
+	});
+
+	it("aren't sent or read when Otto can't be reached", async () => {
+		const { otto, phone } = await linked();
+		phone.unlink();
+		await until(() => phone.state.reach === "down");
+		await expect(phone.updateCharacter({ name: "Ada" })).rejects.toMatchObject({ outcome: "not_sent" });
+		await expect(phone.characterSettings()).rejects.toThrow("Otto can't be reached");
+		expect((await otto.characterSettings()).settings).toEqual(DEFAULTS);
 	});
 });
 

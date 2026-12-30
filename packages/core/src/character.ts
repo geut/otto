@@ -1,9 +1,17 @@
 // Otto's Character: its name, a short description in the owner's words, and three Dials (humor, honesty, initiative),
 // each 0 to 100 and read in five bands. Code maps each band to one fixed instruction text, sent with every model
 // request (see `extension.ts`), one for judgment events by initiative's band among them. The owner shows and changes it
-// with `/character`, answered by Otto without a model run.
+// with `/character`, answered by Otto without a model run, or in the phone app (the `Character` contract): both check a
+// value with the same functions here.
 import { defineDoc, type JsonObject, type Tx } from "@earendil-works/pi-durable";
-import { DEFAULT_NAME } from "./character-contract.ts";
+import {
+	type CharacterChange,
+	type CharacterOutcome,
+	type CharacterProblem,
+	type CharacterRead,
+	type CharacterSettings,
+	DEFAULT_NAME,
+} from "./character-contract.ts";
 
 export const NAME_LIMIT = 32;
 /** Sent with every request, so it costs tokens all day: kept short. */
@@ -12,11 +20,7 @@ export const DESCRIPTION_LIMIT = 500;
 export const DIALS = ["humor", "honesty", "initiative"] as const;
 export type Dial = (typeof DIALS)[number];
 
-export type CharacterValue = {
-	name: string;
-	/** The owner's description of Otto; empty for none. */
-	description: string;
-} & Record<Dial, number>;
+export type CharacterValue = CharacterSettings;
 
 const DEFAULT_CHARACTER: Readonly<CharacterValue> = {
 	name: DEFAULT_NAME,
@@ -46,7 +50,14 @@ type BandTexts = readonly [string, string, string, string, string];
 /** A Dial value's band, 0 to 4: 0–19, 20–39, 40–59, 60–79 and 80–100. */
 export const bandOf = (value: number) => Math.min(4, Math.floor(value / 20)) as 0 | 1 | 2 | 3 | 4;
 
-const BAND_RANGES: BandTexts = ["0–19", "20–39", "40–59", "60–79", "80–100"];
+/** Each band's first and last value. */
+const BANDS = [
+	{ from: 0, to: 19 },
+	{ from: 20, to: 39 },
+	{ from: 40, to: 59 },
+	{ from: 60, to: 79 },
+	{ from: 80, to: 100 },
+] as const;
 
 /** What the model is told for each band of each Dial. The middle band changes nothing about how Otto is by default. */
 const DIAL_TEXTS: Readonly<Record<Dial, BandTexts>> = {
@@ -76,6 +87,31 @@ const DIAL_TEXTS: Readonly<Record<Dial, BandTexts>> = {
 		"Initiative: very high. Act on your own: when you are confident of a useful next step, take it without being " +
 			"asked, and say what you did. Ask only when you are unsure. Recommend a factory reply, retry or start the owner " +
 			"didn't ask for: don't take it.",
+	],
+};
+
+/** What each band of each Dial means, in short, for the owner who sets it: says what `DIAL_TEXTS` tells the model. */
+const OWNER_TEXTS: Readonly<Record<Dial, BandTexts>> = {
+	humor: [
+		"Serious and factual, no jokes.",
+		"Sober, and jokes only if you do first.",
+		"Otto's natural tone.",
+		"Playful, with a light joke where it fits.",
+		"Witty in most replies, teasing included.",
+	],
+	honesty: [
+		"Very gentle: bad news as softly as possible, never hidden.",
+		"Tactful: softens criticism, but names each problem.",
+		"Otto's natural candor.",
+		"Frank: volunteers doubts and says when it disagrees.",
+		"Blunt: its unvarnished opinion first, no cushioning.",
+	],
+	initiative: [
+		"Does only what you ask, and suggests nothing more.",
+		"Does what you ask, and suggests more only when it's important.",
+		"Suggests a next step where it naturally would.",
+		"Looks ahead, and takes small, easily undone steps unasked. Factory actions stay yours.",
+		"Acts on its own when confident, and asks only when unsure. Factory actions stay yours.",
 	],
 };
 
@@ -119,6 +155,75 @@ export function characterSectionText(character: Readonly<CharacterValue> = DEFAU
 	].join("\n");
 }
 
+// --- Checking a value ---
+
+const length = (text: string) => [...text].length;
+
+/** A value as it is stored, or why it is refused, in words for the owner. */
+type Checked<T> = { readonly value: T } | { readonly problem: string };
+
+/** Spaces around a name aren't part of it. A line break or other control character is refused, there too. */
+function checkName(said: string): Checked<string> {
+	// Control characters (line breaks among them), and Unicode's line and paragraph separators.
+	if (/[\p{Cc}\p{Zl}\p{Zp}]/u.test(said)) return { problem: "A name is one line, with no control characters." };
+	const name = said.trim();
+	if (name === "") return { problem: "A name can't be empty." };
+	if (length(name) > NAME_LIMIT) {
+		return { problem: `A name is at most ${NAME_LIMIT} characters: this one has ${length(name)}.` };
+	}
+	return { value: name };
+}
+
+/** Space around a description isn't part of it; an empty one is none. */
+function checkDescription(said: string): Checked<string> {
+	const description = said.trim();
+	if (length(description) > DESCRIPTION_LIMIT) {
+		return {
+			problem: `A description is at most ${DESCRIPTION_LIMIT} characters: this one has ${length(description)}.`,
+		};
+	}
+	return { value: description };
+}
+
+const checkDial = (value: number): Checked<number> =>
+	Number.isInteger(value) && value >= 0 && value <= 100
+		? { value }
+		: { problem: "A Dial is a whole number from 0 to 100." };
+
+// --- The settings, as the `Character` contract reads and changes them ---
+
+/** The Character as of `tx`, with each Dial's bands explained for the owner. */
+export async function readCharacter(tx: Tx): Promise<CharacterRead> {
+	const bands = (dial: Dial) => BANDS.map((band, i) => ({ ...band, text: OWNER_TEXTS[dial][i] ?? "" }));
+	return {
+		settings: { ...((await tx.doc(CharacterDoc)) as CharacterValue) },
+		bands: { humor: bands("humor"), honesty: bands("honesty"), initiative: bands("initiative") },
+	};
+}
+
+/** Change the settings `change` carries in `tx`, or, when any of them is refused, none. */
+export async function changeCharacter(tx: Tx, change: CharacterChange): Promise<CharacterOutcome> {
+	const accepted: Partial<CharacterValue> = {};
+	const problems: CharacterProblem[] = [];
+	const take = <F extends keyof CharacterValue>(
+		field: F,
+		said: CharacterValue[F] | undefined,
+		check: (said: CharacterValue[F]) => Checked<CharacterValue[F]>,
+	) => {
+		if (said === undefined) return;
+		const checked = check(said);
+		if ("problem" in checked) problems.push({ field, problem: checked.problem });
+		else accepted[field] = checked.value;
+	};
+	take("name", change.name, checkName);
+	take("description", change.description, checkDescription);
+	for (const dial of DIALS) take(dial, change[dial], checkDial);
+	if (problems.length > 0) return { result: "invalid", problems };
+	const character = (await tx.doc(CharacterDoc)) as CharacterValue;
+	Object.assign(character, accepted);
+	return { result: "saved", settings: { ...character } };
+}
+
 // --- The `/character` line ---
 
 export type CharacterCommand =
@@ -129,30 +234,19 @@ export type CharacterCommand =
 	| { kind: "dial"; dial: Dial; value: number }
 	| { kind: "malformed"; problem?: string };
 
-const length = (text: string) => [...text].length;
-
 /** `said` is all that follows the word `name`, so a line break before the name is seen too. */
 function parseName(said: string): CharacterCommand {
-	const name = said.trim();
-	// Control characters (line breaks among them), and Unicode's line and paragraph separators.
-	if (/^\s*[\n\v\f\r\p{Zl}\p{Zp}]/u.test(said) || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(name)) {
-		return { kind: "malformed", problem: "A name is one line, with no control characters." };
-	}
-	if (length(name) > NAME_LIMIT) {
-		return { kind: "malformed", problem: `A name is at most ${NAME_LIMIT} characters: this one has ${length(name)}.` };
-	}
-	return { kind: "name", name };
+	// The space between the word and the name, tabs too, but no line break.
+	const checked = checkName(said.replace(/^[^\S\n\v\f\r\p{Zl}\p{Zp}]+/u, ""));
+	return "problem" in checked ? { kind: "malformed", problem: checked.problem } : { kind: "name", name: checked.value };
 }
 
 function parseDescription(description: string): CharacterCommand {
 	if (/^off$/i.test(description)) return { kind: "description", description: "" };
-	if (length(description) > DESCRIPTION_LIMIT) {
-		return {
-			kind: "malformed",
-			problem: `A description is at most ${DESCRIPTION_LIMIT} characters: this one has ${length(description)}.`,
-		};
-	}
-	return { kind: "description", description };
+	const checked = checkDescription(description);
+	return "problem" in checked
+		? { kind: "malformed", problem: checked.problem }
+		: { kind: "description", description: checked.value };
 }
 
 /** A `/character` line; undefined for any other line. */
@@ -168,8 +262,9 @@ export function characterCommand(text: string): CharacterCommand | undefined {
 	if (word === "name") return parseName(rest);
 	if (word === "description") return parseDescription(value);
 	const dial = DIALS.find((name) => name === word);
-	if (dial === undefined || !/^\d+$/.test(value) || Number(value) > 100) return { kind: "malformed" };
-	return { kind: "dial", dial, value: Number(value) };
+	if (dial === undefined || !/^\d+$/.test(value)) return { kind: "malformed" };
+	const checked = checkDial(Number(value));
+	return "problem" in checked ? { kind: "malformed" } : { kind: "dial", dial, value: checked.value };
 }
 
 const USAGE =
@@ -178,8 +273,10 @@ const USAGE =
 	"/character description off clears that; /character humor|honesty|initiative <n> sets a Dial, a whole number from 0 " +
 	"to 100. Nothing changed.";
 
-const dialLine = (dial: Dial, value: number) =>
-	`${dial[0]?.toUpperCase()}${dial.slice(1)}: ${value} (band ${BAND_RANGES[bandOf(value)]})`;
+const dialLine = (dial: Dial, value: number) => {
+	const { from, to } = BANDS[bandOf(value)];
+	return `${dial[0]?.toUpperCase()}${dial.slice(1)}: ${value} (band ${from}–${to})`;
+};
 
 /** Show or change the Character in `tx`, for a `/character` line; what Otto answers. */
 export async function applyCharacter(tx: Tx, command: CharacterCommand): Promise<string> {

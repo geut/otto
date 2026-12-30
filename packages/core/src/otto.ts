@@ -63,10 +63,12 @@ import {
 	type CharacterCommand,
 	CharacterDoc,
 	type CharacterValue,
+	changeCharacter,
 	characterCommand,
 	nameIn,
+	readCharacter,
 } from "./character.ts";
-import { DEFAULT_NAME } from "./character-contract.ts";
+import { type CharacterChange, type CharacterOutcome, type CharacterRead, DEFAULT_NAME } from "./character-contract.ts";
 import {
 	type AnswerOutcome,
 	type AnswerRequest,
@@ -792,7 +794,7 @@ export class Otto {
 	 * A Chord host serving Otto's Conversation (`Conversation` in `./conversation.ts`): the host accepts Chord links. Its
 	 * says go to the same root Conversation as `say`, behind a running answer. The same host serves `FactoryReach`
 	 * (`./factory-reach.ts`): whether the factory can be reached (`setFactoryReachable`) and when the Snapshot was taken;
-	 * and `Character` (`./character-contract.ts`): Otto's name.
+	 * and `Character` (`./character-contract.ts`): Otto's name, and the owner's settings.
 	 */
 	async serveConversation(options: Pick<ServeOptions, "onError">): Promise<Host<OttoPrincipal>> {
 		// The Snapshot document exists from here on (its initial value, with no part yet), so it can be followed.
@@ -824,9 +826,24 @@ export class Otto {
 					const character = await this.#harness.snapshot(CharacterDoc, context);
 					await this.push(confirmationPush(character?.name ?? DEFAULT_NAME));
 				},
+				characterSettings: () => this.characterSettings(),
+				updateCharacter: (change) => this.updateCharacter(change),
 			},
 			context,
 		);
+	}
+
+	/** Otto's Character as `/character` shows it, with what each Dial's bands mean. */
+	async characterSettings(): Promise<CharacterRead> {
+		return this.#root.commit((tx) => readCharacter(tx), context);
+	}
+
+	/**
+	 * Change the Character settings `change` carries, as `/character` would, or none when one is refused. Without the model
+	 * (so past the daily budget too) and without a line in the Conversation. The model's next request is told.
+	 */
+	async updateCharacter(change: CharacterChange): Promise<CharacterOutcome> {
+		return this.#root.commit((tx) => changeCharacter(tx, change), context);
 	}
 
 	/**

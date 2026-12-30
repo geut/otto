@@ -187,6 +187,21 @@ describe("/character", () => {
 		expect(await say("/character")).toContain(`Name: ${name}\nDescription: ${description}\n`);
 	});
 
+	it("takes tabs and spaces before a name, and says what is wrong with one it refuses", async () => {
+		const { say } = await openOtto();
+		expect(characterCommand("/character name \t Ada\t\n")).toEqual({ kind: "name", name: "Ada" });
+		expect(await say("/character name Ada\tLovelace")).toMatch(
+			/^A name is one line, with no control characters\. Usage: /,
+		);
+		expect(await say(`/character name ${"a".repeat(33)}`)).toMatch(
+			/^A name is at most 32 characters: this one has 33\. Usage: /,
+		);
+		expect(await say(`/character description ${"a".repeat(501)}`)).toMatch(
+			/^A description is at most 500 characters: this one has 501\. Usage: /,
+		);
+		expect(await say("/character humor 101")).toMatch(/^Usage: /);
+	});
+
 	it("is answered past the daily budget, and once per say", async () => {
 		const { otto, say, requests } = await openOtto({ dailyBudgetTokens: 1 });
 		await say("hello");
