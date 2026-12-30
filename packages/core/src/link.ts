@@ -322,10 +322,14 @@ export class BridgeLink implements FactoryReads, BridgeRuns, LaptopPort {
 				);
 				return;
 			}
-			case "status":
-				// Routine: written into the Snapshot and nothing more. No answer (the bridge sends a newer one after later
-				// events), and a failed write is dropped the same way.
-				await this.#otto.refreshStatus(message.data).catch(() => {});
+			case "view":
+				// Written into the Snapshot and nothing more. No answer (the bridge sends a newer one before long), and a
+				// failed write is dropped the same way.
+				await this.#otto.refreshView(message.view).catch(() => {});
+				return;
+			case "view_failed":
+				// Not answered, like a view: the next one, or the next failure, comes before long.
+				await this.#otto.viewFailed().catch(() => {});
 				return;
 			case "factory_reach":
 				peer.reportFactory(message.reachable);

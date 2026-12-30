@@ -44,6 +44,7 @@ const question = (revision: number): JudgmentEvent => ({
 	revision,
 	ticket: KEY,
 	kind: "question",
+	identity: revision.toString(16).padStart(64, "0"),
 	data: ticket({}, [QUESTION]),
 	readAt: Date.now(),
 });
@@ -142,7 +143,7 @@ describe("Otto posts a judgment event", () => {
 			(seen) => seen.length === 1,
 		);
 		expect(lines).toEqual([
-			'otto: [Ticket geut/otto#9 an agent asks a question: "USD or tokens?".]\nSuggestion: look into geut/otto#9 (question) and answer it.',
+			'otto: [Ticket geut/otto#9 an agent asks a question: "USD or tokens?".]\nSuggestion: look into geut/otto#9 (question) and answer it.\nNext step: answer the agent\'s question in the factory.',
 		]);
 		// The same revision again (a resend): admitted once, answered once.
 		await otto.judge(question(7));
@@ -174,7 +175,7 @@ describe("Otto posts a judgment event", () => {
 		);
 		expect(lines[3]).toMatch(/^otto: \[Not live/);
 		expect(lines[4]).toBe(
-			'otto: [Ticket geut/otto#9 an agent asks a question: "USD or tokens?".]\nSuggestion: look into geut/otto#9 (question) and answer it.',
+			'otto: [Ticket geut/otto#9 an agent asks a question: "USD or tokens?".]\nSuggestion: look into geut/otto#9 (question) and answer it.\nNext step: answer the agent\'s question in the factory.',
 		);
 		expect(lines[5]).toBe("owner: hello");
 		// The model sees the judgment event as a user message, so this is its fourth.
@@ -219,8 +220,60 @@ describe("a judgment event's post, when things go wrong", () => {
 			(seen) => seen.some((line) => line.startsWith("otto: [Ticket geut/otto#9")),
 		);
 		expect(lines.at(-1)).toBe(
-			'otto: [Ticket geut/otto#9 an agent asks a question: "USD or tokens?".]\nSuggestion: look into geut/otto#9 (question) and answer it.',
+			'otto: [Ticket geut/otto#9 an agent asks a question: "USD or tokens?".]\nSuggestion: look into geut/otto#9 (question) and answer it.\nNext step: answer the agent\'s question in the factory.',
 		);
+	});
+
+	it("still posts the ticket and the next step, once, when the model fails without a word", async () => {
+		const { otto, conversation } = await linked({ failLines: /^A judgment event/ });
+		const post =
+			'otto: [Ticket geut/otto#9 an agent asks a question: "USD or tokens?".]\nNext step: answer the agent\'s question in the factory.';
+		await otto.judge(question(5));
+		await until(
+			() => texts(conversation),
+			(seen) => seen.length === 1,
+		);
+		await otto.judge(question(5));
+		await otto.say({ sayId: toSayId("s1"), text: "hello" });
+		await until(
+			() => texts(conversation),
+			(seen) => seen.length === 3,
+		);
+		expect(texts(conversation)).toEqual([post, "owner: hello", 'otto: heard "hello" (line 2)']);
+	});
+
+	it("is one line, with the words from before and after a tool call", async () => {
+		let release = () => {};
+		const held = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const { otto, conversation } = await linked(
+			{
+				toolCalls: [{ line: /^A judgment event/, tool: "factory_status", preamble: "Let me check." }],
+				answerWith: () => "Nothing else runs.",
+			},
+			{ read: () => held.then(() => ({ ok: true, data: { tickets: [], more: false, agents: [] } })) },
+		);
+		await otto.judge(question(6));
+		// While the run reads, its words so far are the answer being written, not a line.
+		await until(
+			() => conversation.answer.value,
+			(answer) => answer.endsWith("\nLet me check."),
+		);
+		expect(texts(conversation)).toEqual([]);
+		release();
+		await until(
+			() => texts(conversation),
+			(seen) => seen.length > 0,
+		);
+		await otto.say({ sayId: toSayId("s1"), text: "hello" });
+		await until(
+			() => texts(conversation),
+			(seen) => seen.at(-1)?.startsWith("otto: heard") === true,
+		);
+		const post =
+			'otto: [Ticket geut/otto#9 an agent asks a question: "USD or tokens?".]\nLet me check.\nNothing else runs.\nNext step: answer the agent\'s question in the factory.';
+		expect(texts(conversation)).toEqual([post, "owner: hello", expect.stringMatching(/^otto: heard/)]);
 	});
 
 	it("keeps the suggestion, labelled, when an extra read finds nothing to answer from", async () => {
@@ -241,6 +294,7 @@ describe("a judgment event's post, when things go wrong", () => {
 				'otto: [Ticket geut/otto#9 an agent asks a question: "USD or tokens?".]',
 				"[Not live: the factory can't be reached, and there is no Snapshot of the factory's stats (all time) yet, so Otto doesn't know it.]",
 				"Suggestion: answer the agent's question.",
+				"Next step: answer the agent's question in the factory.",
 			].join("\n"),
 		);
 	});
@@ -307,7 +361,7 @@ describe("judgment events past the daily budget", () => {
 			expect.stringMatching(
 				/^otto: Otto reached today's budget: .* paused until 00:00 UTC\. Your messages are still answered\.$/,
 			),
-			"otto: [Ticket geut/otto#9 an agent asks a question: \"USD or tokens?\".]\nHeld for today's budget: Otto didn't look into it. Ask about it if you want it looked into.",
+			"otto: [Ticket geut/otto#9 an agent asks a question: \"USD or tokens?\".]\nHeld for today's budget: Otto didn't look into it. Ask about it if you want it looked into.\nNext step: answer the agent's question in the factory.",
 			"owner: and now?",
 			'otto: heard "and now?" (line 2)',
 		]);

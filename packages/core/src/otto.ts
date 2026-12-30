@@ -26,6 +26,17 @@ import {
 	settled,
 } from "./audit.ts";
 import {
+	AWARENESS_ENTRY,
+	Awareness,
+	type AwarenessEntryData,
+	type AwarenessValue,
+	awarenessRequestId,
+	judgmentFooter,
+	seeJudgment,
+	seeView,
+	updateText,
+} from "./awareness.ts";
+import {
 	BUDGET_NOTICE_ENTRY,
 	Budget,
 	type BudgetCommand,
@@ -47,7 +58,14 @@ import {
 	totalTokens,
 	utcDay,
 } from "./budget.ts";
-import { applyCharacter, type CharacterCommand, CharacterDoc, characterCommand, nameIn } from "./character.ts";
+import {
+	applyCharacter,
+	type CharacterCommand,
+	CharacterDoc,
+	type CharacterValue,
+	characterCommand,
+	nameIn,
+} from "./character.ts";
 import { DEFAULT_NAME } from "./character-contract.ts";
 import {
 	type AnswerOutcome,
@@ -86,6 +104,7 @@ import {
 } from "./digest.ts";
 import { ottoExtension } from "./extension.ts";
 import { type FactoryReads, factoryExtension, NO_BRIDGE } from "./factory.ts";
+import { FACTORY_USAGE, type FactoryCommand, type FactoryLink, factoryCommand, factoryText } from "./factory-view.ts";
 import { createGate, type Gate, gateNeedsYouOf } from "./gate.ts";
 import { type GitHubReads, githubExtension, NO_GITHUB } from "./github.ts";
 import { githubWritesExtension } from "./github-writes.ts";
@@ -164,13 +183,13 @@ import { plainReply } from "./plain-reply.ts";
 import {
 	type AckOutcome,
 	type CancelMessage,
+	type FactoryView,
 	type JudgmentEvent,
 	newSayId,
 	type RunMessage,
 	type RunResult,
 	type SayId,
 	type SayOutcome,
-	type StatusData,
 } from "./protocol.ts";
 import {
 	checkSubscription,
@@ -186,7 +205,15 @@ import {
 } from "./push.ts";
 import { scrubbedModels } from "./scrubbed-models.ts";
 import { Reach, type ServeOptions, serveConversation } from "./serve.ts";
-import { labelled, type ReadSource, readSources, Snapshot, type SnapshotValue, withTicket } from "./snapshot.ts";
+import {
+	keepView,
+	labelled,
+	type ReadSource,
+	readSources,
+	Snapshot,
+	type SnapshotValue,
+	withTicket,
+} from "./snapshot.ts";
 import { generateVapidKeys } from "./webpush.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -205,6 +232,7 @@ type OwnerCommand =
 	| { kind: "budget"; command: BudgetCommand }
 	| { kind: "character"; command: CharacterCommand }
 	| { kind: "digest"; command: DigestCommand }
+	| { kind: "factory"; command: FactoryCommand }
 	| { kind: "memory"; command: MemoryCommand }
 	/**
 	 * `which`: a plain reply that could be meant for more than one Needs you or option (see `plainReply`). An answer with
@@ -224,6 +252,8 @@ function ownerCommand(text: string): OwnerCommand | undefined {
 	if (character !== undefined) return { kind: "character", command: character };
 	const digest = digestCommand(text);
 	if (digest !== undefined) return { kind: "digest", command: digest };
+	const factory = factoryCommand(text);
+	if (factory !== undefined) return { kind: "factory", command: factory };
 	const memory = memoryCommand(text);
 	if (memory !== undefined) return { kind: "memory", command: memory };
 	const needs = needsYouCommand(text);
@@ -330,6 +360,8 @@ export class Otto {
 	/** The UTC day the budget's ledger is on, as this process last read or rebased it; null before the first check. */
 	#budgetDay: string | null = null;
 	readonly #reach = new Reach();
+	/** The same, with what `/factory` says of it. */
+	#factoryLink: FactoryLink = { linked: false };
 	/**
 	 * Calls between arming the host's wake-up and committing what they start (a line, a judgment event, an answer): the
 	 * Harness's own wake-up doesn't show them yet, so nothing may set the host's wake-up back while one is in flight.
@@ -571,7 +603,8 @@ export class Otto {
 	 * (no owner line), the model looks into it, and Otto's post about it starts with the ticket and what happened (see
 	 * `serve.ts`). The judged ticket's details refresh the Snapshot when it is first admitted. Resolves once the event is
 	 * stored, not once it is answered. Past the daily budget (`mayWorkUnprompted`) it is held: written as Otto's line with
-	 * its headline and a note, under the same request ID, and nothing runs for it.
+	 * its headline and a note, under the same request ID, and nothing runs for it. One that tells nothing new (its state was
+	 * reported, or is over), or that initiative keeps quiet, is only tracked (see `awareness.ts`): no line, no run.
 	 */
 	async judge(event: JudgmentEvent): Promise<void> {
 		await this.#admission(() => this.#judge(event));
@@ -582,17 +615,26 @@ export class Otto {
 		let armed = await this.mayWorkUnprompted();
 		if (armed) await this.#wakeHost({ ...this.#harness.wake(), active: true });
 		const requestId = judgmentRequestId(event.revision);
-		const data: JudgmentEntryData = {
-			revision: event.revision,
-			ticket: event.ticket,
-			kind: event.kind,
-			headline: judgmentHeadline(event),
-		};
 		for (;;) {
 			const outcome = await this.#root.commit(
-				async (tx): Promise<{ again: true } | { id?: SubmissionId; held: boolean }> => {
+				async (tx): Promise<{ again: true } | { quiet: true } | { id?: SubmissionId; held: boolean }> => {
 					// Admitted already: the Snapshot isn't set back to what this older copy of the ticket says.
 					if ((await tx.submissionByRequest(this.#root.id, requestId)) !== undefined) return { held: true };
+					const awareness = (await tx.doc(Awareness)) as AwarenessValue;
+					const { initiative } = (await tx.doc(CharacterDoc)) as CharacterValue;
+					const now = Date.now();
+					const snapshot = (await tx.doc(Snapshot)) as SnapshotValue;
+					const seen = seeJudgment(awareness, event, initiative, snapshot.view?.data);
+					const keep = async () => {
+						keepTracked(awareness, seen.tracked);
+						// As old as the bridge's read of it, never newer than now (the bridge's clock may run ahead), and never
+						// over details read later.
+						snapshot.tickets = withTicket(snapshot.tickets, { at: Math.min(event.readAt, now), data: event.data });
+					};
+					if (!seen.tell) {
+						await keep();
+						return { quiet: true };
+					}
 					// Hold or run, decided on the spend as of this commit: an answer that crossed the budget since the check
 					// above is counted.
 					const state = await this.#spendIn(tx);
@@ -601,17 +643,21 @@ export class Otto {
 					if (held && (await this.#notice(tx, state))) return { again: true };
 					// Runnable, but the host's wake-up wasn't armed: nothing is admitted until it is, then this is decided again.
 					if (!held && !armed) return { again: true };
+					const footer = judgmentFooter(event, initiative);
+					const data: JudgmentEntryData = {
+						revision: event.revision,
+						ticket: event.ticket,
+						kind: event.kind,
+						headline: judgmentHeadline(event),
+						...(footer === "" ? {} : { footer }),
+					};
 					const id = await this.#root.admit(
 						tx,
 						held
 							? { type: "write", requestId, entry: { kind: HELD_JUDGMENT_ENTRY, data } }
 							: { type: "input", content: judgmentPrompt(event), requestId, entry: { kind: JUDGMENT_ENTRY, data } },
 					);
-					const snapshot = (await tx.doc(Snapshot)) as SnapshotValue;
-					// As old as the bridge's read of it, never newer than now (the bridge's clock may run ahead), and never over
-					// details read later.
-					const at = Math.min(event.readAt, Date.now());
-					snapshot.tickets = withTicket(snapshot.tickets, { at, data: event.data });
+					await keep();
 					return { id, held };
 				},
 				context,
@@ -622,6 +668,11 @@ export class Otto {
 					armed = true;
 				}
 				continue;
+			}
+			if ("quiet" in outcome) {
+				// Nothing started here: the host's wake-up goes back to what is due.
+				if (armed) this.#restore = true;
+				return;
 			}
 			if (outcome.id !== undefined && !outcome.held) this.#checkAfter(outcome.id);
 			return;
@@ -640,14 +691,33 @@ export class Otto {
 	}
 
 	/**
-	 * Write the factory's status, as the bridge read it after routine events, into the Snapshot, stamped with the Harness
-	 * clock. Nothing goes to the Conversation and nothing runs: the host's wake-up isn't armed, so an idle Otto stays
-	 * idle (and a Durable Object hibernates).
+	 * Write a Factory view, as the bridge read it, into the Snapshot (see {@link keepView}), and tell the owner in one
+	 * line what changed for them since (see `awareness.ts`). Decided, recorded and written in one commit, so a change is
+	 * told once whatever stops or repeats. Nothing runs, past the daily budget or not: the host's wake-up isn't armed, so
+	 * an idle Otto stays idle (and a Durable Object hibernates).
 	 */
-	async refreshStatus(data: StatusData): Promise<void> {
+	async refreshView(view: FactoryView): Promise<void> {
+		await this.#root.commit(async (tx) => {
+			const now = Date.now();
+			// Older than the one kept: nothing in it is news.
+			if (!keepView((await tx.doc(Snapshot)) as SnapshotValue, view, now)) return;
+			const awareness = (await tx.doc(Awareness)) as AwarenessValue;
+			const { initiative } = (await tx.doc(CharacterDoc)) as CharacterValue;
+			const { tracked, changes } = seeView(awareness, view, initiative);
+			keepTracked(awareness, tracked);
+			if (changes.length === 0) return;
+			const requestId = awarenessRequestId(view.readAt, changes);
+			if ((await tx.submissionByRequest(this.#root.id, requestId)) !== undefined) return;
+			const data: AwarenessEntryData = { text: updateText(changes, initiative) };
+			await this.#root.admit(tx, { type: "write", requestId, entry: { kind: AWARENESS_ENTRY, data } });
+		}, context);
+	}
+
+	/** The bridge tried to read a Factory view and got none: the one kept stays, but isn't live until {@link refreshView} keeps a newer one. */
+	async viewFailed(): Promise<void> {
 		await this.#root.commit(async (tx) => {
 			const snapshot = (await tx.doc(Snapshot)) as SnapshotValue;
-			snapshot.status = { at: Date.now(), data };
+			if (snapshot.viewFailed !== true) snapshot.viewFailed = true;
 		}, context);
 	}
 
@@ -655,8 +725,16 @@ export class Otto {
 	 * Say whether the factory can be reached now: a welcomed bridge is linked and it last said it reaches the factory. The
 	 * host says so whenever that changes (a welcome, a report, a close, a replacement, a login's end) and when it starts;
 	 * the `FactoryReach` contract's holders see it. In memory only: nothing is stored, nothing runs.
+	 *
+	 * `linked`: whether a welcomed bridge is linked at all (by default, when the factory can be reached). `since`: when the
+	 * factory was first reachable without a break (Otto's clock; by default, when this first said so), which a host that
+	 * restarts under a live link must give: a view from before it isn't taken for live.
 	 */
-	setFactoryReachable(reachable: boolean): void {
+	setFactoryReachable(
+		reachable: boolean,
+		{ linked = reachable, since = this.#factoryLink.since ?? Date.now() }: { linked?: boolean; since?: number } = {},
+	): void {
+		this.#factoryLink = reachable ? { linked, since } : { linked };
 		this.#reach.set(reachable);
 	}
 
@@ -1191,9 +1269,9 @@ export class Otto {
 	}
 
 	/**
-	 * Answer an owner command (`/audit`, `/budget`, `/character`, `/digest`, `/memory`, `/needs`, `/answer`, `/dismiss`, or
-	 * a plain reply to a Needs you, see `#plainReply`) without the model: the line and Otto's reply go in the Conversation
-	 * as one entry (an owner line and Otto's), in the commit that reads or changes what it is about. A `requestId` seen before finds the line and reply stored then instead, or undefined when the model got that line, and
+	 * Answer an owner command (`/audit`, `/budget`, `/character`, `/digest`, `/factory`, `/memory`, `/needs`, `/answer`,
+	 * `/dismiss`, or a plain reply to a Needs you, see `#plainReply`) without the model: the line and Otto's reply go in the
+	 * Conversation as one entry (an owner line and Otto's), in the commit that reads or changes what it is about. A `requestId` seen before finds the line and reply stored then instead, or undefined when the model got that line, and
 	 * nothing is done here. Only an answer or a dismissal starts anything: the waiter of each Needs you it closes is woken
 	 * after the reply is stored, with the host's wake-up armed first, to resume the work or, dismissed, only to end.
 	 * With `unlessDismissed`, an answer the write finds its Needs you dismissed for stores nothing: only its outcome is
@@ -1234,7 +1312,9 @@ export class Otto {
 											? await applyDigest(tx, command.command, this.#now())
 											: command.kind === "character"
 												? await applyCharacter(tx, command.command)
-												: (read ?? ""),
+												: command.kind === "factory"
+													? await this.#factoryReply(tx, command.command)
+													: (read ?? ""),
 								};
 				if (unlessDismissed && data.outcome?.result === "dismissed") return data;
 				await this.#root.admit(tx, {
@@ -1310,6 +1390,14 @@ export class Otto {
 				? reply
 				: { kind: "answer" as const, id: reply.id, answer: String(reply.option), line: text };
 		return this.#ownerCommand({ kind: "needs", command }, text, requestId);
+	}
+
+	/** The reply to a `/factory` line in `tx`: the last Factory view, and whether it is live. It changes nothing. */
+	async #factoryReply(tx: Tx, command: FactoryCommand): Promise<string> {
+		if (command.kind === "malformed") return FACTORY_USAGE;
+		const { open } = (await tx.doc(Awareness)) as AwarenessValue;
+		// On the clock views are stamped with (`refreshView`).
+		return factoryText((await tx.doc(Snapshot)) as SnapshotValue, open, this.#factoryLink, Date.now(), command.page);
 	}
 
 	/** The reply to a `/budget` line in `tx`, which reads or sets the budget. */
@@ -1618,4 +1706,11 @@ export class Otto {
 		this.#laptop.close();
 		await this.#harness.close(context);
 	}
+}
+
+/** Write the tracked items back, when they changed. */
+function keepTracked(doc: AwarenessValue, tracked: Readonly<AwarenessValue>): void {
+	if (tracked === doc) return;
+	doc.open = tracked.open;
+	doc.settled = tracked.settled;
 }

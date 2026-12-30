@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { TranscriptContext } from "@earendil-works/pi-ai";
 import { MemoryStorage, type Storage } from "@earendil-works/pi-durable";
+import { createNodePiImages } from "@earendil-works/pi-durable/images/pi-images/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { localDaemon } from "@earendil-works/pi-env";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -58,7 +59,7 @@ afterEach(async () => {
 	for (const close of cleanup.splice(0).reverse()) await close();
 });
 
-type Options = Partial<Pick<Parameters<typeof Otto.open>[0], "factory" | "dailyBudgetTokens" | "laptop">> & {
+type Options = Partial<Pick<Parameters<typeof Otto.open>[0], "factory" | "dailyBudgetTokens" | "images" | "laptop">> & {
 	/** What a laptop call waits for before it starts, as while the bridge logs in again. */
 	startCall?: () => Promise<() => void>;
 	/** Whether a bridge socket takes the runs sent to it. */
@@ -233,6 +234,168 @@ const promptOf = (request: TranscriptContext | undefined) => {
 		? content
 		: (content ?? []).map((part) => ("text" in part ? part.text : "")).join("");
 };
+
+describe("a factory action", () => {
+	const retry = { ticket: LIVE };
+	const judged = {
+		revision: 1,
+		ticket: LIVE,
+		kind: "failure" as const,
+		identity: "0".repeat(64),
+		data: {
+			ticket: {
+				...{ key: LIVE, displayRef: "geut/otto#7", title: "T", stage: "work", status: "failed", statusReason: null },
+				...{ needsUser: true, progress: { done: 0, total: 1, current: null }, updatedAt: "2026-12-18T10:00:00.000Z" },
+			},
+			...{ attention: [], runs: [], moreRuns: false, newerRuns: false },
+		},
+		readAt: 1,
+	};
+
+	it.each([
+		["factory_retry", retry],
+		["factory_reply", { ticket: LIVE, answer: "USD" }],
+		["factory_start", { ref: "geut/otto#7" }],
+	])(
+		"%s that nobody asked for waits for the owner, whatever a Second opinion would say, and then runs once",
+		async (tool, args) => {
+			const { otto, opinions, runs, audit, answer, call, say } = await openOtto({
+				models: { toolCalls: [{ line: /^A judgment event/, tool, args }, ...TOOLS] },
+			});
+			await say("/character initiative 90");
+			await otto.judge(judged);
+			await vi.waitFor(async () => expect(await otto.needsYou()).toHaveLength(1), { timeout: 5_000 });
+			const [asked] = await otto.needsYou();
+			expect(asked?.reasoning).toContain("You didn't ask for this");
+			expect(opinions).toEqual([]);
+			expect(runs).toEqual([]);
+			const [record] = await audit();
+			expect(record).toMatchObject({
+				verdict: { kind: "unprompted" },
+				outcome: { kind: "needs_you", id: asked?.id },
+			});
+			expect(await say(`/audit ${record?.id}`)).toContain("Verdict: nobody asked for it, so the owner decides");
+			await answer("1");
+			void call(tool, args).catch(() => {});
+			await vi.waitFor(() => expect(runs).toMatchObject([{ action: tool }]), { timeout: 5_000 });
+			expect((await audit())[0]?.verdict.kind).toBe("owner_approved");
+		},
+	);
+
+	/** Otto with a retry it makes of a caption or a judgment event, and one of the owner's own line (`call`). */
+	const openWithImages = async () => {
+		const open = await openOtto({
+			images: await createNodePiImages({ worker: false }),
+			models: {
+				toolCalls: [
+					{ line: /^(A judgment event|retry from screenshot)/, tool: "factory_retry", args: retry },
+					...TOOLS,
+				],
+			},
+		});
+		const image = new Uint8Array(readFileSync(new URL("fixtures/screenshot.png", import.meta.url)));
+		const sayCaption = () =>
+			open.otto.sayImage({ image, type: "image/png", note: "retry from screenshot", requestId: "retry-image" });
+		return { ...open, sayCaption };
+	};
+
+	it("from a screenshot's caption waits for the owner and says why, and their separate text gets a Second opinion", async () => {
+		const { otto, opinions, requests, runs, audit, answer, call, say, sayCaption } = await openWithImages();
+		expect(await sayCaption()).toEqual({ result: "said" });
+		await vi.waitFor(async () => expect(await otto.needsYou()).toHaveLength(1), { timeout: 5_000 });
+		expect((await otto.needsYou())[0]?.reasoning).toContain("from an image or its caption need your go-ahead");
+		expect(opinions).toEqual([]);
+		expect(runs).toEqual([]);
+		// The caption is the owner's: neither the log nor the model is told that nobody asked.
+		const [record] = await audit();
+		expect(await say(`/audit ${record?.id}`)).toContain(
+			"Verdict: it came from an image or its caption, so the owner decides",
+		);
+		await answer("2");
+		const told = JSON.stringify(requests.at(-1)?.messages);
+		expect(told).toContain("factory_retry didn't run: it came from an image or its caption, so the owner decides");
+		expect(told).not.toContain("nobody asked for it");
+
+		const asked = call("factory_retry", retry);
+		await vi.waitFor(() => expect(runs).toHaveLength(1), { timeout: 5_000 });
+		await otto.deliverRun(runs[0]?.requestId ?? "", ACCEPTED);
+		await asked;
+		expect(opinions).toHaveLength(1);
+		expect((await audit())[0]).toMatchObject({ verdict: { kind: "agreed" }, outcome: { kind: "ran" } });
+	});
+
+	it.each(["a screenshot's caption", "a judgment event"])(
+		"from %s stays dismissed for good, also when the owner's own line asks for it",
+		async (from) => {
+			const { otto, opinions, runs, audit, call, say, sayCaption } = await openWithImages();
+			await (from === "a judgment event" ? otto.judge(judged) : sayCaption());
+			await vi.waitFor(async () => expect(await otto.needsYou()).toHaveLength(1), { timeout: 5_000 });
+			const id = (await otto.needsYou())[0]?.id;
+			await say(`/dismiss ${id}`);
+			expect(await call("factory_retry", retry)).toContain(
+				`Needs you ${id}, about this same call, was dismissed by the owner`,
+			);
+			expect((await audit())[0]?.verdict).toEqual({ kind: "already_asked", needsYou: id, dismissed: true });
+			expect(await otto.needsYou()).toEqual([]);
+			expect(opinions).toEqual([]);
+			expect(runs).toEqual([]);
+		},
+	);
+
+	it.each([
+		{ said: "go ahead", option: "1", ran: 1 },
+		{ said: "don't", option: "2", ran: 0 },
+	])(
+		"the owner asks for runs on the Second opinion's agreement, though they said $said to Otto's own",
+		async (told) => {
+			const again = { tool: "factory_retry", args: retry };
+			const { otto, opinions, runs, audit, answer, call, say } = await openOtto({
+				models: {
+					toolCalls: [
+						{ line: /^A judgment event/, ...again },
+						// Twice, whatever the answer: it lets one through at most.
+						{ line: /^The owner answered Needs you/, ...again, next: [again] },
+						...TOOLS,
+					],
+				},
+			});
+			/** The bridge runs call number `count`. */
+			const deliver = async (count: number) => {
+				await vi.waitFor(() => expect(runs).toHaveLength(count), { timeout: 5_000 });
+				await otto.deliverRun(runs[count - 1]?.requestId ?? "", ACCEPTED);
+			};
+			await otto.judge(judged);
+			await vi.waitFor(async () => expect(await otto.needsYou()).toHaveLength(1), { timeout: 5_000 });
+			const answered = answer(told.option);
+			if (told.ran === 1) await deliver(1);
+			await answered;
+			await say("done?");
+			expect(runs).toHaveLength(told.ran);
+			expect(opinions).toEqual([]);
+
+			const asked = call("factory_retry", retry);
+			await deliver(told.ran + 1);
+			await asked;
+			expect(opinions).toHaveLength(1);
+			expect((await audit())[0]).toMatchObject({
+				verdict: { kind: "agreed" },
+				outcome: { kind: "ran", isError: false },
+			});
+			expect(await otto.needsYou()).toEqual([]);
+		},
+	);
+
+	it("runs on the Second opinion's agreement in a run the owner's answer to a Needs you resumed", async () => {
+		const { call, answer, opinions, runs } = await openOtto({
+			models: { toolCalls: [{ line: /^The owner answered Needs you/, tool: "factory_retry", args: retry }, ...TOOLS] },
+		});
+		await call("write", { path: "a.txt", content: "[disagree]" });
+		expect(opinions).toHaveLength(1);
+		void answer("2").catch(() => {});
+		await vi.waitFor(() => expect(runs).toMatchObject([{ action: "factory_retry" }]), { timeout: 5_000 });
+		expect(opinions).toHaveLength(2);
+	});
+});
 
 describe("the gate's Second opinion", () => {
 	it("is asked before each write tool, and the audit log says it agreed and the call ran", async () => {

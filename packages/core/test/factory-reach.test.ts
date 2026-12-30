@@ -13,6 +13,7 @@ import { BridgeLink, type BridgePeer } from "../src/link.ts";
 import { Otto } from "../src/otto.ts";
 import { encode, type ReadResult, type StatusData, type TicketData } from "../src/protocol.ts";
 import { ECHO_MODEL, echoModels } from "../src/testing.ts";
+import { viewOf } from "./views.ts";
 
 const context = BACKGROUND_CONTEXT;
 const cleanup: Array<() => Promise<void>> = [];
@@ -85,7 +86,7 @@ describe("FactoryReach over Chord", () => {
 
 	it("says when the Snapshot's newest part was taken, live as the Snapshot is refreshed", async () => {
 		const { otto, reach } = await holding();
-		await otto.refreshStatus(STATUS);
+		await otto.refreshView(viewOf(STATUS));
 		await vi.waitFor(() => expect(reach.snapshotAt.value).not.toBeNull());
 		const first = reach.snapshotAt.value as number;
 		// A judgment event's ticket, read earlier than the status: the status stays the newest part.
@@ -93,6 +94,7 @@ describe("FactoryReach over Chord", () => {
 			revision: 1,
 			ticket: TICKET.ticket.key,
 			kind: "question",
+			identity: "0".repeat(64),
 			data: TICKET,
 			readAt: first - 60_000,
 		});
@@ -101,11 +103,18 @@ describe("FactoryReach over Chord", () => {
 		// A ticket read after the status: it is the newest part now (Otto keeps no read later than its own clock).
 		await new Promise((resolve) => setTimeout(resolve, 20));
 		const later = Date.now();
-		await otto.judge({ revision: 2, ticket: TICKET.ticket.key, kind: "question", data: TICKET, readAt: later });
+		await otto.judge({
+			revision: 2,
+			ticket: TICKET.ticket.key,
+			kind: "question",
+			identity: "0".repeat(64),
+			data: TICKET,
+			readAt: later,
+		});
 		await vi.waitFor(() => expect(reach.snapshotAt.value).toBe(later));
 		await new Promise((resolve) => setTimeout(resolve, 20));
 		const before = Date.now();
-		await otto.refreshStatus(STATUS);
+		await otto.refreshView(viewOf(STATUS));
 		await vi.waitFor(() => expect(reach.snapshotAt.value).toBeGreaterThanOrEqual(before));
 	});
 
@@ -144,7 +153,7 @@ describe("FactoryReach over Chord", () => {
 		const reach = await client.get(FactoryReach, {}, context);
 		cleanup.push(async () => reach.release());
 		otto.setFactoryReachable(true);
-		await otto.refreshStatus(STATUS);
+		await otto.refreshView(viewOf(STATUS));
 		await vi.waitFor(() => expect(state(reach)).toMatchObject({ reachable: true }));
 		expect(wakes.slice(opened)).toEqual([]);
 		expect(otto.wake()).toMatchObject({ active: false });
@@ -174,7 +183,7 @@ describe("FactoryReach over Chord", () => {
 			},
 		};
 		const link = new BridgeLink(otto, () => {}, { linked: () => socket.open && socket.welcomed });
-		await link.receive(encode({ type: "hello", protocol: 6 }), peer);
+		await link.receive(encode({ type: "hello", protocol: 7 }), peer);
 		expect(reach.reachable.value).toBe(false);
 		await link.receive(encode({ type: "factory_reach", reachable: true }), peer);
 		await vi.waitFor(() => expect(reach.reachable.value).toBe(true));

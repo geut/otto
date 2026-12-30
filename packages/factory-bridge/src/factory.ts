@@ -5,14 +5,18 @@
 // origin. Nothing here puts a configured value in an error message: a message says what is wrong, not what was given.
 // This is apart from `config.ts`'s Access config on purpose: deploy setup rewrites `credentials.json` whole, so the
 // factory token keeps its own file.
+
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { arr, bool, compile, int, nullable, num, obj, oneOf, opt, type Static, str } from "@earendil-works/pi-schema";
 import {
 	type ActivityData,
 	type ActivityTicket,
 	type AgentBrief,
 	type CommandAccepted,
+	encode,
+	type FactoryView,
 	isoTime,
 	parseJson,
 	READ_NAMES,
@@ -26,9 +30,13 @@ import {
 	type StatusData,
 	type TicketBrief,
 	type TicketData,
+	type ViewTicket,
 } from "@otto/core/protocol";
 import { Agent as Dispatcher } from "undici";
 import { ConfigError, isLoopback } from "./config.ts";
+import { fingerprint } from "./event-state.ts";
+import { failureText } from "./failure.ts";
+import { ASKED_BY, judge } from "./follower.ts";
 import { Redactor, urlHoldsSecret } from "./redact.ts";
 
 export const DEFAULT_FACTORY_URL = "http://127.0.0.1:7731";
@@ -201,7 +209,8 @@ const ticketFields = {
 	updatedAt: str(),
 };
 const Ticket = obj(ticketFields, { open: true });
-const TicketPage = compile(obj({ items: arr(Ticket), nextCursor: nullable(str()) }, { open: true }));
+const OpenPage = obj({ items: arr(Ticket), nextCursor: nullable(str()) }, { open: true });
+const TicketPage = compile(OpenPage);
 const ActivityItem = obj(
 	{
 		...ticketFields,
@@ -311,6 +320,8 @@ export type FactoryOptions = {
 	 * an answer that didn't come in time or broke off, is not.
 	 */
 	readonly onReach?: (reachable: boolean) => void;
+	/** The latest time an earlier process gave a view or a ticket's detail: every time given here is later. */
+	readonly stampedAt?: number;
 };
 
 type Got<T> = { ok: true; data: T } | { ok: false; failure: ReadFailure };
@@ -334,8 +345,35 @@ type Post = { readonly body: unknown; readonly idempotencyKey: string };
 /** An attention item as the bridge itself keeps it, to tell one state of a ticket from another. Never sent to Otto. */
 export type AttentionState = { readonly id: string | undefined; readonly kind: string; readonly status: string };
 
-/** A ticket as the event follower reads it: the `ticket` read's data, and its attention items' IDs beside it. */
-export type TicketState = { readonly data: TicketData; readonly attention: readonly AttentionState[] };
+/** A ticket as the event follower reads it: the `ticket` read's data, and beside it its attention items' IDs and its links. */
+export type TicketState = {
+	readonly data: TicketData;
+	readonly attention: readonly AttentionState[];
+	readonly links: Links;
+	/** When its detail was asked for, and when it was answered: the state it shows is from between the two. */
+	readonly readAt: number;
+	readonly answeredAt: number;
+};
+type Links = Pick<ViewTicket, "issue" | "pullRequest">;
+
+/**
+ * One try at the Factory view: the whole view, or none and why, in words for the owner. `retry` when trying again soon
+ * may give one: the factory changed under the read, or didn't answer.
+ */
+export type ViewRead =
+	| { readonly ok: true; readonly view: FactoryView }
+	| { readonly ok: false; readonly retry: boolean; readonly why: string };
+
+/** The most pages of open tickets a view reads, {@link VIEW_PAGE_SIZE} (the factory's most) at a time. */
+export const MAX_VIEW_PAGES = 5;
+const VIEW_PAGE_SIZE = 200;
+/** The most ticket details a view reads: past them, what a ticket waits for is unknown. */
+export const MAX_VIEW_DETAILS = 20;
+/** The largest view sent, as JSON: Otto keeps it (and its status part beside it) in one stored document, 2 MB at most. */
+export const MAX_VIEW_BYTES = 512 * 1024;
+const MAX_LINK_LENGTH = 2048;
+
+const FACTORY_CHANGED: ViewRead = { ok: false, retry: true, why: "the factory changed while it was read" };
 
 export type EventStream = { ok: true; body: ReadableStream<Uint8Array> } | { ok: false; failure: ReadFailure };
 
@@ -351,12 +389,17 @@ export class Factory {
 	readonly #redact: (text: string) => string;
 	readonly #onReach: (reachable: boolean) => void;
 	#reachable: boolean | undefined;
+	/** How many views passed the moment they are of, whether or not they gave one. */
+	#viewMoments = 0;
+	/** The last time {@link Factory.#stamp} gave. */
+	#stamped: number;
 
 	constructor(options: FactoryOptions) {
 		this.#url = new URL(options.url.origin);
 		this.#token = options.token;
 		this.#timeoutMs = options.timeoutMs ?? 5_000;
 		this.#fetch = options.fetch ?? fetch;
+		this.#stamped = options.stampedAt ?? 0;
 		this.#redact = options.redact ?? tokenRedactor(options.token);
 		this.#onReach = options.onReach ?? (() => {});
 	}
@@ -373,6 +416,12 @@ export class Factory {
 	 */
 	streamed(reachable: boolean): void {
 		this.#reached(reachable);
+	}
+
+	/** A request got no whole answer: the factory is down, unless the bridge itself gave the request up. */
+	#missed(deadline: AbortSignal): void {
+		const givenUp = deadline.aborted && (deadline.reason as { name?: unknown } | undefined)?.name !== "TimeoutError";
+		if (!givenUp) this.#reached(false);
 	}
 
 	#reached(reachable: boolean): void {
@@ -539,7 +588,12 @@ export class Factory {
 	async ticketState(key: string, signal?: AbortSignal): Promise<Got<TicketState>> {
 		if (!isTicketKey(key)) return refused("ticket must be a ticket key (<slug>-<hash8>)");
 		const deadline = AbortSignal.timeout(this.#timeoutMs);
-		return this.#ticketState(key, signal === undefined ? deadline : AbortSignal.any([deadline, signal]));
+		const got = await this.#ticketState(
+			key,
+			signal === undefined ? deadline : AbortSignal.any([deadline, signal]),
+			MAX_DETAIL_READS,
+		);
+		return got.ok && got.data.overlaps ? OVERLAPPED_TICKET : got;
 	}
 
 	/**
@@ -601,6 +655,147 @@ export class Factory {
 		return { ok: true, data };
 	}
 
+	/**
+	 * One try at the Factory view: every page of open tickets, the running agents, and the detail of each ticket that
+	 * waits on the owner, judged as the event follower judges it. At most twice ({@link MAX_VIEW_PAGES} + 1),
+	 * and {@link MAX_VIEW_DETAILS}, GETs, each under its own deadline. All or nothing: a read that failed anywhere, or whose
+	 * parts are from either side of a change, gives no view.
+	 *
+	 * The tickets and the agents are separate requests, so both are read again after all the rest: when both times gave
+	 * the same, every page and the agents stood as they were read at one moment, the end of the first time (a ticket's
+	 * `updatedAt` moves with its state, and a run's ID is its own, so none changed and changed back). `revision`, the
+	 * event stream's last revision handled (undefined when the stream isn't followed), can't show that by itself, as it
+	 * lags and a change may bring no event; over several pages it must stand still as well.
+	 *
+	 * Once `signal` aborts, the read is given up, and gives no view.
+	 */
+	async view(revision: () => number | undefined, signal?: AbortSignal): Promise<ViewRead> {
+		const before = revision();
+		const deadline = () => {
+			const timeout = AbortSignal.timeout(this.#timeoutMs);
+			return signal === undefined ? timeout : AbortSignal.any([timeout, signal]);
+		};
+		const listAll = () =>
+			Promise.all([this.#openTickets(deadline), this.#get("/v1/agents", AgentList.check, deadline())]);
+		const [listed, agents] = await listAll();
+		// The moment the view is of, when both times below match.
+		const readAt = this.#stamp();
+		this.#viewMoments += 1;
+		if (!listed.ok) return noView(listed.failure);
+		if (!agents.ok) return noView(agents.failure);
+		const { tickets, pages, more } = listed.data;
+		if (more)
+			return { ok: false, retry: false, why: `the factory has more than ${MAX_VIEW_PAGES} pages of open tickets` };
+		if (pages > 1 && before === undefined) {
+			const why = "the factory has several pages of open tickets, and its events aren't followed now";
+			return { ok: false, retry: true, why };
+		}
+		if (new Set(tickets.map(({ key }) => key)).size < tickets.length) return FACTORY_CHANGED;
+
+		const asking = tickets.filter((ticket) => ticket.needsUser || judge(stateOf(ticket, [])) !== undefined);
+		const waiting = new Map<string, ViewTicket["waiting"]>(asking.map(({ key }) => [key, "unknown"]));
+		const detailLinks = new Map<string, Links>();
+		const details = await Promise.all(
+			asking.slice(0, MAX_VIEW_DETAILS).map(async (summary) => ({
+				summary,
+				detail: await this.#get(`/v1/tickets/${encodeURIComponent(summary.key)}`, TicketDetail.check, deadline()),
+			})),
+		);
+		for (const { summary, detail } of details) {
+			// Listed, and then not there: answered on either side of a change, as in `TORN_TICKET`.
+			if (isNotFound(detail)) return FACTORY_CHANGED;
+			if (!detail.ok) return noView(detail.failure);
+			const { key, status, updatedAt, attention } = detail.data;
+			if (key !== summary.key || status !== summary.status || updatedAt !== summary.updatedAt) return FACTORY_CHANGED;
+			detailLinks.set(key, this.#links(detail.data));
+			const judgment = judge(stateOf(detail.data, attention));
+			if (judgment === undefined) {
+				waiting.set(key, null);
+				continue;
+			}
+			const { kind, identity } = judgment;
+			const item = attention.find((item) => item.kind === ASKED_BY[kind] && item.status === "open");
+			waiting.set(key, { kind, identity: fingerprint(identity), question: item?.question ?? null });
+		}
+		const briefs = tickets.map((ticket) => this.#viewBrief(ticket));
+		const [listedAgain, agentsAgain] = await listAll();
+		if (!listedAgain.ok) return noView(listedAgain.failure);
+		if (!agentsAgain.ok) return noView(agentsAgain.failure);
+		const same =
+			!listedAgain.data.more &&
+			listedAgain.data.pages === pages &&
+			isDeepStrictEqual(
+				listedAgain.data.tickets.map((ticket) => this.#viewBrief(ticket)),
+				briefs,
+			) &&
+			isDeepStrictEqual(agentSet(agentsAgain.data.items), agentSet(agents.data.items));
+		if (!same || (pages > 1 && revision() !== before)) return FACTORY_CHANGED;
+		const view: FactoryView = {
+			readAt,
+			tickets: briefs.map((brief) => ({
+				...detailLinks.get(brief.key),
+				...brief,
+				waiting: waiting.get(brief.key) ?? null,
+			})),
+			agents: agents.data.items.map(agentBrief),
+		};
+		if (Buffer.byteLength(encode({ type: "view", view })) > MAX_VIEW_BYTES) {
+			return { ok: false, retry: false, why: "the factory's open tickets are too large to send" };
+		}
+		return { ok: true, view };
+	}
+
+	/** Every open ticket, page by page, up to {@link MAX_VIEW_PAGES}; `more` when that left a page unread. */
+	async #openTickets(
+		deadline: () => AbortSignal,
+	): Promise<Got<{ tickets: Static<typeof Ticket>[]; pages: number; more: boolean }>> {
+		const tickets: Static<typeof Ticket>[] = [];
+		let cursor: string | null = null;
+		let pages = 0;
+		do {
+			const query = new URLSearchParams({
+				status: "open",
+				limit: `${VIEW_PAGE_SIZE}`,
+				...(cursor === null ? {} : { cursor }),
+			});
+			const page: Got<Static<typeof OpenPage>> = await this.#get(`/v1/tickets?${query}`, TicketPage.check, deadline());
+			if (!page.ok) return page;
+			tickets.push(...page.data.items);
+			cursor = page.data.nextCursor;
+			pages += 1;
+		} while (cursor !== null && pages < MAX_VIEW_PAGES);
+		return { ok: true, data: { tickets, pages, more: cursor !== null } };
+	}
+
+	/** A listed ticket as the view gives it, but for what it waits for. */
+	#viewBrief(ticket: Static<typeof Ticket>): Omit<ViewTicket, "waiting"> {
+		return { ...ticketBrief(ticket, this.#redact), ...this.#links(ticket) };
+	}
+
+	/**
+	 * A ticket's links to its issue and pull request, each only when {@link Factory.#link} lets it cross. The issue's is
+	 * its `sourceRef`, else its `source`'s URL, which only a detail has.
+	 */
+	#links(ticket: Record<string, unknown>): Links {
+		const urlOf = (value: unknown) =>
+			typeof value === "object" && value !== null && "url" in value ? value.url : undefined;
+		const issue = this.#link(ticket.sourceRef) ?? this.#link(urlOf(ticket.source));
+		const pullRequest = this.#link(urlOf(ticket.pullRequest));
+		return { ...(issue === undefined ? {} : { issue }), ...(pullRequest === undefined ? {} : { pullRequest }) };
+	}
+
+	/**
+	 * A link as it crosses to Otto: an `https:` URL with no credentials, that redaction would leave whole. Anything else
+	 * (a local ticket's ref can be a path) is left out.
+	 */
+	#link(value: unknown): string | undefined {
+		if (typeof value !== "string" || !URL.canParse(value)) return undefined;
+		const { protocol, username, password, href } = new URL(value);
+		if (protocol !== "https:" || username !== "" || password !== "" || href.length > MAX_LINK_LENGTH) return undefined;
+		if (this.#token !== undefined && urlHoldsSecret(href, this.#token)) return undefined;
+		return this.#redact(href) === href ? href : undefined;
+	}
+
 	/** A ref's ticket: the factory's search by ref (open or finished), then that ticket by its key. */
 	async #ticketByRef(ref: string, deadline: AbortSignal): Promise<ReadResult> {
 		const key = await this.#keyByRef(ref, deadline);
@@ -618,8 +813,18 @@ export class Factory {
 		return { ok: true, data: found.key };
 	}
 
+	/**
+	 * The time now, later than every time given before: views and ticket details keep the order they were read in though
+	 * the clock is set back meanwhile, or two come within a millisecond. Otto takes no time as later than its own now.
+	 */
+	#stamp(): number {
+		this.#stamped = Math.max(Date.now(), this.#stamped + 1);
+		return this.#stamped;
+	}
+
 	async #ticket(key: string, deadline: AbortSignal): Promise<ReadResult> {
-		const got = await this.#ticketState(key, deadline);
+		// Told as it is, not ordered against the views: one read is enough.
+		const got = await this.#ticketState(key, deadline, 1);
 		return got.ok ? { ok: true, data: got.data.data } : got;
 	}
 
@@ -627,11 +832,28 @@ export class Factory {
 	 * A ticket's detail and its runs, read side by side. `ticket_not_found` only when nothing says otherwise: when one
 	 * read finds the ticket and the other doesn't, they were answered on either side of a change, so the read failed and
 	 * tells nothing of the ticket.
+	 *
+	 * A detail asked for before a view's moment and answered after it may show the ticket as it was on either side, so it
+	 * is read again, `tries` times in all: Otto can then order the two by `readAt` alone. `overlaps` when the last one did
+	 * too.
 	 */
-	async #ticketState(key: string, deadline: AbortSignal): Promise<Got<TicketState>> {
+	async #ticketState(
+		key: string,
+		deadline: AbortSignal,
+		tries: number,
+	): Promise<Got<TicketState & { readonly overlaps: boolean }>> {
 		const route = `/v1/tickets/${encodeURIComponent(key)}`;
-		const [detail, runs] = await Promise.all([
-			this.#get(route, TicketDetail.check, deadline),
+		const readDetail = async () => {
+			for (let left = tries - 1; ; left--) {
+				const readAt = this.#stamp();
+				const moments = this.#viewMoments;
+				const detail = await this.#get(route, TicketDetail.check, deadline);
+				const overlaps = this.#viewMoments !== moments;
+				if (!detail.ok || !overlaps || left <= 0) return { detail, readAt, answeredAt: this.#stamp(), overlaps };
+			}
+		};
+		const [{ detail, readAt, answeredAt, overlaps }, runs] = await Promise.all([
+			readDetail(),
 			this.#runs(`${route}/runs`, deadline),
 		]);
 		if ((detail.ok && isNotFound(runs)) || (runs.ok && isNotFound(detail))) return TORN_TICKET;
@@ -646,7 +868,7 @@ export class Factory {
 			newerRuns: runs.data.newerRuns,
 		};
 		const attention = detail.data.attention.map(({ id, kind, status }) => ({ id, kind, status }));
-		return { ok: true, data: { data, attention } };
+		return { ok: true, data: { data, attention, links: this.#links(detail.data), readAt, answeredAt, overlaps } };
 	}
 
 	/**
@@ -749,7 +971,7 @@ export class Factory {
 		try {
 			body = await response.text();
 		} catch {
-			this.#reached(false);
+			this.#missed(deadline);
 			return unreachable(deadline.aborted ? TOO_LATE : "the factory's answer broke off");
 		}
 		if (response.status < 200 || response.status >= 300) {
@@ -805,7 +1027,7 @@ export class Factory {
 			};
 			response = await this.#fetch(url, init);
 		} catch {
-			this.#reached(false);
+			this.#missed(deadline);
 			return unreachable(deadline.aborted ? TOO_LATE : "can't connect to the factory");
 		}
 		if (answerReaches) this.#reached(true);
@@ -821,6 +1043,18 @@ function problemOf(status: number, body: string): ReadFailure {
 	}
 	return { kind: "factory_error", type: "unexpected_response", status };
 }
+
+const noView = (failure: ReadFailure): ViewRead => ({
+	ok: false,
+	retry: failure.kind !== "refused",
+	why: failureText(failure),
+});
+
+/** A ticket as {@link judge} takes it, with the attention items its detail gave. */
+const stateOf = (ticket: Static<typeof Ticket>, attention: Static<typeof Attention>[]) => ({
+	data: { ticket },
+	attention: attention.map(({ id, kind, status }) => ({ id, kind, status })),
+});
 
 const TOO_LATE = "the factory didn't answer in time";
 
@@ -841,6 +1075,8 @@ const isTicketKey = (key: string) => key.length <= 200 && TICKET_KEY.test(key);
 /** The runs the ticket read gives: the latest few. */
 const MAX_RUNS = 10;
 const MAX_RUN_PAGES = 5;
+/** The most times a ticket's detail is read for one event, when views keep overlapping it. */
+const MAX_DETAIL_READS = 3;
 /** The tickets the activity read gives: the last updated. */
 export const MAX_ACTIVITY_TICKETS = 50;
 /** A ref the factory has no ticket for answers as the factory does for an unknown key. */
@@ -850,6 +1086,11 @@ const NO_SUCH_TICKET: { ok: false; failure: ReadFailure } = {
 };
 const isNotFound = (got: Got<unknown>) =>
 	!got.ok && got.failure.kind === "factory_error" && got.failure.type === "ticket_not_found";
+/** A ticket's detail that can't be ordered against the views: each time it was read, one overlapped it. */
+const OVERLAPPED_TICKET: { ok: false; failure: ReadFailure } = {
+	ok: false,
+	failure: { kind: "factory_error", type: "unexpected_response", status: 200 },
+};
 /** A ticket's two reads disagree on whether it exists: a 404 that can't be taken at its word. */
 const TORN_TICKET: { ok: false; failure: ReadFailure } = {
 	ok: false,
@@ -936,6 +1177,10 @@ const runBrief = (run: Static<typeof Run>): RunBrief => ({
 	startedAt: run.startedAt,
 	endedAt: run.endedAt,
 });
+
+/** The running agents to compare, by what the view tells of each and its run: neither their order nor their activity. */
+const agentSet = (agents: Static<typeof Agent>[]): string[] =>
+	agents.map((agent) => JSON.stringify([agent.runId, agentBrief(agent)])).toSorted();
 
 const agentBrief = (agent: Static<typeof Agent>): AgentBrief => ({
 	...(RUN_ID.test(agent.runId) ? { runId: agent.runId } : {}),

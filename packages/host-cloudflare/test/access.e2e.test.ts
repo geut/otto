@@ -458,7 +458,7 @@ describe("Otto behind Cloudflare Access", () => {
 		const exp = inSeconds(2);
 		access.loginExp = exp;
 		const expiring = await rawSocket(viaAccess("/bridge"), token.headers);
-		expiring.send({ type: "hello", protocol: 6 });
+		expiring.send({ type: "hello", protocol: 7 });
 		expiring.send({ type: "say", sayId: "receive-before", text: "before the login ends" });
 		await eventually(() => expiring.messages.length === 2);
 		const before = expiring.messages[1] as { text: string };
@@ -476,7 +476,7 @@ describe("Otto behind Cloudflare Access", () => {
 		// next line it hears is the one after "before the login ends".
 		access.loginExp = inSeconds(3_600);
 		const fresh = await rawSocket(viaAccess("/bridge"), token.headers);
-		fresh.send({ type: "hello", protocol: 6 });
+		fresh.send({ type: "hello", protocol: 7 });
 		fresh.send({ type: "say", sayId: "receive-next", text: "next" });
 		await eventually(() => fresh.messages.length === 2);
 		expect(fresh.messages[1]).toEqual({
@@ -496,7 +496,7 @@ describe("Otto behind Cloudflare Access", () => {
 		old.send({ type: "hello", protocol: 5 });
 		old.send({ type: "say", sayId: "v1-say", text: "from an old bridge" });
 		expect(await old.closed).toMatchObject({ code: 4003, reason: "protocol mismatch" });
-		expect(old.messages).toEqual([{ type: "refused", reason: "protocol 5; Otto speaks 6" }]);
+		expect(old.messages).toEqual([{ type: "refused", reason: "protocol 5; Otto speaks 7" }]);
 		await sleep(300);
 		expect((await debug()).modelCalls).toBe(before);
 	});
@@ -521,7 +521,7 @@ describe("Otto behind Cloudflare Access", () => {
 		const token = serviceToken("reads");
 		access.loginExp = inSeconds(3_600);
 		const bridge = await rawSocket(viaAccess("/bridge"), token.headers);
-		bridge.send({ type: "hello", protocol: 6 });
+		bridge.send({ type: "hello", protocol: 7 });
 		await eventually(() => bridge.messages.length === 1);
 		const owner = await anySocket(`ws://127.0.0.1:${port}/test/owner`, {
 			"Cf-Access-Jwt-Assertion": await access.mint({ email: ownerEmail, type: "app", sub: "owner" }),
@@ -556,7 +556,7 @@ describe("Otto behind Cloudflare Access", () => {
 		const exp = inSeconds(2);
 		access.loginExp = exp;
 		const expiring = await rawSocket(viaAccess("/bridge"), token.headers);
-		expiring.send({ type: "hello", protocol: 6 });
+		expiring.send({ type: "hello", protocol: 7 });
 		await eventually(() => expiring.messages.length === 1);
 		// Said while the login is current; the scripted model waits 4 s over a slow line, then reads, past the login's end.
 		const say = { type: "say", sayId: "read-expired", text: "slow, what's running?" };
@@ -565,13 +565,13 @@ describe("Otto behind Cloudflare Access", () => {
 		// on it either: the socket is closed instead.
 		expect(await expiring.closed).toMatchObject({ code: 4002, reason: EXPIRED_REASON });
 		expect(Date.now()).toBeGreaterThanOrEqual(exp * 1000);
-		expect(expiring.messages).toEqual([{ type: "welcome", protocol: 6 }]);
+		expect(expiring.messages).toEqual([{ type: "welcome", protocol: 7 }]);
 
 		// The bridge links again and sends the say again: the answer is that the bridge couldn't be reached, from the
 		// Snapshot an earlier read left, labelled as not live.
 		access.loginExp = inSeconds(3_600);
 		const fresh = await rawSocket(viaAccess("/bridge"), token.headers);
-		fresh.send({ type: "hello", protocol: 6 });
+		fresh.send({ type: "hello", protocol: 7 });
 		fresh.send(say);
 		await eventually(() => fresh.messages.some((message) => message.type === "answer"));
 		expect(fresh.messages.find((message) => message.type === "answer")).toEqual({
@@ -908,7 +908,7 @@ describe("Otto behind Cloudflare Access", () => {
 				`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
 			);
 			// Welcomed first: a refusal before the welcome would fail the handshake.
-			socket.write(frame(1, Buffer.from(JSON.stringify({ type: "welcome", protocol: 6 }))));
+			socket.write(frame(1, Buffer.from(JSON.stringify({ type: "welcome", protocol: 7 }))));
 			socket.write(frame(1, Buffer.from(`you sent ${echo}`)));
 			socket.write(frame(1, Buffer.from(JSON.stringify({ type: "refused", reason: `bad token ${echo}` }))));
 			setTimeout(() => {

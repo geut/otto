@@ -12,6 +12,7 @@ import {
 	ROOT_CONVERSATION_ID,
 	type Conversation as Transcript,
 } from "@earendil-works/pi-durable";
+import { awarenessOf } from "./awareness.ts";
 import { budgetNoticeOf, ownerCommandOf } from "./budget.ts";
 import { CharacterDoc, type CharacterValue } from "./character.ts";
 import { Character } from "./character-contract.ts";
@@ -38,7 +39,14 @@ import {
 import { Digest, type DigestValue, digestOf } from "./digest.ts";
 import { FactoryReach } from "./factory-reach.ts";
 import { imageEntryOf } from "./image.ts";
-import { DIGEST_RUN_ENTRY, heldJudgmentOf, isInputEntry, judgmentHeadlineOf, posted } from "./judgment.ts";
+import {
+	DIGEST_RUN_ENTRY,
+	heldJudgmentOf,
+	isInputEntry,
+	judgmentFooterOf,
+	judgmentHeadlineOf,
+	posted,
+} from "./judgment.ts";
 import { NeedsYou, type NeedsYouValue, needsYouOf, openAsked, openGatedCalls, openNeedsYou } from "./needs-you.ts";
 import type { SayOutcome } from "./protocol.ts";
 import { membershipDigest, PushDoc, type PushValue } from "./push.ts";
@@ -129,13 +137,16 @@ const timeOf = (message: unknown) => {
 
 /**
  * What a line of Otto's (or the answer being written) carries from its run: where the reads behind it came from, and,
- * for the first words of a run that answers a judgment event, the post's headline (the ticket and what happened).
+ * for a run that answers a judgment event, the post's headline (the ticket and what happened), its footer (the next step
+ * and the link) and the words Otto wrote in it before (`said`): the whole run is one post.
  * `silent` for a Digest's run, whose words aren't shown: the Digest's own line shows the proposal it records.
  */
 type Origin = {
 	readonly sources: readonly ReadSource[];
 	readonly headline?: string;
+	readonly footer?: string;
 	readonly judgment?: true;
+	readonly said?: readonly string[];
 	readonly silent?: true;
 };
 
@@ -151,12 +162,12 @@ type Provenance = {
 
 /**
  * Where the read tools' results of the run that `upTo` is in came from, up to `upTo`, from its input on (the owner's
- * line, or a judgment event); and the judgment event's headline when the run answers one and Otto said nothing in it
- * before (`upTo` itself aside when `own`: it is the line being labelled).
+ * line, or a judgment event); and, when the run answers a judgment event, its headline, its footer and what Otto said in
+ * the run before (`upTo` itself aside when `own`: it is the line being labelled).
  */
 async function runOrigin(conversation: Transcript, upTo: EntryId, own: boolean, context: Context): Promise<Origin> {
 	let sources: ReadSource[] = [];
-	let spoke = false;
+	let said: string[] = [];
 	let cursor: Cursor | undefined;
 	do {
 		const page = await conversation.entries({ maxEntryId: upTo, order: "descending" }, 100, cursor, context);
@@ -166,9 +177,10 @@ async function runOrigin(conversation: Transcript, upTo: EntryId, own: boolean, 
 				const headline = judgmentHeadlineOf(entry);
 				if (headline === undefined) return { sources };
 				// The run answers a judgment event: grounded in its ticket, whatever its reads found.
-				return spoke ? { sources, judgment: true } : { sources, headline, judgment: true };
+				const footer = judgmentFooterOf(entry);
+				return { sources, headline, judgment: true, said, ...(footer === undefined ? {} : { footer }) };
 			}
-			if (!(own && entry.id === upTo) && isOttoLine(entry)) spoke = true;
+			if (!(own && entry.id === upTo) && isOttoLine(entry)) said = [textOf(entry.model?.[0]?.content), ...said];
 			sources = [...readSources(entry), ...sources];
 		}
 		cursor = page.next;
@@ -185,10 +197,16 @@ const isOttoLine = (entry: EntryRecord) => entry.kind === "pi.assistant" && text
 /**
  * The lines for an entry: the owner's, or Otto's labelled from its reads (and headed, for a judgment event's post), or
  * both for a line Otto answered itself (`/budget`), or Otto's for a line it wrote without the model (a judgment event
- * held for the budget, the budget notice, a Digest with its proposal, a Needs you); none for an entry that is no line (a judgment event included), or
+ * held for the budget, an update about the factory, the budget notice, a Digest with its proposal, a Needs you); none for an entry that is no line (a judgment event included), or
  * whose origin isn't known yet.
  */
-function linesOf(entry: EntryRecord, provenance: Provenance, digest: Readonly<DigestValue>): Line[] {
+function linesOf(
+	view: ConversationView,
+	index: number,
+	entry: EntryRecord,
+	provenance: Provenance,
+	digest: Readonly<DigestValue>,
+): Line[] {
 	const command = ownerCommandOf(entry);
 	if (command !== undefined) {
 		return [
@@ -206,11 +224,12 @@ function linesOf(entry: EntryRecord, provenance: Provenance, digest: Readonly<Di
 	const asked = needsYouOf(entry);
 	const written =
 		heldJudgmentOf(entry) ??
+		awarenessOf(entry) ??
 		budgetNoticeOf(entry) ??
 		digestOf(entry, digest) ??
 		(asked === undefined ? undefined : needsYouText(asked));
 	if (written !== undefined) return [{ id: String(entry.id), who: "otto", text: written }];
-	const line = lineOf(entry, provenance);
+	const line = lineOf(view, index, entry, provenance);
 	return line === undefined ? [] : [line];
 }
 
@@ -222,8 +241,21 @@ function lineImagesOf(entry: EntryRecord): LineImage[] {
 	return [{ line: String(entry.id), ...image }];
 }
 
-/** The line for a model's entry, as `linesOf`. */
-function lineOf(entry: EntryRecord, provenance: Provenance): Line | undefined {
+/**
+ * The lines for a judgment event whose run ended without a word (the model failed or was stopped, or the gate ended the
+ * run): its headline, next step and link, which head and end the model's words otherwise.
+ */
+function wordlessLines(view: ConversationView, index: number): Line[] {
+	const entry = view.entries[index];
+	const headline = entry === undefined ? undefined : judgmentHeadlineOf(entry);
+	if (entry === undefined || headline === undefined) return [];
+	const { over, spoke } = restOfRun(view, index);
+	if (!over || spoke) return [];
+	return [{ id: String(entry.id), who: "otto", text: posted(headline, undefined, judgmentFooterOf(entry)) }];
+}
+
+/** The line for a model's entry, as `linesOf`. A judgment event's run has one, at its last words once it is over. */
+function lineOf(view: ConversationView, index: number, entry: EntryRecord, provenance: Provenance): Line | undefined {
 	const who = entry.kind === "pi.user" ? "owner" : entry.kind === "pi.assistant" ? "otto" : undefined;
 	const message = entry.model?.[0];
 	if (who === undefined || message === undefined) return undefined;
@@ -233,7 +265,12 @@ function lineOf(entry: EntryRecord, provenance: Provenance): Line | undefined {
 	if (text === "") return undefined;
 	const origin = provenance.lines.get(entry.id);
 	if (origin === undefined || origin.silent) return undefined;
-	const shown = posted(origin.headline, labelledFor(origin, text, timeOf(message) ?? Date.now()));
+	if (origin.judgment) {
+		const { over, spoke } = restOfRun(view, index);
+		if (!over || spoke) return undefined;
+	}
+	const words = [...(origin.said ?? []), text].join("\n");
+	const shown = posted(origin.headline, labelledFor(origin, words, timeOf(message) ?? Date.now()), origin.footer);
 	return { id: String(entry.id), who, text: shown };
 }
 
@@ -255,9 +292,22 @@ type Live = {
 	tools?: ReadonlyArray<{ name: string; status: string; output?: string }>;
 };
 
+const live = (view: ConversationView) => (view.docs["pi.live"] ?? {}) as Live;
+
+/**
+ * The rest of a run after the entry at `index`: whether the run is over, and whether Otto says something in it. A run's
+ * entries come before the next input, so it is over once there is one, or nothing runs.
+ */
+function restOfRun(view: ConversationView, index: number): { over: boolean; spoke: boolean } {
+	const after = view.entries.slice(index + 1);
+	const next = after.findIndex(isInputEntry);
+	const rest = next === -1 ? after : after.slice(0, next);
+	return { over: next !== -1 || live(view).run === undefined, spoke: rest.some(isOttoLine) };
+}
+
 /** The tool calls of the current round that run now: not those still to start, parked (they hold no output) or done. */
-const runningTools = (live: Live): RunningTool[] =>
-	(live.tools ?? []).filter((slot) => slot.status === "running").map(({ name, output = "" }) => ({ name, output }));
+const runningTools = ({ tools }: Live): RunningTool[] =>
+	(tools ?? []).filter((slot) => slot.status === "running").map(({ name, output = "" }) => ({ name, output }));
 
 /** Versions 1–4 get text-only images; versions 4 and 5 do not know the dismissed outcome. */
 const TEXT_ONLY = { state: { entries: (lines: Line[]) => lines.map(withImageMarker) } };
@@ -298,7 +348,6 @@ export async function serveConversation(options: ServeOptions, context: Context)
 				const digest = self.follow<Readonly<DigestValue>>((observer, ctx) =>
 					harness.observeDoc(Digest, observer as Observer<Readonly<DigestValue>>, ctx),
 				);
-				const live = (v: ConversationView) => (v.docs["pi.live"] ?? {}) as Live;
 				const provenance = self.writable<Provenance>({ lines: new Map() });
 				// Each new line of Otto's, and each step of a run, has its reads looked up in storage (a read, no timer).
 				self.on(view, async (call, ctx) => {
@@ -323,7 +372,7 @@ export async function serveConversation(options: ServeOptions, context: Context)
 				});
 				return {
 					entries: self.derive([view, provenance, digest], ([v, p, d]) =>
-						v.entries.flatMap((entry) => linesOf(entry, p, d)),
+						v.entries.flatMap((entry, i) => [...wordlessLines(v, i), ...linesOf(v, i, entry, p, d)]),
 					),
 					images: self.derive([view], ([v]) => (maySay ? v.entries.flatMap(lineImagesOf) : [])),
 					answering: self.derive([view], ([v]) => live(v).run !== undefined),
@@ -337,10 +386,14 @@ export async function serveConversation(options: ServeOptions, context: Context)
 					answer: self.derive([view, provenance], ([v, p]) => {
 						const message = live(v).generation?.message;
 						const text = textOf(message?.content);
-						if (text === "" || live(v).run === undefined) return text;
+						if (live(v).run === undefined) return text;
+						// A judgment event's run is one post: what it said before a tool call stays above the rest.
+						const words = [...(p.live?.said ?? []), ...(text === "" ? [] : [text])].join("\n");
+						if (words === "") return "";
 						if (p.live === undefined || p.live.after !== v.entries.at(-1)?.id) return "";
 						if (p.live.silent) return "";
-						return posted(p.live.headline, labelledFor(p.live, text, timeOf(message) ?? Date.now()));
+						// Its footer comes with the settled line: the words above it still grow.
+						return posted(p.live.headline, labelledFor(p.live, words, timeOf(message) ?? Date.now()));
 					}),
 					say: async ({ text, waitForAnswer }, ctx) => {
 						await say(text, waitForAnswer ?? false, ctx);

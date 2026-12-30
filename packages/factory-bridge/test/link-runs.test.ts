@@ -10,7 +10,7 @@ import { Redactor } from "../src/redact.ts";
 import { fakeSockets } from "./fake-socket.ts";
 
 const journalFile = () => join(mkdtempSync(join(tmpdir(), "otto-runs-")), "journal.json");
-const welcome = { type: "welcome", protocol: 6 };
+const welcome = { type: "welcome", protocol: 7 };
 const SECRET = "fct_runs-secret-token-0123456789";
 
 let links: Link[] = [];

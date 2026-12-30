@@ -81,6 +81,7 @@ const goAheadCall = (tool: string) => ({
 	tool,
 	args: (line: string): JsonObject => JSON.parse(goAheadLine(tool).exec(line)?.[1] ?? "{}"),
 });
+const JUDGED_RETRY = /^A judgment event from the factory on ticket (\S+): [\s\S]*\[retry\]/;
 const FILE_LINE = /^file (\S+)(?: \[([^\]]+)\])?: (.+?) \/ (.+)$/s;
 const UPDATE_LINE = /^update (\S+#\d+): (\{.+\})$/s;
 const COMMENT_LINE = /^comment on (\S+#\d+): (.+)$/s;
@@ -150,7 +151,20 @@ export class TestOtto extends OttoObject {
 			tokensPerSecond: 10,
 			calls: this.#modelCalls,
 			requests: this.#firstRequest,
+			// A judgment event on a ticket whose title holds "[no words]" fails with no text; "[retry]" makes a retry of
+			// it, and "[look]" has words before and after a read.
+			failLines: /^A judgment event from the factory on ticket [\s\S]*\[no words\]/,
 			toolCalls: [
+				{
+					line: JUDGED_RETRY,
+					tool: "factory_retry",
+					args: (line) => ({ ticket: JUDGED_RETRY.exec(line)?.[1] ?? "", why: "It failed on a flaky test." }),
+				},
+				{
+					line: /^A judgment event from the factory on ticket [\s\S]*\[look\]/,
+					tool: "factory_status",
+					preamble: "Let me check.",
+				},
 				{ line: /what's running/, tool: "factory_status" },
 				{
 					line: /^why is \S+ paused\?/,
@@ -243,7 +257,7 @@ export class TestOtto extends OttoObject {
 						return { path, content };
 					},
 				},
-				...["write", "github_create_issue", "github_update_issue", "github_comment"].map(goAheadCall),
+				...["write", "factory_retry", "github_create_issue", "github_update_issue", "github_comment"].map(goAheadCall),
 				{
 					line: FILE_LINE,
 					tool: "github_create_issue",

@@ -25,9 +25,14 @@ const QUESTION = "geut-otto-8-3e8e6d10";
 const FAILED = "geut-otto-5-12345678";
 const LIMIT = "geut-otto-6-87654321";
 
-/** Otto's post on a ticket (all of the fake factory's tickets are geut/otto#8), from its headline to the suggestion. */
+/** Otto's post on a ticket (all of the fake factory's tickets are geut/otto#8), from its headline to its link. */
 const post = (headline: string, kind: string) =>
-	`${headline}\nSuggestion: look into geut/otto#8 (${kind}) and answer it.`;
+	`${headline}\nSuggestion: look into geut/otto#8 (${kind}) and answer it.\nNext step: ${NEXT[kind]}\n[Open the issue](https://github.com/geut/otto/issues/9)`;
+const NEXT: Record<string, string> = {
+	question: "answer the agent's question in the factory.",
+	limit: "decide in the factory whether it may go past the limit.",
+	failure: "look at why it stopped, then retry it in the factory.",
+};
 
 describe("Otto posts each judgment event in the Conversation", () => {
 	const dirs: string[] = [];

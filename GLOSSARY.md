@@ -68,6 +68,18 @@ _Avoid_: folder, category, tag
 The part of Otto that runs where a factory runs, through which Otto reads and works on that factory. There is one per factory.
 _Avoid_: agent, daemon, tunnel, link
 
+**Factory view**:
+One whole, coherent reading of a factory at a moment: its open tickets, its running agents, and what waits on the owner. The factory bridge takes it, and Otto keeps the newest in its snapshot.
+_Avoid_: status, report, sync
+
+**Tracked item**:
+Something a ticket waits on the owner for, as Otto remembers it: when it opened, whether Otto told the owner, and whether it is over.
+_Avoid_: alert, notification, task
+
+**Update**:
+Otto's unasked line about what changed for the owner in a factory, written without the model: what now waits on them and what no longer does.
+_Avoid_: alert, notification, Digest (which comes on a schedule)
+
 **Snapshot**:
 Otto's last-known state of a factory, marked with when it was taken. While the factory cannot be reached, this is what Otto and its owner see.
 _Avoid_: cache, mirror, copy

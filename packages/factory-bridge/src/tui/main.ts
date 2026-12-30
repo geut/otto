@@ -1,6 +1,6 @@
 // The bridge's terminal entry (the base bundle Chord's TUI sandbox runs): Otto's Conversation as the bridge re-exposes
 // it (`OttoView`), whether Otto can be reached, the answer as it streams in, the output of the tool Otto is running, the open Needs you items, and a prompt. Enter says the line;
-// `/show [id]` shows the open Needs you items in full, and the reply to `/audit` opens in pages the same way; Ctrl-C, Ctrl-D or `/q` quits. A line that fails, or whose answer a drop cuts off, shows as failed.
+// `/show [id]` shows the open Needs you items in full, and the reply to `/audit` or `/factory` opens in pages the same way; Ctrl-C, Ctrl-D or `/q` quits. A line that fails, or whose answer a drop cuts off, shows as failed.
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { startTerminalRuntime, TuiScope } from "@earendil-works/chord/tui";
 import { createPrompt } from "./prompt.ts";

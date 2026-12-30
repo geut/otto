@@ -33,7 +33,7 @@ import {
 	unsafe,
 } from "@earendil-works/pi-schema";
 
-export const PROTOCOL_VERSION = 6;
+export const PROTOCOL_VERSION = 7;
 
 /** The ID the bridge gives a say. Made only by {@link toSayId}, {@link newSayId} or a checked message. */
 export type SayId = string & { readonly __brand: "SayId" };
@@ -79,12 +79,7 @@ export const ReadResult = union([
 ]);
 export type ReadResult = Static<typeof ReadResult>;
 
-/**
- * A ticket as the `status` read gives it: an allowlist of the factory's `TicketSummary`, and no structured local path.
- * `displayRef` is there only when it is an `owner/repo#n` ref. The free text (`title`, `statusReason`, the progress
- * label) is the factory's, untrusted, and may mention paths.
- */
-export const TicketBrief = obj({
+const ticketFields = {
 	key: str(),
 	displayRef: opt(str()),
 	title: str(),
@@ -94,7 +89,13 @@ export const TicketBrief = obj({
 	needsUser: bool(),
 	progress: obj({ done: int(), total: int(), current: nullable(str()) }),
 	updatedAt: str(),
-});
+};
+/**
+ * A ticket as the `status` read gives it: an allowlist of the factory's `TicketSummary`, and no structured local path.
+ * `displayRef` is there only when it is an `owner/repo#n` ref. The free text (`title`, `statusReason`, the progress
+ * label) is the factory's, untrusted, and may mention paths.
+ */
+export const TicketBrief = obj(ticketFields);
 export type TicketBrief = Static<typeof TicketBrief>;
 
 /**
@@ -231,16 +232,77 @@ export const JudgmentKind = oneOf(JUDGMENT_KINDS);
 export type JudgmentKind = Static<typeof JudgmentKind>;
 
 /**
+ * What makes a ticket's state one judgment, as the bridge tells it: the SHA-256, in hex, of the judgment's identity. A
+ * judgment event and an item of the Factory view on the same ticket state carry the same one. The identity itself, built
+ * from what the factory answered, stays on the bridge.
+ */
+export const Fingerprint = str({ pattern: "^[0-9a-f]{64}$" });
+
+/** A link the factory gave: only an `https:` URL, whole. */
+export const HttpsUrl = str({ pattern: "^https://", maxLength: 2048 });
+
+/**
+ * What a ticket in the Factory view waits on the owner for: its judgment's kind and fingerprint, and the open attention
+ * item's question (the factory's text, untrusted), null when the ticket's status alone asks.
+ */
+export const ViewItem = obj({ kind: JudgmentKind, identity: Fingerprint, question: nullable(str()) });
+export type ViewItem = Static<typeof ViewItem>;
+
+/**
+ * An open ticket in the Factory view: a {@link TicketBrief}, its links, and what it waits on the owner for. `waiting` is
+ * null when it waits on nothing, and `unknown` when the bridge's cap on ticket details left it unread: nothing may be
+ * concluded about its items then.
+ */
+export const ViewTicket = obj({
+	...ticketFields,
+	/** The ticket's issue. */
+	issue: opt(HttpsUrl),
+	/** Its pull request. */
+	pullRequest: opt(HttpsUrl),
+	waiting: nullable(union([ViewItem, lit("unknown")])),
+});
+export type ViewTicket = Static<typeof ViewTicket>;
+
+/**
+ * The factory as one complete, coherent read found it: every open ticket and running agent. `readAt` (epoch
+ * milliseconds, the bridge's clock) is the moment the read shows the factory at. `everyMs` is how often the bridge reads
+ * one at least, while linked: a view much older than that is out of date.
+ */
+export const FactoryView = obj({
+	readAt: int({ minimum: 0 }),
+	everyMs: opt(int({ minimum: 1 })),
+	tickets: arr(ViewTicket),
+	agents: arr(AgentBrief),
+});
+export type FactoryView = Static<typeof FactoryView>;
+
+/** A Factory view as the `status` read's data: every open ticket, so never `more`. */
+export const viewStatus = ({ tickets, agents }: FactoryView): StatusData => ({
+	tickets: tickets.map(({ issue: _issue, pullRequest: _pullRequest, waiting: _waiting, ...brief }) => brief),
+	more: false,
+	agents,
+});
+
+/**
  * A judgment event as the bridge sends it: the event stream's revision (its identity: Otto admits it once by it), the
- * ticket's key, what happened, the ticket as the bridge read it to judge it (the `ticket` read's projection), and when
- * it read it (epoch milliseconds): an event delivered hours later is as old as that read.
+ * ticket's key, what happened and its fingerprint, the ticket as the bridge read it to judge it (the `ticket` read's
+ * projection), and when it read it (epoch milliseconds): an event delivered hours later is as old as that read.
  */
 const judgmentFields = {
 	revision: int({ minimum: 0 }),
 	ticket: str({ minLength: 1 }),
 	kind: JudgmentKind,
+	identity: Fingerprint,
 	data: TicketData,
 	readAt: int({ minimum: 0 }),
+	/** When the factory answered that read (`readAt` is when it was asked): what it shows is from between the two. No
+	 * {@link FactoryView}'s `readAt` is in between: the bridge reads again when one is, so `readAt` alone orders them. */
+	answeredAt: opt(int({ minimum: 0 })),
+	/** A new read of an already reported fingerprint; refresh its evidence without reopening it. */
+	confirmation: opt(lit(true)),
+	/** The ticket's links, as in {@link ViewTicket}. */
+	issue: opt(HttpsUrl),
+	pullRequest: opt(HttpsUrl),
 };
 export const JudgmentEvent = obj(judgmentFields);
 export type JudgmentEvent = Static<typeof JudgmentEvent>;
@@ -300,10 +362,16 @@ const Judgment = obj({ type: lit("judgment"), ...judgmentFields });
 const Say = obj({ type: lit("say"), sayId: SayId, text: str({ minLength: 1 }) });
 const ReadResultMessage = obj({ type: lit("read_result"), requestId: RequestId, result: ReadResult });
 /**
- * The factory's status, as the `status` read gives it, sent after routine events (at most once a minute): Otto writes
- * it into its Snapshot, stamped with its own clock, with no model run and no answer.
+ * The Factory view, sent after each welcome, once the event stream reconnects, after routine events (batched) and on a
+ * backstop timer. Only a complete, coherent read is sent. Otto writes it into its Snapshot, with no model run and no
+ * answer.
  */
-const StatusUpdate = obj({ type: lit("status"), data: StatusData });
+const View = obj({ type: lit("view"), view: FactoryView });
+/**
+ * The bridge tried to read a view, with its retries, and got none that is whole and coherent. Otto keeps the view it
+ * has, no longer as a live one, until the next view. Why isn't said: `otto status` tells it on the laptop.
+ */
+const ViewFailed = obj({ type: lit("view_failed") });
 /**
  * Whether the bridge reaches the factory now, as its reads and its follower of the event stream last found it: sent
  * after each welcome and whenever that changes. Otto keeps the latest with the bridge's socket.
@@ -364,7 +432,8 @@ export const BridgeMessage = union([
 	Say,
 	ReadResultMessage,
 	Judgment,
-	StatusUpdate,
+	View,
+	ViewFailed,
 	FactoryReach,
 	ResultMessage,
 	Project,

@@ -122,6 +122,7 @@ const judgment = (revision: number): JudgmentEvent => ({
 	revision,
 	ticket: KEY,
 	kind: "question",
+	identity: revision.toString(16).padStart(64, "0"),
 	data: {
 		ticket: {
 			key: KEY,
@@ -180,7 +181,7 @@ describe("a Needs you", () => {
 			() => texts(conversation),
 			(lines) =>
 				lines.at(-1) ===
-				'otto: [Ticket geut/otto#11 an agent asks a question: "Which storage?".]\nSuggestion: look into geut/otto#11 (question) and answer it.',
+				'otto: [Ticket geut/otto#11 an agent asks a question: "Which storage?".]\nSuggestion: look into geut/otto#11 (question) and answer it.\nNext step: answer the agent\'s question in the factory.',
 		);
 		expect(await otto.needsYou()).toHaveLength(1);
 	});

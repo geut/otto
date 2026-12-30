@@ -51,12 +51,12 @@ const LINEAR_REPLACED_TOKENS = "otto:linear-replaced-tokens";
 
 /**
  * What a socket keeps across hibernation: its Access caller, and for a bridge socket whether Otto welcomed it at its
- * protocol, whether its bridge last said it reaches the factory, and the directory its bridge runs in. All sit beside
- * the caller, never in its place.
+ * protocol, since when its bridge says it reaches the factory (if it last said so), and the directory its bridge runs in.
+ * All sit beside the caller, never in its place.
  */
 type Attachment = Caller & {
 	readonly welcomed?: true;
-	readonly factoryReachable?: boolean;
+	readonly factoryReachableSince?: number | undefined;
 	readonly project?: string;
 };
 
@@ -353,12 +353,13 @@ export class OttoObject extends DurableObject<Env> {
 
 	/** Keep what this welcomed bridge socket's bridge last said of the factory, beside its caller and welcome. */
 	#reportFactory(ws: WebSocket, reachable: boolean): void {
-		this.#keep(ws, { factoryReachable: reachable });
+		const since = (ws.deserializeAttachment() as Attachment | null)?.factoryReachableSince ?? Date.now();
+		this.#keep(ws, { factoryReachableSince: reachable ? since : undefined });
 		this.#reachChanged();
 	}
 
 	/** Keep what this welcomed bridge socket's bridge said, beside what the socket keeps already. */
-	#keep(ws: WebSocket, said: Pick<Attachment, "factoryReachable" | "project">): void {
+	#keep(ws: WebSocket, said: Pick<Attachment, "factoryReachableSince" | "project">): void {
 		const attachment = ws.deserializeAttachment() as Attachment | null;
 		if (attachment?.welcomed === true) ws.serializeAttachment({ ...attachment, ...said } satisfies Attachment);
 	}
@@ -369,21 +370,20 @@ export class OttoObject extends DurableObject<Env> {
 	}
 
 	/**
-	 * Tell Otto whether the factory can be reached now: a bridge socket a read may go to, whose bridge last said it
-	 * reaches the factory. Called whenever a bridge socket is welcomed, reports, closes, is replaced or its login ends,
-	 * and when the object starts. `gone` is a socket closing now, whatever its state still says.
+	 * Tell Otto whether the factory can be reached now, and since when: a bridge socket a read may go to, whose bridge last
+	 * said it reaches the factory; and whether there is such a socket at all. Called whenever a bridge socket is welcomed,
+	 * reports, closes, is replaced or its login ends, and when the object starts. `gone` is a socket closing now, whatever
+	 * its state still says.
 	 */
 	#reachChanged(gone?: WebSocket): void {
-		this.#otto.setFactoryReachable(
-			this.ctx
-				.getWebSockets(BRIDGE)
-				.some(
-					(ws) =>
-						ws !== gone &&
-						this.#readable(ws) &&
-						(ws.deserializeAttachment() as Attachment | null)?.factoryReachable === true,
-				),
-		);
+		const bridges = this.ctx.getWebSockets(BRIDGE).filter((ws) => ws !== gone && this.#readable(ws));
+		const since = bridges
+			.map((ws) => (ws.deserializeAttachment() as Attachment | null)?.factoryReachableSince)
+			.find((at) => at !== undefined);
+		this.#otto.setFactoryReachable(since !== undefined, {
+			linked: bridges.length > 0,
+			...(since === undefined ? {} : { since }),
+		});
 	}
 
 	/**

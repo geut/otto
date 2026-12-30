@@ -86,6 +86,7 @@ const judgment = (revision: number): JudgmentEvent => ({
 	revision,
 	ticket: KEY,
 	kind: "question",
+	identity: revision.toString(16).padStart(64, "0"),
 	data: {
 		ticket: {
 			key: KEY,

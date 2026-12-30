@@ -142,7 +142,7 @@ describe("The object's alarm starts the daily budget's new day at 00:00 UTC", ()
 		await until(() => lines().some((line) => notice(today).test(line)), "today's notice");
 		setTicket(factory, FAILED, { status: "failed" });
 		factory.emit("worktree_failed", FAILED);
-		await until(() => lines().some((line) => line.endsWith(HELD)), "the held event");
+		await until(() => lines().some((line) => line.includes(HELD)), "the held event");
 		await acknowledged();
 		// Once the Harness has nothing to do, the alarm is the budget's next day, not a heartbeat.
 		await until(async () => (await debug()).alarm === idleAlarm(), "the idle alarm at 00:00 UTC");
@@ -200,7 +200,7 @@ describe("The object's alarm starts the daily budget's new day at 00:00 UTC", ()
 		});
 		factory.emit("runtime_terminal", QUESTION);
 		const post = "Suggestion: look into geut/otto#8 (question) and answer it.";
-		await until(() => lines().some((line) => line.endsWith(post)), "Otto's post");
+		await until(() => lines().some((line) => line.includes(post)), "Otto's post");
 		await acknowledged();
 		await until(() => lines().some((line) => notice(tomorrow).test(line)), "the new day's notice");
 		expect(lines().filter((line) => notice(today).test(line))).toHaveLength(1);

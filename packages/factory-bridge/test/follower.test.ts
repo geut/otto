@@ -2,9 +2,10 @@ import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { JUDGED_FIRST } from "../../core/src/awareness.ts";
 import { EventState } from "../src/event-state.ts";
 import { Factory, type TicketState } from "../src/factory.ts";
-import { EventFollower, type FollowerOptions, judge } from "../src/follower.ts";
+import { EventFollower, type FollowerOptions, judge, sleep } from "../src/follower.ts";
 import {
 	attentionItem,
 	FACTORY_TOKEN,
@@ -70,6 +71,9 @@ const state = (status: string, attention: TicketState["attention"] = [], updated
 		newerRuns: false,
 	},
 	attention,
+	links: {},
+	readAt: 1,
+	answeredAt: 2,
 });
 
 describe("judging a ticket", () => {
@@ -90,6 +94,14 @@ describe("judging a ticket", () => {
 			[state("done"), undefined],
 		];
 		expect(table.map(([ticket]) => judge(ticket)?.kind)).toEqual(table.map(([, kind]) => kind));
+	});
+
+	it("finds what a ticket waits for in the order Otto counts on to tell what a view may hide", () => {
+		const asks = { question: "agent_question", limit: "policy_limit", handoff: "manual_approval", failure: "none" };
+		for (const [i, kind] of JUDGED_FIRST.entries()) {
+			const attention = JUDGED_FIRST.slice(i).map((each) => ({ id: each, kind: asks[each], status: "open" }));
+			expect(judge(state("failed", attention))?.kind).toBe(kind);
+		}
 	});
 
 	it("names one judgment per ticket state: the open item, else the status and its time", () => {
@@ -128,12 +140,46 @@ describe("following the factory's events", () => {
 					attention: [{ kind: "agent_question", status: "open", question: "agent_question q1?" }],
 				}),
 				readAt: expect.any(Number),
+				answeredAt: expect.any(Number),
+				issue: "https://github.com/geut/otto/issues/9",
 			},
 		]);
 		expect(follower.waiting).toBe(1);
 		expect(follower.revision).toBe(revision);
 		const stream = factory.requests.find(({ path }) => path.startsWith("/v1/events"));
 		expect(stream?.path).toBe("/v1/events");
+	});
+
+	it("stamps a judgment event with when the ticket's detail was read, not when its runs came", async () => {
+		const { factory, follow, file, until } = await setUp();
+		const follower = follow();
+		follower.start();
+		await until(() => expect(follower.status).toBe("following"));
+		setTicket(factory, KEY, { status: "waiting_for_user", attention: [attentionItem("q1", "agent_question")] });
+		const runs = `/v1/tickets/${KEY}/runs?limit=200`;
+		const release = factory.hold(runs);
+		factory.emit("runtime_terminal", KEY);
+		await until(() => expect(factory.requests.some(({ path }) => path === runs)).toBe(true));
+		await sleep(200, new AbortController().signal);
+		const resolved = Date.now();
+		setTicket(factory, KEY, { status: "active" });
+		await sleep(50, new AbortController().signal);
+		release();
+		await until(() => expect(file().judgments).toHaveLength(1));
+		const [{ readAt, answeredAt }] = file().judgments;
+		expect(readAt).toBeLessThanOrEqual(answeredAt);
+		expect(answeredAt).toBeLessThan(resolved);
+	});
+
+	it("links the issue by the detail's source when its ref is no link", async () => {
+		const { factory, follow, file, until } = await setUp();
+		const follower = follow();
+		follower.start();
+		await until(() => expect(follower.status).toBe("following"));
+		const fields = { sourceRef: "geut/otto#8", source: { url: "https://github.com/geut/otto/issues/8" } };
+		setTicket(factory, KEY, { status: "failed", fields });
+		factory.emit("runtime_terminal", KEY);
+		await until(() => expect(file().judgments).toMatchObject([{ issue: fields.source.url }]));
 	});
 
 	it("records each kind of judgment event, and nothing for a routine one", async () => {
@@ -186,7 +232,7 @@ describe("following the factory's events", () => {
 		expect(ticketReads()).toBe(0);
 	});
 
-	it("records one judgment event for several events on the same ticket state, also when replayed", async () => {
+	it("records one judgment and the latest confirmation for the same state, without replay duplicates", async () => {
 		const { factory, home, follow, file, until } = await setUp();
 		const follower = follow();
 		follower.start();
@@ -196,7 +242,7 @@ describe("following the factory's events", () => {
 		factory.emit("validation_finished", KEY);
 		factory.emit("stop", KEY);
 		await until(() => expect(file().revision).toBe(3));
-		expect(file().judgments).toHaveLength(1);
+		expect(file().judgments).toMatchObject([{ revision: 1 }, { revision: 3, confirmation: true }]);
 		await follower.stop();
 
 		// A replay: the revision on disk goes back, as if it was never written past the first event.
@@ -206,7 +252,7 @@ describe("following the factory's events", () => {
 		const again = follow();
 		again.start();
 		await until(() => expect(file().revision).toBe(3));
-		expect(file().judgments).toHaveLength(1);
+		expect(file().judgments).toMatchObject([{ revision: 1 }, { revision: 3, confirmation: true }]);
 		expect(factory.requests.filter(({ path }) => path.startsWith("/v1/events")).at(-1)?.path).toBe(
 			"/v1/events?since=0",
 		);
@@ -472,7 +518,7 @@ describe("following the factory's events", () => {
 		factory.emit("runtime_terminal", KEY);
 		factory.emit("validation_finished", KEY);
 		await until(() => expect(file().revision).toBe(2));
-		expect(file().judgments).toHaveLength(1);
+		expect(file().judgments).toMatchObject([{ revision: 1 }, { revision: 2, confirmation: true }]);
 		expect(readFileSync(join(home, "events.json"), "utf8")).not.toContain(FACTORY_TOKEN);
 	});
 

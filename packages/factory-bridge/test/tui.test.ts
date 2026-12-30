@@ -340,6 +340,79 @@ describe("otto tui's served side", () => {
 		expect(draw().at(-2)).not.toContain("Page");
 	});
 
+	it("shows a /factory reply taller than the pane in full, a page at a time, each with how fresh it is", async () => {
+		const { otto, dial } = await ottoInMemory();
+		const dataDir = mkdtempSync(join(tmpdir(), "otto-tui-"));
+		cleanup.push(() => rmSync(dataDir, { recursive: true, force: true }));
+		const server = await serveTui({ dataDir, dial, onError: () => {} });
+		cleanup.push(() => server.close());
+		const view = await tuiClient(server.url, server.ownerTokenFile);
+		const tickets = Array.from({ length: 50 }, (_, i) => ({
+			key: `geut-otto-${100 + i}-0badc0de`,
+			displayRef: `geut/otto#${100 + i}`,
+			title: `Ticket ${100 + i}`,
+			stage: "work",
+			status: "queued",
+			statusReason: null,
+			needsUser: false,
+			progress: { done: 0, total: 1, current: null },
+			updatedAt: "2026-12-18T09:00:00.000Z",
+			issue: `https://github.com/geut/otto/issues/${100 + i}`,
+			waiting: null,
+		}));
+		otto.setFactoryReachable(true);
+		await otto.refreshView({ readAt: Date.now(), tickets, agents: [] });
+		for (const fresh of [/^otto The factory as of \d\d:\d\d UTC \(/, /^otto \[Not live: no factory bridge is linked/]) {
+			// As `main.ts` wires them.
+			const prompt = createPrompt(
+				(text) => view.say({ text, waitForAnswer: true }, context),
+				() => {},
+				() => {},
+			);
+			const draw = () => {
+				prompt.onEntries(view.entries.value);
+				return screen(
+					{
+						live: true,
+						reach: view.reach.value,
+						entries: view.entries.value,
+						answering: false,
+						answer: "",
+						needsYou: view.needsYou.value,
+						...prompt.state,
+					},
+					{ columns: 80, rows: 24 },
+				);
+			};
+			draw();
+			prompt.onInput("/factory\r");
+			const pages = [await until(draw, (lines) => lines.at(-2)?.startsWith("Page 1 of ") === true)];
+			while (pages.at(-1)?.at(-2)?.endsWith("Enter for more")) {
+				prompt.onInput("\r");
+				pages.push(draw());
+			}
+			expect(pages.length).toBeGreaterThan(4);
+			const reply = view.entries.value.at(-1)?.text ?? "";
+			for (const page of pages) {
+				expect(page.length).toBeLessThanOrEqual(24);
+				expect(page[2]).toMatch(fresh);
+				// The pane wraps anywhere, also within a word.
+				expect(page.join("").replace(/\s/g, "")).toContain((reply.split("\n")[0] ?? "?").replace(/\s/g, ""));
+			}
+			const rows = pages.flat();
+			for (const { displayRef, issue } of tickets) {
+				expect(rows.filter((row) => row.includes(`- ${displayRef} `))).toHaveLength(1);
+				expect(rows.filter((row) => row.includes(`](${issue})`))).toHaveLength(1);
+			}
+			// Enter on the last page goes back to the Conversation, where the reply's end keeps how fresh it is too.
+			prompt.onInput("\r");
+			const back = draw();
+			expect(back.at(-2)).not.toContain("Page");
+			expect(back[2]).toMatch(fresh);
+			otto.setFactoryReachable(false);
+		}
+	});
+
 	it("re-exposes Otto's Conversation to the TUI, answers streaming, and links only while it runs", async () => {
 		const { otto, dial, links } = await ottoInMemory();
 		await otto.say({ sayId: toSayId("s1"), text: "before the tui" });
@@ -1598,6 +1671,20 @@ describe("the TUI's screen", () => {
 		prompt.onInput("hello\r");
 		prompt.onEntries([...old, ...pair("2", "new"), ...pair("3", "newer")]);
 		expect(prompt.state.show).toBeUndefined();
+	});
+
+	it("never shows a page of a /factory reply without how fresh it is, however short the pane", () => {
+		const label =
+			"[Not live: no factory bridge is linked. This is Otto's last view of the factory, as of 09:58 UTC (2 minutes ago).]";
+		const reply = `${label}\n${Array.from({ length: 9 }, (_, i) => `- ticket ${i}`).join("\n")}`;
+		const entries = [{ id: "1", who: "otto" as const, text: reply }];
+		for (let rows = 4; rows <= 12; rows += 1) {
+			for (let page = 0; page < 10; page += 1) {
+				const lines = screen({ ...base, entries, show: { reply, page } }, { columns: 60, rows });
+				expect(lines.length).toBeLessThanOrEqual(rows);
+				if (lines.some((line) => line.includes("- ticket"))) expect(lines[2]).toContain("[Not live");
+			}
+		}
 	});
 
 	it("keeps a Needs you's headline in view when its line is cut at the top", () => {

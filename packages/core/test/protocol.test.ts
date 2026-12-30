@@ -117,7 +117,7 @@ describe("protocol", () => {
 	});
 
 	it("carries Otto's reads and the bridge's results", () => {
-		expect(PROTOCOL_VERSION).toBe(6);
+		expect(PROTOCOL_VERSION).toBe(7);
 		expect(READ_NAMES).toEqual(["status", "ticket", "stats", "activity"]);
 		expect(parseOttoMessage('{"type":"read","requestId":"r1","read":"status","params":{}}')).toEqual({
 			type: "read",
@@ -216,15 +216,20 @@ describe("protocol", () => {
 			revision: 7,
 			ticket: "geut-otto-8-3e8e6d10",
 			kind: "failure",
+			identity: "0".repeat(64),
 			data,
 			readAt: 1,
 		};
 		expect(parseBridgeMessage(JSON.stringify(judgment))).toEqual(judgment);
+		const linked = { ...judgment, issue: "https://github.com/geut/otto/issues/8", pullRequest: "https://x.test/9" };
+		expect(parseBridgeMessage(JSON.stringify(linked))).toEqual(linked);
 		for (const bad of [
 			{ ...judgment, kind: "gossip" },
 			{ ...judgment, revision: -1 },
 			{ ...judgment, ticket: "" },
 			{ ...judgment, identity: "abc" },
+			{ ...judgment, issue: "http://github.com/geut/otto/issues/8" },
+			{ ...judgment, identity: undefined },
 			{ ...judgment, readAt: undefined },
 			{ ...judgment, data: { ...data, ticket: { ...data.ticket, sessionFile: "/home/owner/x.jsonl" } } },
 		]) {
@@ -233,6 +238,46 @@ describe("protocol", () => {
 		expect(parseOttoMessage('{"type":"judged","revision":7}')).toEqual({ type: "judged", revision: 7 });
 		expect(parseOttoMessage('{"type":"judged"}')).toBeUndefined();
 		expect(parseBridgeMessage('{"type":"judged","revision":7}')).toBeUndefined();
+	});
+
+	it("carries a Factory view, whose links are only https: URLs", () => {
+		const ticket = {
+			key: "geut-otto-8-3e8e6d10",
+			title: "Judgment events",
+			stage: "work",
+			status: "waiting_for_user",
+			statusReason: null,
+			needsUser: true,
+			progress: { done: 0, total: 3, current: null },
+			updatedAt: "2026-12-18T10:00:00.000Z",
+			issue: "https://github.com/geut/otto/issues/8",
+			waiting: { kind: "question", identity: "0".repeat(64), question: "USD or tokens?" },
+		};
+		const view = (fields: object) =>
+			JSON.stringify({ type: "view", view: { readAt: 1, tickets: [{ ...ticket, ...fields }], agents: [] } });
+		for (const good of [
+			{},
+			{ waiting: null },
+			{ waiting: "unknown" },
+			{ pullRequest: "https://github.com/geut/otto/pull/9" },
+		]) {
+			expect(parseBridgeMessage(view(good))).toEqual(JSON.parse(view(good)));
+		}
+		for (const bad of [
+			{ issue: "http://github.com/geut/otto/issues/8" },
+			{ pullRequest: "/home/owner/x.json" },
+			{ waiting: undefined },
+			{ waiting: { ...ticket.waiting, identity: "geut-otto-8-3e8e6d10 question attention:a1" } },
+			{ sessionFile: "/home/owner/x.jsonl" },
+		]) {
+			expect(parseBridgeMessage(view(bad))).toBeUndefined();
+		}
+		expect(parseBridgeMessage('{"type":"view_failed"}')).toEqual({ type: "view_failed" });
+		expect(parseBridgeMessage('{"type":"view_failed","why":"/home/owner"}')).toBeUndefined();
+		// Protocol 6's message is gone.
+		expect(
+			parseBridgeMessage(JSON.stringify({ type: "status", data: { tickets: [], more: false, agents: [] } })),
+		).toBeUndefined();
 	});
 
 	it("makes a say ID only from a string that can be one", () => {

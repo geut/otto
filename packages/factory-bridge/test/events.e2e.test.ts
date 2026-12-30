@@ -96,7 +96,7 @@ async function setUp() {
 }
 
 describe("otto link follows the factory's events", () => {
-	it("records judgment events once each, shows them in otto status, and resumes after a restart", async () => {
+	it("records judgments and their latest confirmations, shows them in status, and resumes after a restart", async () => {
 		const { ottoServer, factory, home, link, status, file, until, ticketReads, output } = await setUp();
 		factory.emit("card", null); // before the first run: not handled, the stream starts from now
 		const first = await link();
@@ -114,12 +114,16 @@ describe("otto link follows the factory's events", () => {
 		await until(() => expect(file().revision).toBe(5));
 		expect(
 			file().judgments.map(({ revision, ticket, kind }: Record<string, unknown>) => [revision, ticket, kind]),
-		).toEqual([[2, QUESTION, "question"]]);
+		).toEqual([
+			[2, QUESTION, "question"],
+			[3, QUESTION, "question"],
+		]);
+		expect(file().judgments[1].confirmation).toBe(true);
 		expect(file().judgments[0].data.ticket).toMatchObject({ key: QUESTION, status: "waiting_for_user" });
 		expect(file().judgments[0].data.attention).toEqual([
 			{ kind: "agent_question", status: "open", question: "agent_question q1?" },
 		]);
-		expect(await status()).toMatch(/^events following, last revision 5, 1 judgment event waits$/m);
+		expect(await status()).toMatch(/^events following, last revision 5, 2 judgment events wait$/m);
 
 		// Stopped while the factory emits events; started again, it handles each of them once, and none before.
 		await first.stop();
@@ -128,7 +132,7 @@ describe("otto link follows the factory's events", () => {
 		setTicket(factory, LIMIT, { status: "paused", attention: [attentionItem("l1", "policy_limit")] });
 		factory.emit("worktree_failed", FAILED);
 		factory.emit("stop", LIMIT);
-		factory.emit("validation_finished", QUESTION); // still the same question: no second judgment
+		factory.emit("validation_finished", QUESTION); // still the same question: a newer confirmation
 		await link();
 		await until(() => expect(file().revision).toBe(8));
 		expect(
@@ -137,10 +141,12 @@ describe("otto link follows the factory's events", () => {
 			[2, QUESTION, "question"],
 			[6, FAILED, "failure"],
 			[7, LIMIT, "limit"],
+			[8, QUESTION, "question"],
 		]);
+		expect(file().judgments[3].confirmation).toBe(true);
 		expect(ticketReads(QUESTION) - readsBefore.question).toBe(1);
 		expect(ticketReads(ACTIVE) - readsBefore.active).toBe(0);
-		expect(await status()).toMatch(/^events following, last revision 8, 3 judgment events wait$/m);
+		expect(await status()).toMatch(/^events following, last revision 8, 4 judgment events wait$/m);
 
 		const streams = factory.requests.filter(({ path }) => path.startsWith("/v1/events"));
 		expect(streams.map(({ path }) => path)).toEqual(["/v1/events", "/v1/events?since=5"]);
@@ -152,10 +158,11 @@ describe("otto link follows the factory's events", () => {
 		expect(statSync(join(home, "events.json")).mode & 0o777).toBe(0o600);
 		const shown = [readFileSync(join(home, "events.json"), "utf8"), output(), await status()].join("\n");
 		expect(shown).not.toContain(FACTORY_TOKEN);
-		// Otto gets each run's handshake and directory, whether the bridge reaches the factory, the judgment events, and the status after
-		// routine events; this one never acknowledges the judgment events, so they all wait.
+		// Otto gets each run's handshake and directory, whether the bridge reaches the factory, the judgment events, and
+		// Factory views after its welcome and routine events; this one never acknowledges the judgment events, so they
+		// all wait.
 		expect(new Set(ottoServer.received.map((frame) => JSON.parse(frame).type))).toEqual(
-			new Set(["hello", "project", "factory_reach", "judgment", "status"]),
+			new Set(["hello", "project", "factory_reach", "judgment", "view"]),
 		);
 		expect(ottoServer.received.join("\n")).not.toContain(FACTORY_TOKEN);
 	});
