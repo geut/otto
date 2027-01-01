@@ -201,6 +201,35 @@ describe("Otto in its Durable Object, through the factory bridge", () => {
 		}
 	});
 
+	it("serves each line with the time it was recorded, the same on a later link", async () => {
+		const before = Date.now();
+		const chord = await chordClient();
+		const entries = () => chord.conversation.entries.value;
+		let seen: ReturnType<typeof entries>;
+		try {
+			await chord.conversation.say({ text: "/needs", waitForAnswer: true }, BACKGROUND_CONTEXT);
+			await chord.until("otto: No Needs you is open.");
+			seen = entries();
+		} finally {
+			await chord.close();
+		}
+		// The owner's lines and the model's answers from the tests before, then the command and its reply.
+		expect(seen.length).toBeGreaterThan(2);
+		for (const { at } of seen) expect(at).toBeLessThanOrEqual(Date.now());
+		expect(seen[0]?.at).toBeLessThan(before);
+		const [line, reply] = seen.slice(-2);
+		expect(line).toMatchObject({ who: "owner", text: "/needs" });
+		expect(line?.at).toBeGreaterThanOrEqual(before);
+		expect(reply?.at).toBe(line?.at);
+		const later = await chordClient();
+		try {
+			// Otto's answers show once their reads are looked up, just after the link binds.
+			await expect.poll(() => later.conversation.entries.value, { timeout: 10_000 }).toEqual(seen);
+		} finally {
+			await later.close();
+		}
+	});
+
 	it("hibernates once the Chord link closes, with the bridge still linked", async () => {
 		const linkedTimes = () => bridge.output().split("linked to Otto at").length - 1;
 		const chord = await chordClient();

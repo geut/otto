@@ -186,17 +186,29 @@ export const ImageOutcome = union([
 export type ImageOutcome = Static<typeof ImageOutcome>;
 
 /**
- * The Conversation's lines from version 5: `image` marks one that carries an image, which `images` describes. Earlier
- * versions get such a line as `withImageMarker` words it.
+ * The Conversation's lines in versions 5 and 6: `image` marks one that carries an image, which `images` describes.
+ * Earlier versions get such a line as `withImageMarker` words it.
  */
-export const entriesState = arr(obj({ id: str(), who: oneOf("owner", "otto"), text: str(), image: opt(bool()) }));
-type MarkedLine = Static<typeof entriesState>[number];
+const entriesStateV5 = arr(obj({ id: str(), who: oneOf("owner", "otto"), text: str(), image: opt(bool()) }));
+
+/**
+ * The Conversation's lines from version 7: also `at`, when each was recorded (epoch milliseconds, Otto's clock). A line
+ * has none when no time was recorded with it, as for those Otto wrote itself before version 7: never a guess.
+ */
+export const entriesState = arr(
+	obj({ id: str(), who: oneOf("owner", "otto"), text: str(), image: opt(bool()), at: opt(int({ min: 0 })) }),
+);
+export type ConversationLine = Static<typeof entriesState>[number];
+
+/** A line for a version 5 or 6 client: without its time. */
+export const withoutTime = ({ at: _, ...line }: ConversationLine): Static<typeof entriesStateV5>[number] => line;
 
 /**
  * A line for a client that shows text only: one that carries an image starts with `[image]`, before its note. Only
- * words: a client that can show the image goes by `images`, never by this text, which an owner may type too.
+ * words: a client that can show the image goes by `images`, never by this text, which an owner may type too. Its time is
+ * left out as well.
  */
-export function withImageMarker({ image, ...line }: MarkedLine): Static<typeof Line> {
+export function withImageMarker({ image, at: _, ...line }: ConversationLine): Static<typeof Line> {
 	return image ? { ...line, text: line.text === "" ? "[image]" : `[image] ${line.text}` } : line;
 }
 
@@ -242,10 +254,17 @@ const ConversationV4 = evolve(ConversationV3, (e) =>
 
 const ConversationV5 = evolve(ConversationV4, (e) =>
 	e
-		.state("entries", entriesState)
+		.state("entries", entriesStateV5)
 		.addState("images", imagesState)
 		.addMethod("sayImage", ImageRequest, ImageOutcome)
 		.addMethod("readImage", obj({ line: str() }), ImageRead),
+);
+
+const ConversationV6 = evolve(ConversationV5, (e) =>
+	e
+		.result("answerNeedsYou", AnswerOutcome)
+		.addMethod("dismissNeedsYou", DismissRequest, arr(Dismissal))
+		.addMethod("needsYouStatus", obj({ needsYou: arr(str({ min: 1 })) }), arr(NeedsYouStatus)),
 );
 
 /**
@@ -256,7 +275,8 @@ const ConversationV5 = evolve(ConversationV4, (e) =>
  * still binds clients of the earlier versions (`accepts`): an added member needs no mapping, as they never see it, and
  * versions 1–4 get a line that carries an image with a marker in its text (`withImageMarker`). Version 6 adds
  * `dismissNeedsYou`, `needsYouStatus`, and the `dismissed` outcome of `answerNeedsYou`. Versions 4 and 5 get
- * `dismissed` as `already_answered`.
+ * `dismissed` as `already_answered`. Version 7 adds `at` to the lines in `entries`, when each was recorded, which
+ * versions 1–6 get without it.
  *
  * `answerNeedsYou` answers one Needs you, as the owner's `/answer` line does (the line and Otto's reply show in
  * `entries`), and resolves to what it came to. A call whose result was lost is made again with the same `requestId`.
@@ -269,12 +289,7 @@ const ConversationV5 = evolve(ConversationV4, (e) =>
  * item stands, with the answer recorded for an answered one, in the order named, also when its lines are no longer in
  * `entries`.
  */
-export const Conversation = evolve(ConversationV5, (e) =>
-	e
-		.result("answerNeedsYou", AnswerOutcome)
-		.addMethod("dismissNeedsYou", DismissRequest, arr(Dismissal))
-		.addMethod("needsYouStatus", obj({ needsYou: arr(str({ min: 1 })) }), arr(NeedsYouStatus)),
-);
+export const Conversation = evolve(ConversationV6, (e) => e.state("entries", entriesState));
 
 /**
  * `text` as literal characters: line breaks stay, a tab becomes spaces, and every other control character (C0, DEL, C1:

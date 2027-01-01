@@ -18,12 +18,14 @@ export type Line = {
 	readonly text: string;
 	/** Whether it carries an image. `images` describes the image, and may come after the line. */
 	readonly image?: boolean;
+	/** When it was recorded (ms since the epoch, Otto's clock); none when no time was recorded with it. */
+	readonly at?: number;
 };
 
 /**
  * A line as the phone draws it: `heads` are the lines shown above its text, apart from it (a judgment event's headline,
  * then the Snapshot label saying what isn't live and how old it is); `body` is the rest. `image` is the image an owner's
- * line carries, shown above its text.
+ * line carries, shown above its text. `at` is when it was recorded, if known.
  */
 export type LineView = {
 	readonly id: string;
@@ -31,6 +33,7 @@ export type LineView = {
 	readonly heads: readonly { readonly kind: "headline" | "label"; readonly text: string }[];
 	readonly body: string;
 	readonly image?: LineImage;
+	readonly at?: number;
 };
 
 /** The characters that set the direction of the text around them, and so can show it in another order than it has. */
@@ -44,7 +47,13 @@ export const visible = (text: string) => literal(text).replace(BIDI_CONTROLS, es
 
 /** A line's parts, Otto's with control characters visible (`visible`). Only Otto's lines have heads: an owner's line that looks like one is just text. So is one that looks like it had an image: only Otto's `images` say so (`image`). */
 export function lineView(line: Line, image?: LineImage): LineView {
-	const plain: LineView = { id: line.id, who: line.who, heads: [], body: line.text };
+	const plain: LineView = {
+		id: line.id,
+		who: line.who,
+		heads: [],
+		body: line.text,
+		...(line.at === undefined ? {} : { at: line.at }),
+	};
 	if (line.who !== "otto") return image === undefined ? plain : { ...plain, image };
 	const text = visible(line.text);
 	const rows = text.split("\n");

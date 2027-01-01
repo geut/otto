@@ -119,9 +119,11 @@ export function judgmentHeadlineOf(entry: EntryRecord): string | undefined {
 
 /**
  * The entry kind a judgment event past the daily budget is placed as: a write the model never sees and that starts no
- * run, shown as Otto's line with its headline and a note that it was held. Same data as a judgment entry.
+ * run, shown as Otto's line with its headline and a note that it was held. Same data as a judgment entry, and `at`.
  */
 export const HELD_JUDGMENT_ENTRY = "otto.judgment-held";
+/** `at`: when it was written (the Harness clock), as no message says it; absent in an entry kept before it was. */
+export type HeldJudgmentEntryData = JudgmentEntryData & { at?: number };
 
 /** The note under a held judgment event's headline. */
 export const HELD_NOTE = "Held for today's budget: Otto didn't look into it. Ask about it if you want it looked into.";

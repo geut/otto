@@ -20,6 +20,8 @@ import { DismissAll, pickerEntries, pickerText, type Suggestion, step, suggestio
 import { Pictures } from "./pictures.ts";
 import { checkSession, START_URL } from "./session.ts";
 import { SettingsScreen } from "./settings.ts";
+import { showTimesOnSwipe } from "./swipe.ts";
+import { clockIn, type DayStart, zoneNow } from "./times.ts";
 import { bodyParts, type LineView, lineView, Outbox, type Said, toolViews, visible } from "./view.ts";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -67,6 +69,7 @@ const activityAge = $<HTMLParagraphElement>("activity-age");
 const activityNews = $<HTMLParagraphElement>("activity-news");
 const activityNeedsYou = $<HTMLButtonElement>("activity-needs-you");
 const activityGroups = $<HTMLElement>("activity-groups");
+const clockIcon = $<HTMLTemplateElement>("clock-icon");
 
 const said = new Outbox<Attached>();
 const answers = new Answers();
@@ -86,10 +89,69 @@ function lineNode(line: LineView, name: string, writing = false): HTMLLIElement 
 	item.dataset.id = line.id;
 	if (line.id === marked) mark(item);
 	item.append(element("span", "who", line.who === "owner" ? YOU : name));
+	if (line.at !== undefined) item.append(...timeNodes(item, line.id, line.at));
 	for (const head of line.heads) item.append(element("p", head.kind, head.text));
 	if (line.image !== undefined) item.append(pictures.frame(line.image));
 	if (line.body !== "") item.append(bodyNode(line, writing));
 	return item;
+}
+
+/** Words the lines' times where the owner is now. */
+let clock = clockIn(zoneNow());
+/** The lines whose exact date and time the owner has shown: kept when one is drawn again. */
+const timesShown = new Set<string>();
+
+/**
+ * When the line `id`, drawn as `item`, was recorded, and the control that shows its exact date and time. A screen reader
+ * gets the exact one whether it shows or not. `app.css` decides where the compact one shows; neither adds any height. The
+ * last one is what a swipe shows beside the line.
+ */
+function timeNodes(item: HTMLLIElement, id: string, at: number): HTMLElement[] {
+	const { datetime, short, exact } = clock.time(at);
+	const when = element("time", "when");
+	when.dateTime = datetime;
+	when.id = `when-${id}`;
+	const compact = element("span", "short", short);
+	compact.setAttribute("aria-hidden", "true");
+	when.append(compact, element("span", "exact", exact));
+	const toggle = element("button", "show-time");
+	toggle.type = "button";
+	toggle.setAttribute("aria-label", "Show timestamp");
+	toggle.setAttribute("aria-describedby", when.id);
+	toggle.append(clockIcon.content.cloneNode(true));
+	const show = (shown: boolean) => {
+		item.classList.toggle("time-shown", shown);
+		toggle.setAttribute("aria-pressed", String(shown));
+	};
+	show(timesShown.has(id));
+	toggle.addEventListener("click", () => {
+		if (!timesShown.delete(id)) timesShown.add(id);
+		show(timesShown.has(id));
+	});
+	const arrived = element("span", "arrived");
+	arrived.setAttribute("aria-hidden", "true");
+	arrived.append(element("span", "", short));
+	item.classList.add("timed");
+	return [when, toggle, arrived];
+}
+
+/** The dividers drawn, each by the line it is above: kept while that line starts a day. */
+let dividers = new Map<string, HTMLLIElement>();
+
+function dividerNode(line: string, { day, label }: DayStart): HTMLLIElement {
+	const node = dividers.get(line) ?? element("li", "day");
+	const date = node.querySelector("time") ?? node.appendChild(element("time", ""));
+	if (date.dateTime !== day) date.dateTime = day;
+	if (date.textContent !== label) date.textContent = label;
+	return node;
+}
+
+/** At the next local midnight, what is "Today" is worded again. */
+let midnight: ReturnType<typeof setTimeout> | undefined;
+function wordDaysAtMidnight(now: Date): void {
+	clearTimeout(midnight);
+	const next = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+	midnight = setTimeout(() => render(), next.getTime() - now.getTime() + 1_000);
 }
 
 /** A line's body: text as written, and Otto's links as their labels, each opening outside the app. */
@@ -246,6 +308,7 @@ for (const event of ["wheel", "touchstart", "keydown"] as const) {
 	conversation.addEventListener(event, unpin, { passive: true });
 }
 input.addEventListener("focus", unpin);
+showTimesOnSwipe(conversation, $("lines"));
 
 const lineOf = (id: string) => log.querySelector<HTMLLIElement>(`[data-id="${CSS.escape(id)}"]`);
 
@@ -695,16 +758,32 @@ function render(state: PhoneState = phone.state): void {
 	const next = new Map<string, string>();
 	const nodes: HTMLLIElement[] = [];
 	const drawn: HTMLLIElement[] = [];
+	const zone = zoneNow();
+	if (zone !== clock.zone) clock = clockIn(zone);
 	for (const entry of state.entries) {
 		const image = images.get(entry.id);
-		const drawnAs = `${image === undefined ? "text" : "image"}:${entry.text}`;
+		const drawnAs = `${image === undefined ? "text" : "image"}:${entry.at === undefined ? "" : `${entry.at} ${zone}`}:${entry.text}`;
 		next.set(entry.id, drawnAs);
 		const old = rendered.get(entry.id) === drawnAs ? lineOf(entry.id) : null;
 		const node = old ?? lineNode(lineView(entry, image), state.name);
 		if (old === null) drawn.push(node);
 		nodes.push(node);
 	}
-	place(log, nodes);
+	// Dividers are apart from `nodes`, which go with `state.entries` one to one.
+	const now = new Date();
+	const days = clock.days(state.entries, now.getTime());
+	const nextDividers = new Map<string, HTMLLIElement>();
+	const rows = nodes.flatMap((node, i) => {
+		const start = days.get(i);
+		const id = state.entries[i]?.id;
+		if (start === undefined || id === undefined) return [node];
+		const divider = dividerNode(id, start);
+		nextDividers.set(id, divider);
+		return [divider, node];
+	});
+	dividers = nextDividers;
+	wordDaysAtMidnight(now);
+	place(log, rows);
 	for (const node of drawn) fitBodies(ottoBodies(node));
 	rendered = next;
 
@@ -1118,6 +1197,7 @@ if (viewport) {
 		root.setProperty("--visible-top", `${viewport.offsetTop}px`);
 		// Not a media query: on iOS those don't see the keyboard.
 		document.body.toggleAttribute("data-short", viewport.height <= SHORT);
+		document.body.toggleAttribute("data-zoomed", viewport.scale > 1.01);
 		if (pinned !== undefined) toMarked();
 		else if (follow) toEnd();
 	};

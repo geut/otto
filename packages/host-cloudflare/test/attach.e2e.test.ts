@@ -67,12 +67,12 @@ const removeButton = (page: Page) => page.getByRole("button", { name: "Remove th
 const sendButton = (page: Page) => page.getByRole("button", { name: "Send", exact: true });
 const thumbnail = (page: Page) => page.getByRole("region", { name: "Attached image" }).locator("img");
 const failed = (page: Page) => page.locator("#outbox .said.failed");
-/** The lines' text, without what each says of its image. */
+/** The lines' text, without their times and what each says of its image. */
 const lines = (page: Page) =>
 	page.locator("#log .line").evaluateAll((all) =>
 		all.map((line) => {
 			const copy = line.cloneNode(true) as HTMLElement;
-			for (const image of copy.querySelectorAll(".image")) image.remove();
+			for (const other of copy.querySelectorAll(".image, .when, .arrived")) other.remove();
 			return copy.textContent ?? "";
 		}),
 	);

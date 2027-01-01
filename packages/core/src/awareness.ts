@@ -402,8 +402,8 @@ export function updateText(changes: readonly Change[], initiative: number): stri
 
 /** The entry kind of an update: a write the model never sees and that starts no run, shown as Otto's line. */
 export const AWARENESS_ENTRY = "otto.awareness-update";
-/** `readAt`: of the view it tells of; absent in an entry kept before it was. */
-export type AwarenessEntryData = { text: string; readAt?: number };
+/** `readAt`: of the view it tells of. `at`: when it was written (the Harness clock). Each absent in an entry kept before it was. */
+export type AwarenessEntryData = { text: string; readAt?: number; at?: number };
 
 const updateKey = (readAt: number) => `update:${readAt}`;
 

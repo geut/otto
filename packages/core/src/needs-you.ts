@@ -96,11 +96,14 @@ const ANSWER_KEY = "answer";
 
 /** The entry a Needs you is shown as: a line of Otto's that no model sees and that starts no run. */
 export const NEEDS_YOU_ENTRY = "otto.needs-you";
-export type NeedsYouEntryData = Pick<NeedsYouItem, "id" | "decision" | "options" | "reasoning">;
+export type NeedsYouEntryData = Pick<NeedsYouItem, "id" | "decision" | "options" | "reasoning"> & {
+	/** When it was asked (the Harness clock), the time of its line; absent in an entry kept before it was. */
+	at?: number;
+};
 
 /** The entry the answer's follow-up input is placed as: the model sees the resume prompt; it starts a run. */
 export const NEEDS_YOU_RESUME_ENTRY = "otto.needs-you-resume";
-export type NeedsYouResumeData = NeedsYouEntryData & { answer: { option?: number; text: string } };
+export type NeedsYouResumeData = Omit<NeedsYouEntryData, "at"> & { answer: { option?: number; text: string } };
 
 /** The request ID of a Needs you's follow-up input: one resume per Needs you, also after a restart. */
 export const needsYouRequestId = (id: string) => `needs-you:${id}`;
@@ -238,13 +241,14 @@ export async function raiseNeedsYou(tx: Tx, conversation: Admitter, ask: RaiseNe
 	if (known !== undefined) return itemOf(known);
 	if (ask.options.length < 2) throw new Error("a Needs you has at least two options");
 	const name = await nameIn(tx);
-	const data: NeedsYouEntryData = {
+	const data = {
 		id: ask.id,
 		decision: ask.decision,
 		options: [...ask.options],
 		reasoning: ask.reasoning,
 	};
-	await conversation.admit(tx, { type: "write", entry: { kind: NEEDS_YOU_ENTRY, data } });
+	const entry: NeedsYouEntryData = { ...data, at: ask.askedAt };
+	await conversation.admit(tx, { type: "write", entry: { kind: NEEDS_YOU_ENTRY, data: entry } });
 	const taskId: TaskId = await tx.createTask(
 		NeedsYouWaiter,
 		{ id: ask.id, conversationId: conversation.id },

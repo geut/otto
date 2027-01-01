@@ -807,8 +807,11 @@ export const digestPush = (push: { title: string; body: string }, dueAt: number)
 
 /** The entry a Digest is written as: a line of Otto's, which no model sees and which starts no run. */
 export const DIGEST_ENTRY = "otto.digest";
-/** `text` is the Digest without its proposal. `run` when the model is asked for one: the Digest's time and the stats. */
-export type DigestEntryData = { text: string; run?: { due: number; stats: string } };
+/**
+ * `text` is the Digest without its proposal. `run` when the model is asked for one: the Digest's time and the stats.
+ * `at`: when it was written (the Harness clock); absent in an entry kept before it was.
+ */
+export type DigestEntryData = { text: string; run?: { due: number; stats: string }; at?: number };
 
 /** How a Digest ends that the daily budget left without a run, when it was posted or just after. */
 export const NO_PROPOSAL_TODAY = "No proposal today: Otto's daily budget is spent, so it didn't look for one.";

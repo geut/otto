@@ -121,7 +121,8 @@ export const budgetNotice = (day: string, spent: number, limit: number) =>
 
 /** The entry the budget notice is written as: a line of Otto's, which no model sees and which starts no run. */
 export const BUDGET_NOTICE_ENTRY = "otto.budget-notice";
-export type BudgetNoticeData = { text: string };
+/** `at`: when it was written (the Harness clock); absent in an entry kept before it was. */
+export type BudgetNoticeData = { text: string; at?: number };
 
 /** The text of a budget notice entry; undefined for any other entry. */
 export function budgetNoticeOf(entry: EntryRecord): string | undefined {
@@ -147,6 +148,8 @@ export type OwnerCommandData = {
 	dismissals?: Dismissal[];
 	/** The Needs you whose answer this line recorded: the same request again sees to the delivery of that one alone. */
 	needsYou?: string;
+	/** When it was written (the Harness clock), for the line, the reply and the notice; absent in an entry kept before it was. */
+	at?: number;
 };
 
 const recordedOutcome = compile(AnswerOutcome);

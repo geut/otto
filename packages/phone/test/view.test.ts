@@ -38,6 +38,13 @@ describe("a line's parts", () => {
 		});
 	});
 
+	it("keeps when it was recorded, and has no time when none was", () => {
+		for (const who of ["owner", "otto"] as const) {
+			expect(lineView({ id: "6", who, text: "timed", at: 0 }).at).toBe(0);
+			expect("at" in lineView({ id: "6", who, text: "old" })).toBe(false);
+		}
+	});
+
 	it("leaves a line without them, and any owner line, whole", () => {
 		expect(lineView({ id: "4", who: "otto", text: "plain\n[Not live: x]" })).toMatchObject({
 			heads: [],
