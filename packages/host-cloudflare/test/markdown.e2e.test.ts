@@ -327,6 +327,8 @@ describe("Otto's lines in the Markdown font", () => {
 			await page.evaluate(() => {
 				const sheet = document.styleSheets[0] as CSSStyleSheet;
 				sheet.insertRule("#log > :not(:last-child) { display: none }", sheet.cssRules.length);
+				// Drawn beside the line on purpose.
+				sheet.insertRule(".show-time, .when { visibility: hidden }", sheet.cssRules.length);
 			});
 			const line = await body.locator("..").boundingBox();
 			if (line === null) throw new Error("no line");

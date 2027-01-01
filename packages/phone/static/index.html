@@ -49,10 +49,13 @@
 		<!-- What becomes of each answer to a Needs you, for a screen reader: its line shows it too. -->
 		<p id="answered" class="visually-hidden" role="status" aria-live="polite"></p>
 		<main>
-			<ol id="log" aria-label="Conversation" aria-live="polite"></ol>
-			<section id="answer" class="answering" aria-label="Otto's answer, as Otto writes it" hidden></section>
-			<ol id="tools" aria-label="Tools Otto is running"></ol>
-			<ol id="outbox" aria-label="Your lines not yet in the Conversation"></ol>
+			<!-- What a left swipe slides, to show the lines' times. -->
+			<div id="lines">
+				<ol id="log" aria-label="Conversation" aria-live="polite"></ol>
+				<section id="answer" class="answering" aria-label="Otto's answer, as Otto writes it" hidden></section>
+				<ol id="tools" aria-label="Tools Otto is running"></ol>
+				<ol id="outbox" aria-label="Your lines not yet in the Conversation"></ol>
+			</div>
 		</main>
 		<form id="composer" autocomplete="off">
 			<!-- The commands that start as the typed text does; the focus stays in the text, and arrow keys choose. -->
@@ -197,6 +200,8 @@
 			<!-- biome-ignore lint/a11y/noNoninteractiveTabindex: it scrolls, so the keyboard must reach it. -->
 			<section id="viewer-image" class="viewer-image" aria-label="The image, which scrolls" tabindex="0"></section>
 		</dialog>
+		<!-- What a line's "Show timestamp" shows. -->
+		<template id="clock-icon"><svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M12 6.5V12l3.5 2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" /><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2" /></svg></template>
 		<noscript>Otto's app needs JavaScript.</noscript>
 	</body>
 </html>

@@ -126,6 +126,7 @@ import {
 import {
 	DIGEST_RUN_ENTRY,
 	HELD_JUDGMENT_ENTRY,
+	type HeldJudgmentEntryData,
 	isInputEntry,
 	JUDGMENT_ENTRY,
 	type JudgmentEntryData,
@@ -658,7 +659,14 @@ export class Otto {
 					const id = await this.#root.admit(
 						tx,
 						held
-							? { type: "write", requestId, entry: { kind: HELD_JUDGMENT_ENTRY, data } }
+							? {
+									type: "write",
+									requestId,
+									entry: {
+										kind: HELD_JUDGMENT_ENTRY,
+										data: { ...data, at: this.#harnessNow() } satisfies HeldJudgmentEntryData,
+									},
+								}
 							: { type: "input", content: judgmentPrompt(event), requestId, entry: { kind: JUDGMENT_ENTRY, data } },
 					);
 					await keep();
@@ -713,7 +721,8 @@ export class Otto {
 			if (changes.length === 0) return;
 			const requestId = awarenessRequestId(view.readAt, changes);
 			if ((await tx.submissionByRequest(this.#root.id, requestId)) !== undefined) return;
-			const data: AwarenessEntryData = { text: updateText(changes, initiative), readAt: view.readAt };
+			const text = updateText(changes, initiative);
+			const data: AwarenessEntryData = { text, readAt: view.readAt, at: this.#harnessNow() };
 			await this.#root.admit(tx, { type: "write", requestId, entry: { kind: AWARENESS_ENTRY, data } });
 		}, context);
 	}
@@ -1055,7 +1064,7 @@ export class Otto {
 	async #notice(tx: Tx, { day, spent, limit, budget }: Spend): Promise<boolean> {
 		if (budget.notified) return false;
 		budget.notified = true;
-		const data: BudgetNoticeData = { text: budgetNotice(day, spent, limit) };
+		const data: BudgetNoticeData = { text: budgetNotice(day, spent, limit), at: this.#harnessNow() };
 		await this.#root.admit(tx, { type: "write", entry: { kind: BUDGET_NOTICE_ENTRY, data } });
 		return true;
 	}
@@ -1187,15 +1196,16 @@ export class Otto {
 					snapshotNow: this.#harnessNow(),
 					name: await nameIn(tx),
 				});
-				let data: DigestEntryData = { text: digest.text };
+				const at = this.#harnessNow();
+				let data: DigestEntryData = { text: digest.text, at };
 				if (digest.push !== undefined) {
 					// A proposal or none, decided on the spend as of this commit, as for a judgment event (`#judge`).
 					const state = await this.#spendIn(tx);
 					const held = reached(state.spent, state.limit);
 					if (held && (await this.#notice(tx, state))) return "again";
 					data = held
-						? { text: endedWith(digest.text, NO_PROPOSAL_TODAY) }
-						: { text: digest.text, run: { due, stats: digestStats(activity) } };
+						? { text: endedWith(digest.text, NO_PROPOSAL_TODAY), at }
+						: { text: digest.text, run: { due, stats: digestStats(activity) }, at };
 				}
 				const pushes = digest.push !== undefined && ((await tx.doc(PushDoc)) as PushValue).subscriptions.length > 0;
 				const starts = pushes || data.run !== undefined;
@@ -1373,7 +1383,7 @@ export class Otto {
 				if (unlessDismissed && data.outcome?.result === "dismissed") return data;
 				await this.#root.admit(tx, {
 					type: "write",
-					entry: { kind: OWNER_COMMAND_ENTRY, data },
+					entry: { kind: OWNER_COMMAND_ENTRY, data: { ...data, at: this.#harnessNow() } satisfies OwnerCommandData },
 					...(requestId === undefined ? {} : { requestId }),
 				});
 				return data;

@@ -22,6 +22,7 @@ import {
 	answerOutcomeV4,
 	COMMAND_REPLY_ID_SUFFIX,
 	Conversation,
+	type ConversationLine,
 	type Dismissal,
 	type DismissRequest,
 	type ImageOutcome,
@@ -35,6 +36,7 @@ import {
 	type OttoPrincipal,
 	type RunningTool,
 	withImageMarker,
+	withoutTime,
 } from "./conversation.ts";
 import { Digest, type DigestValue, digestOf } from "./digest.ts";
 import { FactoryActivity } from "./factory-activity.ts";
@@ -125,7 +127,8 @@ export function snapshotAt(snapshot: Readonly<SnapshotValue>): number | null {
 	return stamps.length === 0 ? null : Math.max(...stamps);
 }
 
-type Line = { id: string; who: "owner" | "otto"; text: string; image?: boolean };
+/** A line as an entry gives it, before the entry's time is put on it (`timed`). */
+type Line = Omit<ConversationLine, "at">;
 
 /** The text parts of a message's content. */
 function textOf(content: unknown): string {
@@ -141,6 +144,21 @@ const timeOf = (message: unknown) => {
 	const timestamp = (message as { timestamp?: unknown } | undefined)?.timestamp;
 	return typeof timestamp === "number" ? timestamp : undefined;
 };
+
+/**
+ * When an entry was recorded (epoch milliseconds): its message's time, or, for one Otto wrote without the model, the `at`
+ * in its data. Undefined when it holds neither, as one written before Otto recorded it.
+ */
+function recordedAt(entry: EntryRecord): number | undefined {
+	const at = timeOf(entry.model?.[0]) ?? (entry.data as { at?: unknown } | undefined)?.at;
+	return typeof at === "number" && Number.isSafeInteger(at) && at >= 0 ? at : undefined;
+}
+
+/** An entry's lines, each with the time the entry was recorded, if it has one. */
+function timed(entry: EntryRecord, lines: Line[]): ConversationLine[] {
+	const at = recordedAt(entry);
+	return at === undefined ? lines : lines.map((line) => ({ ...line, at }));
+}
 
 /**
  * What a line of Otto's (or the answer being written) carries from its run: where the reads behind it came from, and,
@@ -333,11 +351,19 @@ function postLines(view: ConversationView): Record<string, string> {
 const runningTools = ({ tools }: Live): RunningTool[] =>
 	(tools ?? []).filter((slot) => slot.status === "running").map(({ name, output = "" }) => ({ name, output }));
 
-/** Versions 1–4 get text-only images; versions 4 and 5 do not know the dismissed outcome. */
-const TEXT_ONLY = { state: { entries: (lines: Line[]) => lines.map(withImageMarker) } };
+/** Versions 1–4 get text-only images; versions 4 and 5 do not know the dismissed outcome; no version before 7 has times. */
+const TEXT_ONLY = { state: { entries: (lines: ConversationLine[]) => lines.map(withImageMarker) } };
+const UNTIMED = { state: { entries: (lines: ConversationLine[]) => lines.map(withoutTime) } };
 const LEGACY_ANSWER = { methods: { answerNeedsYou: { result: answerOutcomeV4 } } };
 const ACCEPTS = {
-	accepts: { 1: TEXT_ONLY, 2: TEXT_ONLY, 3: TEXT_ONLY, 4: { ...TEXT_ONLY, ...LEGACY_ANSWER }, 5: LEGACY_ANSWER },
+	accepts: {
+		1: TEXT_ONLY,
+		2: TEXT_ONLY,
+		3: TEXT_ONLY,
+		4: { ...TEXT_ONLY, ...LEGACY_ANSWER },
+		5: { ...UNTIMED, ...LEGACY_ANSWER },
+		6: UNTIMED,
+	},
 } as const;
 
 /** A Chord host at Otto's address serving its Conversation. The host takes Chord links with `accept`. */
@@ -397,7 +423,7 @@ export async function serveConversation(options: ServeOptions, context: Context)
 				});
 				return {
 					entries: self.derive([view, provenance, digest], ([v, p, d]) =>
-						v.entries.flatMap((entry, i) => [...wordlessLines(v, i), ...linesOf(v, i, entry, p, d)]),
+						v.entries.flatMap((entry, i) => timed(entry, [...wordlessLines(v, i), ...linesOf(v, i, entry, p, d)])),
 					),
 					images: self.derive([view], ([v]) => (maySay ? v.entries.flatMap(lineImagesOf) : [])),
 					answering: self.derive([view], ([v]) => live(v).run !== undefined),

@@ -292,6 +292,14 @@ main {
 	padding: 0.75rem 0.75rem 0.5rem;
 }
 
+/*
+ * A finger's sideways drag is the app's (`src/swipe.ts`), also in what scrolls within a line; up and down it scrolls.
+ * Zoomed in, a finger moves over the page any way.
+ */
+body:not([data-zoomed]) :is(main, .controls .args, .tool .output) {
+	touch-action: pan-y pinch-zoom;
+}
+
 ol {
 	list-style: none;
 	margin: 0;
@@ -323,6 +331,163 @@ ol {
 	font-weight: 600;
 	/* Otto's name, which may be one long word. */
 	overflow-wrap: anywhere;
+}
+
+/* A line's time, at the other end of its sender's row: over the line's box, so it never adds height to it. */
+.line.timed {
+	position: relative;
+}
+
+.when {
+	position: absolute;
+	top: 0.5rem;
+	right: 0.75rem;
+	color: var(--muted);
+	font-size: 0.75rem;
+	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
+	/* What is copied of a line is what was said. */
+	-webkit-user-select: none;
+	user-select: none;
+}
+
+/* On a phone the times aren't shown. */
+.when .short {
+	display: none;
+}
+
+/* Not shown, the exact time is still there for a screen reader. */
+.line:not(.time-shown) > .when .exact {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	overflow: hidden;
+	clip-path: inset(50%);
+}
+
+/* Shown by the owner, it may need the room of a long name: it goes over its end. */
+.time-shown > .when {
+	padding-left: 0.5rem;
+	background: inherit;
+}
+
+@media (hover: hover) and (pointer: fine) {
+	.line:not(.time-shown) > .when .short {
+		display: inline;
+	}
+}
+
+/*
+ * Too narrow for the longest name and a time in one row: the time is beside the line, where its clock is otherwise. It
+ * covers no name, and wraps none to one more row.
+ */
+@media (hover: hover) and (pointer: fine) and (max-width: 45rem) {
+	.line:not(.time-shown) > .when {
+		top: 0;
+		right: -2.75rem;
+		width: 2.75rem;
+		height: 2.75rem;
+		display: flex;
+		align-items: center;
+		text-align: center;
+		line-height: 1.2;
+		white-space: normal;
+	}
+
+	.line.owner:not(.time-shown) > .when {
+		right: auto;
+		left: -2.75rem;
+	}
+
+	.line:not(.time-shown) > .when .short {
+		flex: 1;
+		min-width: 0;
+		overflow-wrap: anywhere;
+	}
+
+	.line:not(.time-shown) > .show-time svg {
+		visibility: hidden;
+	}
+}
+
+/* A finger's worth, in the room a line leaves beside it: it takes none of the line's own. */
+.show-time {
+	position: absolute;
+	top: 0;
+	width: 2.75rem;
+	height: 2.75rem;
+	padding: 0;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	border: 0;
+	border-radius: 0.5rem;
+	background: transparent;
+	color: var(--muted);
+	cursor: pointer;
+}
+
+.show-time:focus-visible {
+	outline: 2px solid var(--accent);
+	outline-offset: -4px;
+}
+
+.line.owner > .show-time {
+	left: -2.75rem;
+}
+
+.line.otto > .show-time {
+	right: -2.75rem;
+}
+
+.show-time[aria-pressed="true"] {
+	color: var(--accent);
+}
+
+/*
+ * A line's time in the column a left swipe shows, past the right edge of the page: as tall as the line, so the time, in
+ * its sender's row, stays in view with whatever part of a long line is. Only there during a swipe, as it widens what `main`
+ * could scroll to.
+ */
+.arrived {
+	position: absolute;
+	top: 0;
+	bottom: 0;
+	/* Past the room `main` leaves beside an owner's line. */
+	left: calc(100% + 0.75rem);
+	width: 4.75rem;
+	padding: 0.5rem 0.75rem 0.5rem 0;
+	color: var(--muted);
+	font-size: 0.75rem;
+	font-variant-numeric: tabular-nums;
+	text-align: right;
+	-webkit-user-select: none;
+	user-select: none;
+}
+
+main:not(.swiped) .arrived {
+	display: none;
+}
+
+/* And past the room beside Otto's. */
+.line.otto > .arrived {
+	left: calc(100% + 2.75rem);
+}
+
+.arrived > span {
+	display: block;
+	position: sticky;
+	top: 0.5rem;
+}
+
+/* The start of a local day, above its first line. */
+.day {
+	margin: 0 0 0.75rem;
+	text-align: center;
+	color: var(--muted);
+	font-size: 0.75rem;
+	font-weight: 600;
+	line-height: 1.45;
 }
 
 .line p {

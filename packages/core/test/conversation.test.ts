@@ -22,8 +22,9 @@ import {
 	union,
 } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { MemoryStorage } from "@earendil-works/pi-durable";
+import { createRegistry, Harness, type JsonObject, MemoryStorage, type Storage } from "@earendil-works/pi-durable";
 import { createNodePiImages } from "@earendil-works/pi-durable/images/pi-images/node";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { localDaemon } from "@earendil-works/pi-env";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -35,8 +36,8 @@ import {
 } from "../src/conversation.ts";
 import type { FactoryReads } from "../src/factory.ts";
 import type { LaptopPort } from "../src/laptop.ts";
-import { Otto } from "../src/otto.ts";
-import { type ReadFailure, type StatusData, toSayId } from "../src/protocol.ts";
+import { Otto, type OttoOptions } from "../src/otto.ts";
+import { type JudgmentEvent, type ReadFailure, type StatusData, toSayId } from "../src/protocol.ts";
 import { ECHO_MODEL, echoModels, type ScriptedToolCall, SECOND_OPINION_MODEL } from "../src/testing.ts";
 
 /** "unsure <topic>" makes the model ask the owner about <topic>, with two options. */
@@ -152,9 +153,49 @@ const ConversationV5 = evolve(ConversationV4, (e) =>
 			]),
 		),
 );
+const ConversationV6 = evolve(ConversationV5, (e) =>
+	e
+		.result(
+			"answerNeedsYou",
+			union([
+				obj({ result: lit("answered"), option: opt(int()), text: str() }),
+				obj({ result: lit("already_answered") }),
+				obj({ result: lit("not_found") }),
+				obj({ result: lit("invalid") }),
+				obj({ result: lit("dismissed") }),
+			]),
+		)
+		.addMethod(
+			"dismissNeedsYou",
+			obj({ needsYou: arr(str({ min: 1 }), { min: 1 }), requestId: str({ min: 1 }) }),
+			arr(
+				obj({
+					needsYou: str(),
+					result: oneOf("dismissed", "already_dismissed", "already_answered", "not_found"),
+					answer: opt(obj({ option: opt(int()), text: str() })),
+				}),
+			),
+		)
+		.addMethod(
+			"needsYouStatus",
+			obj({ needsYou: arr(str({ min: 1 })) }),
+			arr(
+				obj({
+					needsYou: str(),
+					status: oneOf("open", "answered", "dismissed", "not_found"),
+					answer: opt(obj({ option: opt(int()), text: str() })),
+				}),
+			),
+		),
+);
 
 /** Otto serving its Conversation, and a Chord client linked to it that holds the Conversation. */
-async function linked(options: Parameters<typeof echoModels>[0] = {}, factory?: FactoryReads, laptop?: LaptopPort) {
+async function linked(
+	options: Parameters<typeof echoModels>[0] = {},
+	factory?: FactoryReads,
+	laptop?: LaptopPort,
+	more: Partial<OttoOptions> = {},
+) {
 	const errors: unknown[] = [];
 	const otto = await Otto.open({
 		storage: new MemoryStorage(),
@@ -165,6 +206,7 @@ async function linked(options: Parameters<typeof echoModels>[0] = {}, factory?: 
 		images: await createNodePiImages({ worker: false }),
 		...(factory === undefined ? {} : { factory }),
 		...(laptop === undefined ? {} : { laptop }),
+		...more,
 	});
 	cleanup.push(() => otto.close());
 	const server = await otto.serveConversation({ onError: (error) => errors.push(error) });
@@ -917,5 +959,181 @@ describe("an image over Chord", () => {
 		);
 		expect(photo?.line).toBe(lines[0]?.id);
 		expect((await v5.readImage({ line: photo?.line ?? "" }, context)).result).toBe("image");
+	});
+});
+
+describe("the time of each line", () => {
+	/** The Harness clock, years ahead of the real one: a time on it can't be mistaken for the current time. */
+	const START = Date.parse("2040-01-02T03:04:05.678Z");
+	const ticketOf = (n: number) => ({
+		key: `geut-otto-${n}-0badc0de`,
+		displayRef: `geut/otto#${n}`,
+		title: `Ticket ${n}`,
+		stage: "work",
+		status: "waiting_for_user",
+		statusReason: null,
+		needsUser: true,
+		progress: { done: 0, total: 1, current: null },
+		updatedAt: "2026-12-18T10:00:00.000Z",
+	});
+	const identity = (n: number) => n.toString(16).padStart(64, "0");
+	const question = (n: number): JudgmentEvent => ({
+		revision: n,
+		ticket: ticketOf(n).key,
+		kind: "question",
+		identity: identity(n),
+		data: {
+			ticket: ticketOf(n),
+			attention: [{ kind: "agent_question", status: "open", question: "USD or tokens?" }],
+			runs: [],
+			moreRuns: false,
+			newerRuns: false,
+		},
+		readAt: Date.now(),
+	});
+
+	/** Otto on clocks the test moves; `added` runs a step on a Harness clock of its own and resolves to its new lines. */
+	const setup = async (options: Parameters<typeof echoModels>[0] = {}, more: Partial<OttoOptions> = {}) => {
+		const clock = { harness: START, day: Date.parse("2026-12-21T09:00:00.000Z") };
+		const held = await linked(options, undefined, undefined, {
+			harnessNow: () => clock.harness,
+			now: () => clock.day,
+			...more,
+		});
+		const { conversation } = held;
+		const added = async (count: number, step: () => Promise<unknown>) => {
+			clock.harness += 60_000;
+			const known = conversation.entries.value.length;
+			await step();
+			const lines = await until(
+				() => conversation.entries.value.slice(known),
+				(seen) => seen.length === count && !conversation.answering.value,
+			);
+			return { lines, now: clock.harness };
+		};
+		return { ...held, clock, added };
+	};
+
+	it("is its message's, for the owner's lines and images and for Otto's replies", async () => {
+		const { conversation, added } = await setup();
+		const before = Date.now();
+		const said = await added(2, () => conversation.say({ text: "hello", waitForAnswer: true }, context));
+		expect(said.lines[0]).toMatchObject({ who: "owner", text: "hello", at: said.now });
+		// A model's message is stamped by its provider's client, on the real clock.
+		expect(said.lines[1]).toMatchObject({ who: "otto", text: 'heard "hello" (line 1)', at: expect.any(Number) });
+		expect(said.lines[1]?.at).toBeGreaterThanOrEqual(before);
+		expect(said.lines[1]?.at).toBeLessThanOrEqual(Date.now());
+
+		const image = new Uint8Array(readFileSync(new URL("fixtures/screenshot.png", import.meta.url)));
+		const shown = await added(2, () =>
+			conversation.sayImage({ image, type: "image/png", note: "look", requestId: "one" }, context),
+		);
+		expect(shown.lines[0]).toMatchObject({ who: "owner", text: "look", image: true, at: shown.now });
+	});
+
+	it("is when Otto wrote it, for a Factory update, a Needs you and a Digest", async () => {
+		const { otto, conversation, clock, added } = await setup({ toolCalls: [ASK] });
+		const update = await added(1, () =>
+			otto.refreshView({
+				readAt: Date.now(),
+				agents: [],
+				tickets: [{ ...ticketOf(1), waiting: { kind: "question", identity: identity(1), question: "A?" } }],
+			}),
+		);
+		expect(update.lines[0]).toMatchObject({ who: "otto", at: update.now });
+		expect(update.lines[0]?.text).toContain("geut/otto#1");
+
+		const asked = await added(3, () => conversation.say({ text: "unsure PR 7", waitForAnswer: true }, context));
+		const needsYou = asked.lines.find(({ text }) => text.startsWith("[Needs you "));
+		expect(needsYou).toMatchObject({ who: "otto", at: asked.now });
+
+		await added(2, () => conversation.say({ text: "/digest daily 09:00 UTC", waitForAnswer: true }, context));
+		clock.day = Date.parse("2026-12-22T09:00:00.000Z");
+		const digest = await added(1, () => otto.digestIfDue());
+		expect(digest.lines[0]).toMatchObject({ who: "otto", at: digest.now });
+		expect(digest.lines[0]?.text).toContain("Digest");
+	});
+
+	it("is that of the line a judgment event's post is shown at: its last words, or the event without any", async () => {
+		const { otto, added } = await setup({ failLines: /^A judgment event from the factory on ticket geut\/otto#2/ });
+		const before = Date.now();
+		const worded = await added(1, () => otto.judge(question(1)));
+		expect(worded.lines[0]?.text).toMatch(/^\[Ticket geut\/otto#1 .*\]\nSuggestion: /);
+		expect(worded.lines[0]?.at).toBeGreaterThanOrEqual(before);
+		expect(worded.lines[0]?.at).toBeLessThanOrEqual(Date.now());
+		const wordless = await added(1, () => otto.judge(question(2)));
+		expect(wordless.lines[0]?.text).toMatch(/^\[Ticket geut\/otto#2 /);
+		expect(wordless.lines[0]?.at).toBe(wordless.now);
+	});
+
+	it("is shared by an owner command, Otto's reply and its notice, and is on a held judgment event", async () => {
+		const { otto, conversation, added } = await setup();
+		await added(2, () => conversation.say({ text: "hello", waitForAnswer: true }, context));
+		const command = await added(3, () => conversation.say({ text: "/budget 1", waitForAnswer: true }, context));
+		expect(command.lines.map(({ who, at }) => ({ who, at }))).toEqual([
+			{ who: "owner", at: command.now },
+			{ who: "otto", at: command.now },
+			{ who: "otto", at: command.now },
+		]);
+		expect(command.lines[2]?.text).toMatch(/^Otto reached today's budget/);
+		const heldBack = await added(1, () => otto.judge(question(1)));
+		expect(heldBack.lines[0]?.text).toContain("Held for today's budget");
+		expect(heldBack.lines[0]?.at).toBe(heldBack.now);
+	});
+
+	it("is on the budget notice Otto posts by itself", async () => {
+		const { conversation, added } = await setup({}, { dailyBudgetTokens: 1 });
+		const { lines, now } = await added(3, () => conversation.say({ text: "hello", waitForAnswer: true }, context));
+		expect(lines[2]?.text).toMatch(/^Otto reached today's budget/);
+		expect(lines[2]?.at).toBe(now);
+	});
+
+	it("is absent, never the current time, for entries stored without one", async () => {
+		const file = join(mkdtempSync(join(tmpdir(), "otto-conversation-")), "otto.sqlite");
+		const storage = (await openNodeSqliteStorage(file)) as Storage;
+		const headline = "[Ticket geut/otto#1 is ready for handoff.]";
+		const stored: Array<[kind: string, data: JsonObject]> = [
+			["otto.awareness-update", { text: "an update", readAt: START }],
+			["otto.budget-notice", { text: "a notice" }],
+			["otto.command", { text: "/budget", reply: "a reply", notice: "its notice" }],
+			["otto.digest", { text: "a Digest" }],
+			["otto.judgment-held", { revision: 1, ticket: "t", kind: "handoff", headline }],
+			["otto.needs-you", { id: "1a2b3c4d", decision: "Merge?", options: ["Yes", "No"], reasoning: "Green." }],
+		];
+		const harness = await Harness.open(storage, { models: echoModels(), registry: createRegistry() }, context);
+		const root = await harness.root(context, { agent: { model: ECHO_MODEL } });
+		for (const [kind, data] of stored) {
+			await root.commit((tx) => root.admit(tx, { type: "write", entry: { kind, data } }), context);
+		}
+		await harness.close(context);
+
+		const { conversation } = await setup({}, { storage: (await openNodeSqliteStorage(file)) as Storage });
+		const lines = await until(
+			() => conversation.entries.value,
+			(seen) => seen.length === 8,
+		);
+		expect(lines.filter((line) => "at" in line)).toEqual([]);
+	});
+
+	it("isn't seen by clients built before it (versions 1 to 6), whose lines are otherwise the same", async () => {
+		const { client, conversation, added } = await setup();
+		const image = new Uint8Array(readFileSync(new URL("fixtures/screenshot.png", import.meta.url)));
+		await added(2, () => conversation.sayImage({ image, type: "image/png", requestId: "one" }, context));
+		const { lines } = await added(2, () => conversation.say({ text: "/budget", waitForAnswer: true }, context));
+		expect(lines.every(({ at }) => at !== undefined)).toBe(true);
+		const untimed = conversation.entries.value.map(({ at: _, ...line }) => line);
+		const textOnly = untimed.map(({ image: marked, ...line }) => (marked ? { ...line, text: "[image]" } : line));
+		for (const [contract, expected] of [
+			[ConversationV1, textOnly],
+			[ConversationV2, textOnly],
+			[ConversationV3, textOnly],
+			[ConversationV4, textOnly],
+			[ConversationV5, untimed],
+			[ConversationV6, untimed],
+		] as const) {
+			const old = await client.get(contract as typeof ConversationV1, {}, context);
+			cleanup.push(async () => old.release());
+			expect(old.entries.value).toStrictEqual(expected);
+		}
 	});
 });
