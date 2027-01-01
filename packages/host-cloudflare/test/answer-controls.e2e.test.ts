@@ -1325,6 +1325,35 @@ describe("a Needs you's controls in the phone app", () => {
 			for (const id of [one, two]) expect(await answersTo(page, id)).toEqual({ said: 1, recorded: 1 });
 		}, 90_000);
 
+		it("takes what is typed right after Escape closes the picker, before the page is told it closed", async () => {
+			await raise("unsure PR 37");
+			const page = await open();
+			await composer(page).focus();
+			await page.keyboard.type("/answer");
+			await page.keyboard.press("Enter");
+			await isFocused(entries(page).nth(0));
+			await page.keyboard.press("Enter");
+			await isFocused(picker(page).getByRole("group", { name: "Needs you: What to do about PR 37?" }));
+			// The caret is then in the picker, in a field that goes once Otto has the answer.
+			for (let i = 0; i < 3; i++) await page.keyboard.press("Tab");
+			await page.keyboard.type("after lunch");
+			await page.keyboard.press("Enter");
+			await pickedIs(page, "answered", "Answered: “after lunch”.");
+			// The browser tells it in a task of its own, which keys can come before: here, always.
+			await page.evaluate(() => {
+				const hold = (event: Event) => {
+					event.stopImmediatePropagation();
+					document.body.dataset.heldClose = "true";
+				};
+				window.addEventListener("close", hold, { capture: true, once: true });
+			});
+			await page.keyboard.press("Escape");
+			await isFocused(composer(page));
+			await page.keyboard.type("and a line");
+			expect(await composer(page).inputValue()).toBe("and a line");
+			await eventually(async () => expect(await page.evaluate(() => document.body.dataset.heldClose)).toBe("true"));
+		}, 60_000);
+
 		it("shows the whole of two long decisions that differ only at their ends", async () => {
 			const alike = `Merge the change that ${"moves the storage of every ticket and ".repeat(6)}closes`;
 			await raise(`weigh ${alike} PR 41?`);

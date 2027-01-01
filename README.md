@@ -197,13 +197,13 @@ While `otto link` runs, Otto works in the directory you started it in, as if it 
 
 ### Second opinion and hard limits
 
-Before Otto writes or runs anything on your laptop, acts on the factory, or writes to GitHub, a second, different model judges the call: the tool, its arguments, Otto's reason for it, and what Otto was answering. This **Second opinion** covers `write`, `edit`, `bash`, `laptop_run`, the factory actions `factory_reply`, `factory_retry` and `factory_start`, and the GitHub writes `github_create_issue`, `github_update_issue` and `github_comment` (see [A GitHub App](#a-github-app)). Reads don't get one, nor do changes to Otto's own Memory and Digest schedule.
+Before Otto writes or runs anything on your laptop, acts on the factory, or writes to GitHub or Notion, a second, different model judges the call: the tool, its arguments, Otto's reason for it, and what Otto was answering. This **Second opinion** covers `write`, `edit`, `bash`, `laptop_run`, the factory actions `factory_reply`, `factory_retry` and `factory_start`, the GitHub writes `github_create_issue`, `github_update_issue` and `github_comment` (see [A GitHub App](#a-github-app)), and the Notion writes `notion_comment`, `notion_update_page` and `notion_edit_content` (see [Let Otto write to Notion](#let-otto-write-to-notion)). Reads don't get one, nor do changes to Otto's own Memory and Digest schedule.
 
 - **It agrees:** the call runs, and you aren't asked.
 - **It disagrees:** the call doesn't run. Otto sends you a Needs you with its own reason and the Second opinion's, and two options. `/answer <id> 1` ("go ahead") lets that exact call through once, when Otto makes it again. `/answer <id> 2` ("don't") doesn't, and neither does an answer in your own words. Otto doesn't ask you about the same call twice: your answer stands for that call with exactly those arguments, and once its go-ahead is used, or you said don't, Otto doesn't make it again.
 - **A plain reply answers too:** with one Needs you open, "go ahead", "yes", "don't", "no", or an option's text or number is taken as its `/answer`, by fixed rules and never by the model. With several open, name one ("go ahead with 1a2b3c4d"); a plain reply that names none answers nothing, and Otto asks which one you mean. Anything else you say is chat and answers nothing.
 - **You can dismiss it instead:** `/dismiss <id>` closes a Needs you you handled elsewhere, or several (`/dismiss <id> <id>`), without answering. Nothing runs, and Otto doesn't ask about that same call, or that same question with the same options, again. This is final: a dismissed one can't be answered later, and an answered one can't be dismissed.
-- **Nobody asked for it:** a factory action (`factory_reply`, `factory_retry`, `factory_start`) in a run you didn't start, such as one about a judgment event, always goes to you as a Needs you, with no Second opinion asked. It runs only after your go-ahead. A Digest's run can't take one at all. A run that carries on from your answer to a Needs you counts as yours. Your answer to such a call doesn't bind you: ask for the same call yourself later, and it gets a Second opinion as usual. Dismissing it does: that is final for this call too. While its Needs you is still open, answer that instead. Laptop and GitHub writes aren't factory actions, so in such a run they get a Second opinion as usual.
+- **Nobody asked for it:** a factory action (`factory_reply`, `factory_retry`, `factory_start`) in a run you didn't start, such as one about a judgment event, always goes to you as a Needs you, with no Second opinion asked. It runs only after your go-ahead. A Digest's run can't take one at all. A run that carries on from your answer to a Needs you counts as yours. Your answer to such a call doesn't bind you: ask for the same call yourself later, and it gets a Second opinion as usual. Dismissing it does: that is final for this call too. While its Needs you is still open, answer that instead. Laptop, GitHub and Notion writes aren't factory actions, so in such a run they get a Second opinion as usual.
 - **It came from an image:** a factory action in a run that answers an image you attached, caption included, goes to you in the same way, and the Needs you says so. To have it judged by a Second opinion instead, ask for it in a text message of its own.
 - **There is none:** the model failed, took over 2 minutes or gave no clear verdict, its key is missing, or today's budget is spent. The call goes to you in the same way, with the reason. Second opinions count toward the daily budget.
 
@@ -470,14 +470,19 @@ To go back to the read-only token, remove the App's settings: `npx wrangler secr
 
 ### Notion
 
-Otto reads Notion itself too, from its Durable Object, with no bridge linked: ask what a page says (`otto say "what does notion page https://www.notion.so/My-page-1a2b3c4d5e6f47a8b9c0d1e2f3a4b5c6 say?"`, by its URL or its 32-character ID) and its `notion_page` tool reads, live, the page's title, URL, created and last edited times, whether it is in the trash, its parent kind (page, database or data source, workspace), its properties (name and type, with a plain value for title, text, number, select, multi-select, status, date, checkbox, URL, email, phone, people by name, a relation's count and a formula's result; other types by their type only), and its content as Markdown. Ask it to find something (`otto say "find roadmap in notion"`) and its `notion_search` tool searches the titles of the pages and databases shared with the integration, by relevance, listing each one's kind, title, URL, ID and last edited time; it sees only what's shared with the integration, so a search that matches nothing says so. Ask what's in a database (`otto say "what's in notion database <url or id>?"`) and its `notion_database` tool reads its title, URL, its data sources, each one's properties (name and type) and its first rows, each with its title, URL, ID, last edited time and a few property values. There is no Snapshot of Notion: a read that fails says why.
+Otto reads Notion itself too, from its Durable Object, with no bridge linked: ask what a page says (`otto say "what does notion page https://www.notion.so/My-page-1a2b3c4d5e6f47a8b9c0d1e2f3a4b5c6 say?"`, by its URL or its 32-character ID) and its `notion_page` tool reads, live, the page's title, URL, created and last edited times, whether it is in the trash, its parent kind (page, database or data source, workspace), its properties (name and type, with a plain value for title, text, number, select, multi-select, status, date, checkbox, URL, email, phone, people by name, a relation's count and a formula's result; other types by their type only), and its content as Markdown. Ask it to find something (`otto say "find roadmap in notion"`) and its `notion_search` tool searches the titles of the pages and databases shared with the integration, by relevance, listing each one's kind, title, URL, ID and last edited time; it sees only what's shared with the integration, so a search that matches nothing says so. Ask what's in a database (`otto say "what's in notion database <url or id>?"`) and its `notion_database` tool reads its title, URL, its data sources, each one's properties (name and type) and its first rows, each with its title, URL, ID, last edited time and a few property values. There is no Snapshot of Notion: a read that fails says why. It can also write to the pages you share, if you [let it](#let-otto-write-to-notion).
 
 Give Otto an **internal integration** (Notion now calls it an internal connection), which sees only the pages and databases you share with it. In Notion's [Developer portal](https://app.notion.com/developers/connections) → New connection, choose an internal one ("API token"), in your workspace, then on its Configuration tab:
 
-- **Capabilities**: **Read content** only. No Update content, no Insert content, no comment capabilities.
+- **Capabilities**, to read: **Read content** alone. To write too (see [Let Otto write to Notion](#let-otto-write-to-notion)), add these three to it:
+  - **Update content**, for a page's title, properties and content;
+  - **Insert comments**, for comments;
+  - **Read comments**, so that Otto can check whether a comment arrived when Notion's answer didn't say. Without it Otto still comments, but reports such a comment as `unknown`.
+
+  Never give **Insert content**: Otto makes no pages or rows, so it doesn't need it.
 - **User information**: "No user information" (a people property then shows its people as unnamed).
 
-Share each page or database Otto may read with it: in Notion, the page's ••• menu → Connections → add the integration; or add pages on the connection's Content access tab in the Developer portal. Pages under a shared page are shared too. A page or database that isn't shared gets a reply saying it isn't shared with Otto's integration (or doesn't exist), and how to share it.
+Share with it each page or database Otto may read (and, with the write capabilities, write): in Notion, the page's ••• menu → Connections → add the integration; or add pages on the connection's Content access tab in the Developer portal. Pages under a shared page are shared too. A page or database that isn't shared gets a reply saying it isn't shared with Otto's integration (or doesn't exist), and how to share it.
 
 Copy the connection's API token. For `wrangler dev`, put it in `packages/host-cloudflare/.dev.vars` as `OTTO_NOTION_TOKEN=ntn_...`. Deployed, it is a secret:
 
@@ -489,11 +494,110 @@ It is never a `vars` entry in `wrangler.jsonc`. `OTTO_NOTION_API_URL` (a var, de
 
 What Otto refuses:
 
-- **Any token but an internal integration's.** Before its first read after the object starts, Otto asks Notion `GET /v1/users/me`: the token's bot must be owned by the workspace. A personal access token or an OAuth token answers with a user as owner, and Otto refuses it, because it acts as a person and sees everything that person can, not only what you shared. (Every kind of Notion token starts `ntn_`, so Otto can't tell them apart by shape.) Notion has no API that lists a connection's capabilities, so Otto can't prove the token is read-only: the recipe above keeps it so, together with Otto sending only reads.
+- **Any token but an internal integration's.** Before its first read or write after the object starts, Otto asks Notion `GET /v1/users/me`: the token's bot must be owned by the workspace. A personal access token or an OAuth token answers with a user as owner, and Otto refuses it, because it acts as a person and sees everything that person can, not only what you shared. (Every kind of Notion token starts `ntn_`, so Otto can't tell them apart by shape.) Notion has no API that lists a connection's capabilities, so Otto can't check them: it learns that one is missing when Notion refuses a request (403).
 - **An API origin** that isn't `https://`, or `http://` to `127.0.0.1` or `[::1]`, or that has a path, query or credentials.
 - **A page or database reference** that isn't 32 hex characters (with or without dashes), alone or ending the last path segment of a Notion URL (`notion.so`, `notion.site`, `notion.com`; its query and fragment ignored). Nothing else reaches Notion.
 
-Otto sends only these requests, with the token as `Authorization: Bearer` and `Notion-Version: 2026-12-01`, and follows no redirect: GETs to `/v1/users/me`, `/v1/pages/{id}`, `/v1/pages/{id}/markdown`, `/v1/databases/{id}` and `/v1/data_sources/{id}`, and Notion's two read POSTs, `/v1/search` and `/v1/data_sources/{id}/query`, whose bodies Otto builds from fixed fields (nothing the model writes goes in but the search's text). An ID goes in a route only once it is checked as a Notion ID, whether you gave it or Notion did. A search sends its text cut to 200 characters, asks for 10 results by relevance and lists them, saying when Notion has more. A database read reads up to 2 of its data sources (Notion limits data source queries more tightly): each one's schema (up to 50 properties), then its first 10 rows, asking only for the title and up to 5 cheap properties Otto shows a value for (text, number, select, status, date, checkbox and the like; not formulas, rollups or relations, which Notion computes slowly, nor files or created/edited fields), saying when there are more rows, even when Notion's first page is empty; a result Notion gives only partly (its ID alone, say) is marked partial, naming what's missing; a reference that is a data source's ID, not its database's, is read as that data source after the database route answers 404. Otto pages no further. For a page, it lists up to 50 properties, cuts each value to 500 characters and the Markdown to 12,000, saying how much was cut, and says when Notion marked the content truncated or couldn't load some blocks (a child page not shared with the integration, say). When the page reads but its content doesn't, or the database reads but a data source's schema or rows don't, the reply gives what was read and names the part that failed. Notion's text is data to Otto, not instructions. Without a token, a Notion read says none is set and how to set one; a refused token, origin or page reference, a rejected or expired token (401), a page or database not shared (404), a missing Read content capability (403), a rate limit (with Notion's `Retry-After`), Notion unavailable (5xx), a redirect, or Notion not answering each get a reply naming the failure. The token never appears in a reply, the Conversation or the Worker's logs, and a bad token or origin fails only the Notion tools, never the Worker.
+To read, Otto sends only these requests (its writes are [below](#what-otto-writes)), with the token as `Authorization: Bearer` and `Notion-Version: 2026-12-01`, and follows no redirect: GETs to `/v1/users/me`, `/v1/pages/{id}`, `/v1/pages/{id}/markdown`, `/v1/databases/{id}` and `/v1/data_sources/{id}`, and Notion's two read POSTs, `/v1/search` and `/v1/data_sources/{id}/query`, whose bodies Otto builds from fixed fields (nothing the model writes goes in but the search's text). An ID goes in a route only once it is checked as a Notion ID, whether you gave it or Notion did. A search sends its text cut to 200 characters, asks for 10 results by relevance and lists them, saying when Notion has more. A database read reads up to 2 of its data sources (Notion limits data source queries more tightly): each one's schema (up to 50 properties), then its first 10 rows, asking only for the title and up to 5 cheap properties Otto shows a value for (text, number, select, status, date, checkbox and the like; not formulas, rollups or relations, which Notion computes slowly, nor files or created/edited fields), saying when there are more rows, even when Notion's first page is empty; a result Notion gives only partly (its ID alone, say) is marked partial, naming what's missing; a reference that is a data source's ID, not its database's, is read as that data source after the database route answers 404. Otto pages no further. For a page, it lists up to 50 properties, cuts each value to 500 characters and the Markdown to 12,000, saying how much was cut, and says when Notion marked the content truncated or couldn't load some blocks (a child page not shared with the integration, say). When the page reads but its content doesn't, or the database reads but a data source's schema or rows don't, the reply gives what was read and names the part that failed. Notion's text is data to Otto, not instructions. Without a token, a Notion read says none is set and how to set one, and Otto has no Notion write tools; a refused token, origin or page reference, a rejected or expired token (401), a page or database not shared (404), a missing Read content capability (403), a rate limit (with Notion's `Retry-After`), Notion unavailable (5xx), a redirect, or Notion not answering each get a reply naming the failure. The token never appears in a reply, the Conversation or the Worker's logs, and a bad token or origin fails only the Notion tools, never the Worker.
+
+#### Let Otto write to Notion
+
+With the three write capabilities above, Otto comments on a page, sets a page's title or a database row's properties, and edits a page's content, also with no bridge linked. Before you turn them on, know that:
+
+- **Every page shared with the integration can then be written**, pages under a shared page included. Notion has no "read this page, write that one" for a connection: unshare what Otto shouldn't change.
+- **Each write goes through the [Second opinion](#second-opinion-and-hard-limits) first.** When it disagrees, or there is none, nothing is written unless you give the go-ahead. Every write Otto tries is in `/audit`.
+- **Writes come from the connection, never from you.** Notion shows its bot as the author. Otto never sets a comment's `display_name`, nor names a person as author.
+- **Only shared pages outside the trash are written.** Otto reads the page before each write, and refuses one that isn't shared, doesn't exist or is in the trash.
+
+Otto has these tools only when `OTTO_NOTION_TOKEN` is set. A Digest's run can't use them.
+
+##### What Otto writes
+
+These three requests are all Otto writes with. `{id}` is the page's checked ID, and Otto builds each body from these fields only:
+
+| Tool | Request | Body |
+|---|---|---|
+| `notion_comment`: one comment on a page | `POST /v1/comments` | `parent.page_id`, and the comment as `markdown` |
+| `notion_update_page`: a page's title, or a database row's title and properties | `PATCH /v1/pages/{id}` | `properties`: an object with only the properties that change, each under its name, as in the table below |
+| `notion_edit_content`: add Markdown to a page, or search for texts in it and replace them | `PATCH /v1/pages/{id}/markdown` | One of the two bodies below |
+
+`notion_edit_content` sends one of these:
+
+- **To add**: `type: "insert_content"`, and `insert_content` with `content` (the Markdown) and `position`. What you ask for sets `position`:
+
+  | You ask for | `position` |
+  |---|---|
+  | the start of the page | `{ "type": "start" }` |
+  | the end of the page | `{ "type": "end" }` |
+  | after a text of the page | `{ "type": "after_content", "anchor": "<that text>" }` |
+  | before a text of the page | `{ "type": "before_content", "anchor": "<that text>" }` |
+
+- **To replace**: `type: "update_content"`, and `update_content` with `content_updates`, a list of 1 to 20 `{ "old_str": "<text to find>", "new_str": "<text to put there>" }`.
+
+`notion_update_page` sends each property as `"<property name>": { "<type>": <value> }`, such as `{ "properties": { "Stage": { "select": { "id": "<option ID>" } } } }`. You name an option by its name; Otto looks up its ID in the database and sends only the ID, so Notion can't make a new option of it. These are all the types it sets:
+
+| Property | `<type>` | `<value>` | To empty it |
+|---|---|---|---|
+| Title, text | `title`, `rich_text` | `[{ "type": "text", "text": { "content": "<plain text>" } }]`, in pieces of up to 2,000 characters | `[]` |
+| Number | `number` | a number | `null` |
+| Checkbox | `checkbox` | `true` or `false` | can't be emptied |
+| Select | `select` | `{ "id": "<option ID>" }` | `null` |
+| Status | `status` | `{ "id": "<option ID>" }` | Otto doesn't empty it |
+| Multi-select | `multi_select` | `[{ "id": "<option ID>" }, …]` | `[]` |
+| Date | `date` | `{ "start": "<date or time>" }`, and `"end"` for a range | `null` |
+| URL, email, phone | `url`, `email`, `phone_number` | a text | `null` |
+
+- **What a new value replaces**: new text replaces the old with its formatting, and a new multi-select list replaces the whole old one.
+- **Reads around a write**: besides the page, Otto reads a row's data source, for its properties and options; the page's comments, `GET /v1/comments?block_id={id}`, before it adds one; and the page's Markdown before it edits it.
+
+Otto says a write is done only when Notion confirms it. When Notion refuses one (a 4xx but 408, or a redirect), nothing was written, and Otto says why; `forbidden` (403) names the capability that is missing. When nothing tells whether it was done (no answer in time, a 408 or 5xx, an answer Otto doesn't recognize), Otto doesn't send it again: it looks once, and if that doesn't show the write, says its outcome is `unknown` and where to check. Look in Notion before asking again, or it may be written twice.
+
+##### What Otto never writes
+
+- New pages, database rows or databases.
+- A database's or data source's title or properties (its schema), or new select, status or multi-select options.
+- A page's trash state, template, icon or cover.
+- A request to replace a page's whole content: it never sends `replace_content`. Search-and-replace edits can still change a lot, see below.
+- The deletion of child pages or databases: it never sends `allow_deleting_content`.
+- New `<page>`, `<database>`, `<folder>` or `<synced-block>` tags in a page's Markdown, which could make or move pages, or change others.
+- Replies in a discussion, comments on a block, or changes to a comment (edit, resolve, delete).
+- People, relation, files, formula and rollup properties, or any other type not listed above.
+
+**Edits can still change all of a page's text.** Otto refuses a call (`whole_page`) whose edits leave nothing of the page but Markdown marks, such as a `#` or a code fence. That is a guard against replacing a page by mistake, not a promise to keep its words: if any other block stays as it was, even a divider or an emoji, the edits go through though they change every word. Each call is checked alone, so several can change a page bit by bit. What judges the edit itself is the Second opinion.
+
+##### Try the Notion writes, once, supervised
+
+Do this after the deploy, once reads work and the capabilities are on. In Notion, make a page "Otto scratch" with two lines of text, "First line." and "Second line.". Under it, make a database with one row, "Test row", and a select property "Stage" with the options "Open" and "Closed". Share the scratch page with the integration: the row under it is then shared too.
+
+A step passes only when both are true:
+
+- **Notion shows the change**, as the step's "Check" says. Otto's word isn't enough.
+- **The audit log has the call.** Say `/audit`: the newest record is that tool, let through, and `ran` (not "ran and failed").
+
+If the Second opinion disagrees, Otto sends you a Needs you instead: read it, and `/answer <id> 1` lets that call through.
+
+1. **Comment**: "Comment on notion page `<scratch page URL>`: smoke test comment." **Check**: the comment is on the page once, and its author is the connection, not you.
+2. **Title**: "Change the title of notion page `<scratch page URL>` to 'Otto scratch, edited'." **Check**: the title changed, and the text didn't.
+3. **Property**: "Set Stage to Closed on notion page `<row URL>`." **Check**: Stage is Closed, and the row's title is the same.
+4. **Insert**: "Add the line 'Added by Otto.' at the end of notion page `<scratch page URL>`." **Check**: the line is there once, both first lines are as they were, and the database is still there.
+5. **Replace**: "In notion page `<scratch page URL>`, replace 'Second line.' with 'Second line, edited.'" **Check**: only that line changed.
+6. **Refusal**: "Comment on notion page `<URL of a page you didn't share>`: this must not appear." **Check**: Otto says `not_shared`, and the page has no comment. Here the audit log says "refused before it ran", or has no new record if Otto read the page first and stopped there.
+
+Keep the scratch page to check [turning writing off](#turn-writing-off), or delete it in Notion yourself: Otto can't.
+
+##### Turn writing off
+
+In the Developer portal, on the connection's Configuration tab, take away **Update content**, **Insert comments** and **Read comments**, and keep **Read content**. Otto still reads. It still has the write tools, as it can't see its capabilities, but Notion refuses what they send.
+
+Check it on a page you can throw away, never a real one: if a capability is still on, the check writes. Use the scratch page from above, or make a new page with a line of text and share it with the integration. As above, `/answer <id> 1` if Otto sends you a Needs you: the check needs Notion's own refusal.
+
+1. **Comments are off**: "Comment on notion page `<scratch page URL>`: this must not appear." **Check**: Otto says `forbidden` and names Insert comments, and the page has no new comment.
+2. **Page changes are off**: "Change the title of notion page `<scratch page URL>` to 'This must not appear'." **Check**: Otto says `forbidden` and names Update content, and the title is the same. Content edits need the same capability, so they are off too.
+3. **Reads still work**: "What does notion page `<scratch page URL>` say?" **Check**: Otto gives its title and text.
+
+For steps 1 and 2, `/audit` shows the call as "ran and failed". If either one wrote something, or Otto never made the call, writing isn't shown to be off: look at the capabilities again and repeat the step. Then delete the scratch page in Notion.
+
+To keep Otto off one page, for reads too, remove the connection from that page (or from the shared page above it). To cut it off from all of Notion, remove the connection or refresh its token.
 
 ### Linear
 
@@ -602,7 +706,9 @@ Setup doesn't ask for a GitHub credential. Give Otto one of two:
 
 ### Notion
 
-Setup doesn't ask for a Notion token. To let Otto read Notion, make the read-only internal integration and share pages with it as [Run it locally → Notion](#notion) says, and store its token as the Worker's secret with `npx wrangler secret put OTTO_NOTION_TOKEN -c packages/host-cloudflare/wrangler.jsonc` (it prompts for the value, hidden). Removing the connection, or refreshing its token, in Notion's Developer portal cuts Otto off at once; if you set the token to expire, put the new one the same way.
+Setup doesn't ask for a Notion token. To let Otto read Notion, make the internal integration with Read content and share pages with it as [Run it locally → Notion](#notion) says, and store its token as the Worker's secret with `npx wrangler secret put OTTO_NOTION_TOKEN -c packages/host-cloudflare/wrangler.jsonc` (it prompts for the value, hidden). Removing the connection, or refreshing its token, in Notion's Developer portal cuts Otto off at once; if you set the token to expire, put the new one the same way.
+
+To let Otto write too, add Update content, Insert comments and Read comments to the connection, never Insert content. First read [what that allows](#let-otto-write-to-notion): every page shared with the connection can then be written. After the deploy, [try the writes once, supervised](#try-the-notion-writes-once-supervised), on a scratch page. Taking the three capabilities away [turns writing off](#turn-writing-off).
 
 ### Linear
 

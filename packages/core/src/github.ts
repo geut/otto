@@ -33,7 +33,7 @@ import {
 	parseGitHubApp,
 	parseRepos,
 } from "./github-app.ts";
-import { checkOrigin, cut, mapStrings, quoted, scrub } from "./remote.ts";
+import { checkOrigin, cut, mapStrings, quoted, SECRET_START, scrub, secretTail } from "./remote.ts";
 
 export const DEFAULT_GITHUB_API_URL = "https://api.github.com";
 /** The REST API version Otto asks for: GitHub's current stable one (`GET /versions`). */
@@ -679,9 +679,6 @@ function acceptedPermissions(headers: Headers): string | undefined {
 	return sets.map((set) => set.flatMap((one) => (one === null ? [] : [words(one)])).join(" and ")).join(", or ");
 }
 
-/** This much of a secret at the end of a text is taken for its start; less is little more than its public prefix. */
-const SECRET_START = 8;
-
 /** A request that isn't a GET: `ok` is the one status that says it was done. `signal` keeps it from being sent. */
 type Write = {
 	readonly method: "POST" | "PATCH" | "DELETE";
@@ -712,16 +709,7 @@ export function githubClient(options: GitHubClientOptions): GitHubReads {
 	const scrubAll = (text: string) => held().reduce(scrub, scrubKey(text));
 	const scrubPartial = (text: string) => {
 		const scrubbed = scrubAll(text);
-		let end = tailOfKey(scrubbed);
-		for (const secret of held()) {
-			for (let n = Math.min(secret.length - 1, scrubbed.length); n >= SECRET_START; n--) {
-				if (scrubbed.endsWith(secret.slice(0, n))) {
-					end = Math.min(end, scrubbed.length - n);
-					break;
-				}
-			}
-		}
-		return scrubbed.slice(0, end);
+		return scrubbed.slice(0, Math.min(tailOfKey(scrubbed), ...held().map((secret) => secretTail(scrubbed, secret))));
 	};
 
 	/** Why nothing may be read, before any request; or the origin to read from. */

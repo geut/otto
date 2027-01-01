@@ -1,4 +1,4 @@
-// Otto's models with its GitHub credentials taken out of what they say, before anything of it is kept. The Harness
+// Otto's models with its credentials (GitHub's, Notion's) taken out of what they say, before anything of it is kept. The Harness
 // stores a reply while it streams (and keeps what it stored when the run is stopped), so the finished message alone
 // isn't enough: a credential is held back from the first streamed part that could be one.
 import {

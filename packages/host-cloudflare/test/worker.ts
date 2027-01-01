@@ -10,12 +10,15 @@
 // "start <owner/repo#n>", and `laptop_run` for "run <command>" ("run within <n> min: <command>" sets its deadline).
 // GitHub's write tools: `github_create_issue` for "file <owner/repo> [<label>,...]: <title> / <body>",
 // `github_update_issue` for "update <owner/repo#n>: <arguments as JSON>", and `github_comment` for
-// "comment on <owner/repo#n>: <body>".
+// "comment on <owner/repo#n>: <body>". Notion's: `notion_comment` for "comment on notion page <url or id>: <comment>", which
+// "insist on notion page <url or id>: <comment>" makes twice in one run, whatever the first answers, and
+// `notion_update_page` for "set on notion page <url or id>: <properties as JSON>", and `notion_edit_content` for
+// "edit notion page <url or id>: <the other arguments as JSON>".
 // The laptop tools: `read` for "read <path>", `list_files` for "list <path>", `write` for "write <path>: <content>",
 // `edit` for "edit <path>: <old> => <new>", and `bash` for "bash <command>" ("bash for <n> s: <command>" sets its timeout).
 // With the scripted model the Second opinion is scripted too, whatever OTTO_SECOND_OPINION_MODEL says: it agrees with a
 // write unless its arguments hold "[disagree]" (see SECOND_OPINION_MODEL). When the owner answers the Needs you of such a
-// `write` or GitHub write with "go ahead", the scripted model makes that same call again.
+// `write`, GitHub write or Notion write with "go ahead", the scripted model makes that same call again.
 // With OTTO_MODEL `faux/blind` the scripted model can't take images. Any other takes them, and says what it saw.
 // Memory recall and writes use the shared scripted memoryToolCalls.
 import type { Models, MutableModels, TranscriptContext } from "@earendil-works/pi-ai";
@@ -85,6 +88,14 @@ const JUDGED_RETRY = /^A judgment event from the factory on ticket (\S+): [\s\S]
 const FILE_LINE = /^file (\S+)(?: \[([^\]]+)\])?: (.+?) \/ (.+)$/s;
 const UPDATE_LINE = /^update (\S+#\d+): (\{.+\})$/s;
 const COMMENT_LINE = /^comment on (\S+#\d+): (.+)$/s;
+const NOTION_COMMENT_LINE = /^(?:comment|insist) on notion page (\S+): (.+)$/s;
+const notionCommentOf = (line: string) => {
+	const [, page = "", comment = ""] = NOTION_COMMENT_LINE.exec(line) ?? [];
+	// "(nothing)": a model that leaves the comment out.
+	return { page, comment: comment === "(nothing)" ? "" : comment };
+};
+const NOTION_UPDATE_LINE = /^set on notion page (\S+): (\{.+\})$/s;
+const NOTION_EDIT_LINE = /^edit notion page (\S+): (\{.+\})$/s;
 const RUN_LINE = /^run (?:within (\d+) min: )?(.+)$/s;
 
 export class TestOtto extends OttoObject {
@@ -257,7 +268,16 @@ export class TestOtto extends OttoObject {
 						return { path, content };
 					},
 				},
-				...["write", "factory_retry", "github_create_issue", "github_update_issue", "github_comment"].map(goAheadCall),
+				...[
+					"write",
+					"factory_retry",
+					"github_create_issue",
+					"github_update_issue",
+					"github_comment",
+					"notion_comment",
+					"notion_update_page",
+					"notion_edit_content",
+				].map(goAheadCall),
 				{
 					line: FILE_LINE,
 					tool: "github_create_issue",
@@ -280,6 +300,29 @@ export class TestOtto extends OttoObject {
 					args: (line) => {
 						const [, ref = "", body = ""] = COMMENT_LINE.exec(line) ?? [];
 						return { ref, body };
+					},
+				},
+				{
+					line: /^insist on notion page /,
+					tool: "notion_comment",
+					args: notionCommentOf,
+					next: [{ tool: "notion_comment", args: notionCommentOf }],
+				},
+				{ line: NOTION_COMMENT_LINE, tool: "notion_comment", args: notionCommentOf },
+				{
+					line: NOTION_UPDATE_LINE,
+					tool: "notion_update_page",
+					args: (line): JsonObject => {
+						const [, page = "", properties = "{}"] = NOTION_UPDATE_LINE.exec(line) ?? [];
+						return { page, properties: JSON.parse(properties) };
+					},
+				},
+				{
+					line: NOTION_EDIT_LINE,
+					tool: "notion_edit_content",
+					args: (line): JsonObject => {
+						const [, page = "", edit = "{}"] = NOTION_EDIT_LINE.exec(line) ?? [];
+						return { page, ...JSON.parse(edit) };
 					},
 				},
 				{

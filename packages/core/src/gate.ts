@@ -3,7 +3,7 @@
 // Second opinion, on a model other than Otto's. When it agrees, the tool runs. When it disagrees, or can't be had, the
 // tool doesn't run and the call goes to the owner as a Needs you with both views. A factory action in a run
 // that no line of the owner's asked for (a judgment event's, or an image's) goes to the owner whatever a Second opinion
-// would say, so none is asked for. Each call leaves an audit record (`audit.ts`). A call the owner was already asked about
+// would say, so none is asked for. Each call leaves an audit record (`audit.ts`), also one refused for its arguments. A call the owner was already asked about
 // isn't judged or asked about again: it waits on its Needs you, and then goes by their answer, or by their dismissing it,
 // which never lets it through. Only an answer to a call that no line of theirs had asked for gives way, once one does;
 // a dismissal never does. A tool is gated by being registered through the gate: `tools: [gate(writeTool)]`.
@@ -31,6 +31,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { compile, lit, obj, str, union } from "@earendil-works/pi-schema";
 import {
+	AUDIT_TEXT_LIMIT,
 	type AuditOutcome,
 	type AuditRecord,
 	type AuditVerdict,
@@ -71,9 +72,11 @@ export type GateOptions = {
 	readonly runs: BridgeRuns;
 	/** Whether today's budget leaves room for a Second opinion. */
 	mayAsk(): Promise<boolean>;
+	/** Commit outside a tool's own call, where the Harness gives no way to: the record of a call it refused itself. */
+	commit(change: (tx: Tx) => Promise<void>): Promise<void>;
 	/**
 	 * A text without any credential Otto holds. A call's arguments and reason go through it first: what is judged, stored,
-	 * shown to the owner and run is the same call, with none in it.
+	 * shown to the owner and run is the same call, with none in it. So does all the Second opinion is told.
 	 */
 	scrub(text: string): string;
 };
@@ -348,9 +351,13 @@ function alreadyAsked(tool: string, { needsYou, answer, dismissed }: AlreadyAske
 /**
  * What ends a run whose call the gate sent to the owner. It goes by what the gate committed, not by the call's own
  * result: a process that stopped in between never runs a `write`, `edit` or `bash` again, and only says it was
- * interrupted. Such a result is replaced by what the call would have answered.
+ * interrupted. Such a result is replaced by what the call would have answered. A call the Harness refused for its
+ * arguments never reaches the gate's own `execute`, so `refused` records it here.
  */
-const gateExtension = (release: ReturnType<typeof releaseTask>) =>
+const gateExtension = (
+	release: ReturnType<typeof releaseTask>,
+	refused: (call: { name: string; arguments: object }, id: string, reason: string, at: number) => Promise<void>,
+) =>
 	defineExtension({
 		name: "gate",
 		tasks: [EndRun, release],
@@ -358,7 +365,10 @@ const gateExtension = (release: ReturnType<typeof releaseTask>) =>
 			hook(ToolTask, {
 				afterTool: async (call, result, api, context) => {
 					if (result.isError !== true) return undefined;
-					const record = await auditRecord(api, auditId(api.taskId), context);
+					const id = auditId(api.taskId);
+					const record = await auditRecord(api, id, context);
+					const invalid = result.diagnostics?.find(({ code }) => code === "invalid_arguments");
+					if (record === undefined && invalid !== undefined) await refused(call, id, invalid.message, api.now());
 					if (record?.verdict.kind === "already_asked") return alreadyAsked(call.name, record.verdict, record.id);
 					if (record?.outcome.kind !== "needs_you") return undefined;
 					return sentToOwner(call.name, record.verdict, record.id, record.outcome.id);
@@ -379,7 +389,7 @@ type Api = Pick<
 	"taskId" | "conversationId" | "models" | "now" | "commit" | "conversation" | "snapshot" | "snapshotAsOf"
 >;
 
-export function createGate({ secondOpinion, project, factory, runs, mayAsk, scrub }: GateOptions): Gate {
+export function createGate({ secondOpinion, project, factory, runs, mayAsk, commit, scrub }: GateOptions): Gate {
 	const release = releaseTask(runs);
 	/** Ask for a Second opinion. Throws only when the call is stopped meanwhile. */
 	const ask = async (
@@ -404,6 +414,8 @@ export function createGate({ secondOpinion, project, factory, runs, mayAsk, scru
 		const input = (entry?.model ?? [])
 			.map((message) => textOf(message.content as Parameters<typeof textOf>[0]))
 			.join("\n");
+		// The input before it is cut, which could leave a part of a credential the scrub can't recognize.
+		const prompt = scrub(callPrompt(tool, args, why, scrub(input)));
 		const limit = new AbortController();
 		const stop = () => limit.abort();
 		const timer = setTimeout(stop, SECOND_OPINION_TIMEOUT_MS);
@@ -415,7 +427,7 @@ export function createGate({ secondOpinion, project, factory, runs, mayAsk, scru
 				model,
 				{
 					systemPrompt: JUDGE,
-					messages: [{ role: "user", content: callPrompt(tool, args, why, input), timestamp: api.now() }],
+					messages: [{ role: "user", content: prompt, timestamp: api.now() }],
 				},
 				{ signal: limit.signal },
 			);
@@ -564,7 +576,18 @@ export function createGate({ secondOpinion, project, factory, runs, mayAsk, scru
 		}, context);
 	};
 
+	const gated = new Set<string>();
+	/** Record a call refused for its arguments, when its tool is gated. */
+	const recordInvalid: Parameters<typeof gateExtension>[1] = async (call, id, reason, at) => {
+		if (!gated.has(call.name)) return;
+		const { why, ...args } = mapStrings(call.arguments, scrub) as { why?: unknown };
+		const said = { tool: call.name, args: JSON.stringify(args), why: typeof why === "string" ? why : "" };
+		const verdict: AuditVerdict = { kind: "invalid", reason: cut(scrub(reason), AUDIT_TEXT_LIMIT) };
+		await commit((tx) => addRecord(tx, { id, at, ...said, verdict, outcome: { kind: "not_run" } }));
+	};
+
 	const wrap: GateTool = (tool, touches) => {
+		gated.add(tool.name);
 		type Execute = typeof tool.execute;
 		const split = (all: Parameters<Execute>[0]) => {
 			const { why, ...own } = mapStrings(all, scrub) as { why: string };
@@ -628,7 +651,7 @@ export function createGate({ secondOpinion, project, factory, runs, mayAsk, scru
 	};
 
 	return Object.assign(wrap, {
-		extension: gateExtension(release),
+		extension: gateExtension(release, recordInvalid),
 		limit: (touches: Touches, cwd: string | undefined) => brokenLimit(touches, cwd, factory),
 		runEnded: async (tx: Tx, conversation: ConversationId) => {
 			return sentInRound(await tx.doc(Asked), await tx.doc(LiveDoc, conversation)) ? RUN_ENDED : undefined;

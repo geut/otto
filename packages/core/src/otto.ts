@@ -5,11 +5,14 @@ import {
 	type Conversation,
 	type Cursor,
 	createRegistry,
+	defineExtension,
 	type EntryId,
 	Harness,
+	hook,
 	type Report,
 	type Storage,
 	type SubmissionId,
+	ToolTask,
 	type Tx,
 	UsageDoc,
 	type UsageState,
@@ -110,7 +113,7 @@ import {
 import { ottoExtension } from "./extension.ts";
 import { type FactoryReads, factoryExtension, NO_BRIDGE } from "./factory.ts";
 import { FACTORY_USAGE, type FactoryCommand, factoryCommand, factoryText } from "./factory-view.ts";
-import { createGate, type Gate, gateNeedsYouOf } from "./gate.ts";
+import { createGate, type Gate, type GateOptions, gateNeedsYouOf } from "./gate.ts";
 import { type GitHubReads, githubExtension, NO_GITHUB } from "./github.ts";
 import { githubWritesExtension } from "./github-writes.ts";
 import {
@@ -172,6 +175,7 @@ import {
 	whichText,
 } from "./needs-you.ts";
 import { NO_NOTION, type NotionReads, notionExtension } from "./notion.ts";
+import { notionWritesExtension } from "./notion-writes.ts";
 import {
 	type BridgeRuns,
 	deliverResult,
@@ -192,6 +196,7 @@ import {
 	type FactoryView,
 	type JudgmentEvent,
 	newSayId,
+	type ReadResult,
 	type RunMessage,
 	type RunResult,
 	type SayId,
@@ -209,6 +214,7 @@ import {
 	pushToOwner,
 	subscribe,
 } from "./push.ts";
+import { mapStrings, scrub, secretTail } from "./remote.ts";
 import { scrubbedModels } from "./scrubbed-models.ts";
 import { Reach, type ServeOptions, serveConversation } from "./serve.ts";
 import {
@@ -293,8 +299,8 @@ export type OttoOptions = {
 	 */
 	readonly github?: GitHubReads;
 	/**
-	 * Where Otto's Notion read tools read (`notionClient`, on the host's `fetch`). Without one, every read answers that no
-	 * Notion token is set.
+	 * Where Otto's Notion read tools read (`notionClient`, on the host's `fetch`), and its write tools write, which it has
+	 * only with a token. Without one, every read answers that no Notion token is set.
 	 */
 	readonly notion?: NotionReads;
 	/**
@@ -341,6 +347,71 @@ export type OttoOptions = {
 const detailText = (detail: unknown): string | undefined =>
 	detail === undefined || typeof detail === "string" ? detail : JSON.stringify(detail);
 
+/**
+ * What a Notion token looks like: `ntn_`, or `secret_` for one made before September 2024. Anything else set as one is
+ * looked for only in what the Notion tools return: it may be a name (`attention`, `linear_project_search`) or an ID that
+ * the other tools, and the calls to them, need as it is.
+ */
+const NOTION_TOKEN = /^(ntn|secret)_\S{8,}$/;
+
+/** What takes the credentials Otto holds, GitHub's and Notion's, out of a text. */
+function credentialsOf(options: OttoOptions) {
+	const github = options.github ?? NO_GITHUB;
+	// Without the space a pasted one may have around it.
+	const token = (options.notion ?? NO_NOTION).secret.trim();
+	const secret = NOTION_TOKEN.test(token) ? token : "";
+	return {
+		/** Whether there is none to look for. */
+		none: options.github === undefined && secret === "",
+		scrub: (text: string) => scrub(github.scrub(text), secret),
+		/** The same for a text still being written, or cut off (see `GitHubReads`). */
+		scrubPartial: (text: string) => {
+			const scrubbed = scrub(github.scrubPartial(text), secret);
+			return scrubbed.slice(0, secretTail(scrubbed, secret));
+		},
+	};
+}
+
+/** Where the factory is read, with no credential of Otto's in what it answers: none is stored, nor told to a model. */
+function factoryOf(options: OttoOptions): FactoryReads {
+	const factory = options.factory ?? NO_BRIDGE;
+	const { scrub } = credentialsOf(options);
+	return {
+		read: async (name, params) => mapStrings(await factory.read(name, params), scrub) as ReadResult,
+	};
+}
+
+/**
+ * Takes the credentials Otto holds out of every tool's result before it is stored, whichever service or Snapshot its
+ * text came from.
+ */
+const scrubbedResults = (clean: (text: string) => string) =>
+	defineExtension({
+		name: "credentials",
+		hooks: [
+			hook(ToolTask, {
+				afterTool: (_call, result) => {
+					const { output, details, structuredOutput, diagnostics } = result;
+					const held = output?.some((item) => item.type === "text" && clean(item.text) !== item.text);
+					return {
+						...result,
+						// Replaced only when it held one: the Harness says an output was cut short only while it is the same.
+						...(output !== undefined && held
+							? { output: output.map((item) => (item.type === "text" ? { ...item, text: clean(item.text) } : item)) }
+							: {}),
+						...(details === undefined ? {} : { details: mapStrings(details, clean) as typeof details }),
+						...(structuredOutput === undefined
+							? {}
+							: { structuredOutput: mapStrings(structuredOutput, clean) as typeof structuredOutput }),
+						...(diagnostics === undefined
+							? {}
+							: { diagnostics: diagnostics.map((item) => ({ ...item, message: clean(item.message) })) }),
+					};
+				},
+			}),
+		],
+	});
+
 /** Otto over one Harness: the Conversation with its owner. */
 export class Otto {
 	readonly #harness: Harness;
@@ -357,7 +428,7 @@ export class Otto {
 	readonly #models: Models;
 	readonly #model: ModelRef;
 	readonly #images: ImageProcessor | undefined;
-	/** Takes a GitHub credential out of what the owner says, before any of it is kept. */
+	/** Takes a GitHub credential, or the Notion token, out of what the owner says, before any of it is kept. */
 	readonly #scrub: (text: string) => string;
 	/** When the next Digest is due, as last committed; null with no schedule. */
 	#digestDue: number | null = null;
@@ -390,11 +461,11 @@ export class Otto {
 		this.#harnessNow = options.harnessNow ?? Date.now;
 		this.#memoryTopicSize = options.memoryTopicSize ?? DEFAULT_MEMORY_TOPIC_SIZE;
 		this.#push = options.push;
-		this.#factory = options.factory ?? NO_BRIDGE;
+		this.#factory = factoryOf(options);
 		this.#models = options.models;
 		this.#model = options.model;
 		this.#images = options.images;
-		this.#scrub = (text) => (options.github ?? NO_GITHUB).scrub(text);
+		this.#scrub = credentialsOf(options).scrub;
 	}
 
 	/**
@@ -428,32 +499,43 @@ export class Otto {
 				...(options.now === undefined ? {} : { now: options.now }),
 			}),
 		);
-		registry.install(factoryExtension(options.factory ?? NO_BRIDGE));
+		registry.install(factoryExtension(factoryOf(options)));
 		registry.install(githubExtension(options.github ?? NO_GITHUB));
 		registry.install(needsYouExtension);
 		registry.install(notionExtension(options.notion ?? NO_NOTION));
 		registry.install(linearExtension(options.linear ?? NO_LINEAR));
 		registry.install(pushExtension(options.push));
-		// The gate asks about the budget only while a tool runs, and none does before Otto exists.
-		const budget = { mayAsk: async () => false };
+		const credentials = credentialsOf(options);
+		// The gate uses these only while a tool is called, and none is before Otto exists.
+		const late: Pick<GateOptions, "mayAsk" | "commit"> = {
+			mayAsk: async () => false,
+			commit: async () => {
+				throw new Error("Otto isn't open yet");
+			},
+		};
 		const gate = createGate({
 			...(secondOpinion === undefined ? {} : { secondOpinion }),
 			project: () => (options.laptop ?? NO_LAPTOP).project(),
-			factory: options.factory ?? NO_BRIDGE,
+			factory: factoryOf(options),
 			runs: options.runs ?? NO_RUNS,
-			mayAsk: () => budget.mayAsk(),
-			scrub: (text) => (options.github ?? NO_GITHUB).scrub(text),
+			mayAsk: () => late.mayAsk(),
+			commit: (change) => late.commit(change),
+			scrub: credentials.scrub,
 		});
 		registry.install(gate.extension);
 		// Only as a GitHub App: with a token, or with nothing set, Otto has no GitHub write tool to propose.
 		if (options.github?.writes !== undefined) registry.install(githubWritesExtension(options.github, gate));
+		// Only with a token, for the same reason.
+		if (options.notion?.writes !== undefined) registry.install(notionWritesExtension(options.notion, gate));
 		registry.install(parkedExtension(options.runs ?? NO_RUNS, gate));
 		const laptop = laptopEnv(options.laptop ?? NO_LAPTOP, options.laptopIdleMs);
-		registry.install(laptopExtension(laptop, gate));
+		registry.install(laptopExtension(laptop, gate, credentials));
+		// Last, so it has the result every other hook left.
+		if (!credentials.none) registry.install(scrubbedResults(credentials.scrub));
 		const harness = await Harness.open(
 			options.storage,
 			{
-				models: options.github === undefined ? options.models : scrubbedModels(options.models, options.github),
+				models: credentials.none ? options.models : scrubbedModels(options.models, credentials),
 				registry,
 				env: laptop.env,
 				// What waits behind a run that fails (a judgment event Otto already acknowledged, say) runs next, as after an
@@ -474,7 +556,8 @@ export class Otto {
 		}
 		const otto = new Otto(harness, root, options, laptop, gate);
 		wake.to = (next) => otto.#onWake(next);
-		budget.mayAsk = () => otto.mayWorkUnprompted();
+		late.mayAsk = () => otto.mayWorkUnprompted();
+		late.commit = (change) => root.commit(change, context);
 		await otto.#followDigest();
 		// In flight until the stored answers are delivered: then the host gets the Harness's own wake-up.
 		otto.#restore = true;
@@ -612,7 +695,9 @@ export class Otto {
 	 * reported, or is over), or that initiative keeps quiet, is only tracked (see `awareness.ts`): no line, no run.
 	 */
 	async judge(event: JudgmentEvent): Promise<void> {
-		await this.#admission(() => this.#judge(event));
+		// The factory's text may hold a credential of Otto's: none is stored, nor told to a model.
+		const scrubbed = mapStrings(event, this.#scrub) as JudgmentEvent;
+		await this.#admission(() => this.#judge(scrubbed));
 	}
 
 	async #judge(event: JudgmentEvent): Promise<void> {
@@ -708,7 +793,9 @@ export class Otto {
 	 * told once whatever stops or repeats. Nothing runs, past the daily budget or not: the host's wake-up isn't armed, so
 	 * an idle Otto stays idle (and a Durable Object hibernates).
 	 */
-	async refreshView(view: FactoryView): Promise<void> {
+	async refreshView(read: FactoryView): Promise<void> {
+		// As a judgment event's (see `judge`): the factory's text may hold a credential of Otto's.
+		const view = mapStrings(read, this.#scrub) as FactoryView;
 		await this.#root.commit(async (tx) => {
 			const now = Date.now();
 			// Older than the one kept: nothing in it is news.
@@ -1461,7 +1548,10 @@ export class Otto {
 		if (command.kind === "malformed") return FACTORY_USAGE;
 		const { open } = (await tx.doc(Awareness)) as AwarenessValue;
 		// On the clock views are stamped with (`refreshView`).
-		return factoryText((await tx.doc(Snapshot)) as SnapshotValue, open, this.#reach.value, Date.now(), command.page);
+		// A view kept from before Otto held a credential may show it.
+		return this.#scrub(
+			factoryText((await tx.doc(Snapshot)) as SnapshotValue, open, this.#reach.value, Date.now(), command.page),
+		);
 	}
 
 	/** The reply to a `/budget` line in `tx`, which reads or sets the budget. */

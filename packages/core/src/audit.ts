@@ -26,6 +26,8 @@ export type AuditVerdict =
 	 * owner decides, and no Second opinion was asked for.
 	 */
 	| { kind: "unprompted"; image?: true }
+	/** Its arguments weren't valid, so it was refused before anything judged it. */
+	| { kind: "invalid"; reason: string }
 	/** A hard limit refused it. */
 	| { kind: "refused"; limit: string }
 	/** The owner's go-ahead on the Needs you `needsYou` let it through. */
@@ -253,6 +255,8 @@ function verdictText(verdict: AuditVerdict): string {
 			return "no Second opinion";
 		case "unprompted":
 			return `${unpromptedWhy(verdict)}, so the owner decides`;
+		case "invalid":
+			return "refused, as its arguments aren't valid";
 		case "refused":
 			return "refused by a hard limit";
 		case "owner_approved":
@@ -312,6 +316,8 @@ function verdictLines(verdict: AuditVerdict): string[] {
 				`${verdict.kind === "unavailable" ? "Why there is none" : "Its reasoning"}: ${quoted(verdict.reasoning)}`,
 			);
 			return lines;
+		case "invalid":
+			return [...lines, `What is wrong: ${quoted(verdict.reason)}`];
 		case "refused":
 			return [...lines, `Hard limit: ${quoted(verdict.limit)}`];
 		case "owner_approved":

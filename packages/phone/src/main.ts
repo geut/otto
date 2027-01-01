@@ -499,9 +499,16 @@ function drawPicker(state: PhoneState): Controls | undefined {
 /** While the picker is open, its ages are worded again as the banner's is. */
 let pickerTick: ReturnType<typeof setInterval> | undefined;
 
+/**
+ * Puts the caret in the composer as it gets the focus back from the picker. The browser may give it the focus as the
+ * picker closes, before `close` is told, but leave the caret in what the picker showed: typing would go nowhere.
+ */
+const takeCaret = () => input.setSelectionRange(input.selectionStart, input.selectionEnd);
+
 function openPicker(): void {
 	if (picker.open) return;
 	pickerAnswered.textContent = "";
+	input.addEventListener("focus", takeCaret, { once: true });
 	picker.showModal();
 	render();
 	// From the top, even when the first entry is taller than the picker.
@@ -525,8 +532,6 @@ picker.addEventListener("close", () => {
 	pickerNodes.clear();
 	pickerList.replaceChildren();
 	input.focus();
-	// The browser may have given it the focus already, but left the caret in what the picker showed: typing would go nowhere.
-	input.setSelectionRange(input.selectionStart, input.selectionEnd);
 });
 pickerList.addEventListener("keydown", (event) => {
 	if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;

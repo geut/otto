@@ -16,7 +16,7 @@ import {
 	type GitHubWrites,
 	githubFailureText,
 } from "./github.ts";
-import { quoted } from "./remote.ts";
+import { isLink, quoted } from "./remote.ts";
 
 /** How many of the newest issues Otto looks through for one that may have been created. */
 const NEWEST_ISSUES = 30;
@@ -110,8 +110,6 @@ function refusalText(failure: GitHubFailure, target: string): string {
 	}
 }
 
-/** Whether the owner can open it: a whole web address. */
-const isLink = (url: string) => /^https?:\/\/\S+$/i.test(url) && URL.canParse(url);
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 const has = (names: readonly string[], name: string) => names.some((known) => same(known, name));
 const list = (names: readonly string[]) => names.map(quoted).join(", ");
