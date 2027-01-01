@@ -355,7 +355,8 @@ describe("the times of the Conversation's lines in the phone app", () => {
 		const page = await open(DESKTOP);
 		await send(page, `a line long enough to be answered slowly ${"word ".repeat(12)}`);
 		await page.locator("#answer .line.otto").waitFor();
-		await send(page, "/needs waits its turn");
+		// Not a command: Otto records one at once, also while it answers, so it is being sent only for a moment.
+		await send(page, "this waits its turn");
 		await page.locator("#outbox .sending").waitFor();
 		const times = await page.evaluate(() => ({
 			answer: document.querySelectorAll("#answer .line").length,
@@ -363,6 +364,7 @@ describe("the times of the Conversation's lines in the phone app", () => {
 			times: document.querySelectorAll(":is(#answer, #outbox) :is(time, .show-time)").length,
 		}));
 		expect(times).toEqual({ answer: 1, sending: 1, times: 0 });
+		await said(page, 'heard "this waits its turn"');
 		await eventually(async () => {
 			expect(await page.locator("#answer").isHidden()).toBe(true);
 			expect(await page.locator("#outbox .line").count()).toBe(0);
