@@ -357,7 +357,11 @@ describe("the Notion client", () => {
 			[500, "internal_server_error", { kind: "notion_unavailable", status: 500 }],
 			[503, "service_unavailable", { kind: "notion_unavailable", status: 503 }],
 			[529, "service_overload", { kind: "notion_unavailable", status: 529 }],
-			[400, "validation_error", { kind: "notion_error", status: 400 }],
+			[
+				400,
+				"validation_error",
+				{ kind: "notion_error", status: 400, reason: expect.stringMatching(/^Could not find page\. .* \[redacted\]$/) },
+			],
 		])("HTTP %i (%s)", async (status, code, failure) => {
 			const { notion } = client(pageRoutes({ [PAGE_ROUTE]: () => notionError(status, code) }));
 			expect(await notion.page(ID)).toEqual({ ok: false, failure });

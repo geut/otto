@@ -86,9 +86,10 @@ export type Env = SettingsEnv & {
 	/** The GitHub REST API's origin; default `https://api.github.com`. Tests point it at a fake on loopback. */
 	readonly OTTO_GITHUB_API_URL?: string;
 	/**
-	 * A secret: the API token of the owner's Notion internal integration (an internal connection), with only the Read
-	 * content capability, for Otto's Notion read tools. Never a var. Without it, or with another kind of token, only
-	 * those tools fail.
+	 * A secret: the API token of the owner's Notion internal integration (an internal connection), with the Read
+	 * content capability for Otto's Notion read tools, and Update content and Insert comments (and Read comments, to check
+	 * on one) for its write tools, which it has only with a token. Never a var. Without it, or with another kind of token,
+	 * only the Notion tools fail.
 	 */
 	readonly OTTO_NOTION_TOKEN?: string;
 	/** Notion's REST API origin; default `https://api.notion.com`. Tests point it at a fake on loopback. */

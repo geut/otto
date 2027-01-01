@@ -2,15 +2,16 @@
 // itself, so they work while the laptop sleeps (see the ticket's ADR). The credential is an internal integration's API
 // token (Notion now calls it an internal connection): its bot sees only the pages and databases the owner shared with
 // it. Otto refuses every other kind (a personal access token, an OAuth token), which it learns from `GET /v1/users/me`
-// before its first content read. It sends only GETs to fixed routes built from a checked Notion ID, and the two POSTs
-// Notion reads with (search, and a data source's query) with bodies built here from fixed fields. It follows no redirect,
-// and sends the token only over TLS or to a loopback address.
+// before its first content read. The reads send only GETs to fixed routes built from a checked Notion ID, and the two POSTs
+// Notion reads with (search, and a data source's query) with bodies built here from fixed fields. The write tools
+// (`notion-writes.ts`) send through `NotionWrites`, below. Otto follows no redirect, and sends the token only over TLS or
+// to a loopback address.
 //
 // Nothing here puts the token, or any configured value, in a text: a failure says what is wrong, never what was given.
 // Every text a Notion tool returns has the token scrubbed from it too, whatever Notion sent back.
 import { defineExtension, defineTool } from "@earendil-works/pi-durable";
-import { arr, bool, compile, map, nullable, obj, opt, str, unknown } from "@earendil-works/pi-schema";
-import { checkOrigin, cut, quoted, retryAtOf, scrub, scrubDeep } from "./remote.ts";
+import { arr, bool, compile, map, nullable, obj, opt, type Static, str, unknown } from "@earendil-works/pi-schema";
+import { checkOrigin, cut, isLink, quoted, retryAtOf, scrub, scrubDeep } from "./remote.ts";
 
 export const DEFAULT_NOTION_API_URL = "https://api.notion.com";
 /** The API version Otto asks for: Notion's latest. On it, page Markdown is Notion-flavored by default. */
@@ -25,6 +26,8 @@ export const PROPERTY_LIMIT = 500;
 export const PROPERTIES_LIMIT = 50;
 /** A page's title, or a property's name, is cut to this many characters. */
 const NAME_LIMIT = 200;
+/** Notion's reason for a refusal, or one of its warnings, is cut to this many characters. */
+export const REASON_LIMIT = 1_000;
 /** A search's text is cut to this many characters before it is sent. */
 export const SEARCH_QUERY_LIMIT = 200;
 /** How many results a search asks Notion for, and lists. */
@@ -74,11 +77,14 @@ export type NotionFailure =
 	| { readonly kind: "refused_id" }
 	| { readonly kind: "unauthorized" }
 	| { readonly kind: "not_shared" }
+	/** Only of a page to write to: a read of one says it is in the trash. */
+	| { readonly kind: "in_trash" }
 	| { readonly kind: "forbidden" }
 	| { readonly kind: "rate_limited"; readonly retryAt?: string }
 	| { readonly kind: "redirected"; readonly status: number }
 	| { readonly kind: "notion_unavailable"; readonly status: number; readonly retryAt?: string }
-	| { readonly kind: "notion_error"; readonly status: number }
+	/** `reason` is Notion's own text, for a request it found wrong (400). */
+	| { readonly kind: "notion_error"; readonly status: number; readonly reason?: string }
 	| { readonly kind: "unreachable"; readonly timedOut: boolean }
 	| { readonly kind: "unexpected_shape" };
 
@@ -117,6 +123,8 @@ export function notionFailureText(failure: NotionFailure, read: NotionReadKind =
 			return "unauthorized: Notion rejected Otto's token (HTTP 401): the token was rejected or expired. Refresh it in Notion's Developer portal and put it again as the OTTO_NOTION_TOKEN secret.";
 		case "not_shared":
 			return `not_shared: this ${SUBJECT[read]} isn't shared with Otto's integration, or doesn't exist (HTTP 404). ${HOW_TO_SHARE}`;
+		case "in_trash":
+			return "in_trash: this page is in Notion's trash, so Otto doesn't write to it. Restore it in Notion first.";
 		case "forbidden":
 			return `forbidden: Notion refused the read (HTTP 403): Otto's integration lacks the Read content capability. Turn it on in Notion's Developer portal, on the connection's Configuration tab.`;
 		case "rate_limited":
@@ -179,7 +187,7 @@ export function parseNotionId(text: string): string | undefined {
 }
 
 const Self = obj(
-	{ type: str(), bot: opt(obj({ owner: opt(obj({ type: str() }, { open: true })) }, { open: true })) },
+	{ id: opt(str()), type: str(), bot: opt(obj({ owner: opt(obj({ type: str() }, { open: true })) }, { open: true })) },
 	{ open: true },
 );
 const PropertyValue = obj({ type: str() }, { open: true });
@@ -235,11 +243,11 @@ const DataSource = obj(
 	{ open: true },
 );
 const selfShape = compile(Self);
-const pageShape = compile(Page);
+export const pageShape = compile(Page);
 const markdownShape = compile(PageMarkdown);
 const listShape = compile(List);
 const databaseShape = compile(Database);
-const dataSourceShape = compile(DataSource);
+export const dataSourceShape = compile(DataSource);
 
 /** One property of a page: its name and type, and a plain value for the common types. */
 export type PropertyData = {
@@ -340,9 +348,57 @@ export interface NotionReads {
 	search(query: string): Promise<NotionResult<SearchData>>;
 	/** A database by its ID or URL (or one of its data sources' IDs): its data sources, their schemas and first rows. */
 	database(ref: string): Promise<NotionResult<DatabaseData>>;
+	/** What the write tools send with; undefined without a token, as there is then nothing to write as. */
+	readonly writes?: NotionWrites;
 	/** The token, so a tool scrubs it from whatever it returns; empty when there is none. */
 	readonly secret: string;
 }
+
+/** A page Otto may write to: shared with its integration, and not in the trash. */
+export type NotionTarget = {
+	readonly id: string;
+	readonly title: string;
+	/** Where the owner opens it. */
+	readonly url: string;
+	/** The user ID of Otto's own bot, which Notion gives as the author of what it writes. */
+	readonly bot: string;
+	/** What it is under, and its properties, as Notion gave them. */
+	readonly page: Pick<Static<typeof Page>, "parent" | "properties">;
+};
+
+/** How one write ended. */
+export type NotionWritten =
+	/** Notion answered 200, with this body. */
+	| { readonly kind: "answered"; readonly data: unknown }
+	/** Nothing was written: it was never sent, or Notion refused it. `sent` says which. */
+	| { readonly kind: "refused"; readonly sent: boolean; readonly failure: NotionFailure }
+	/** It may have been written: no answer came back, or one that doesn't say. */
+	| { readonly kind: "ambiguous"; readonly failure: NotionFailure };
+
+/** What the write tools need of Notion. Like the reads, it never throws, but for a stopped `send`. */
+export interface NotionWrites {
+	/** The page `ref` names, once the connection is checked and Notion gives the page; or why nothing may be written to it. */
+	target(ref: string): Promise<NotionResult<NotionTarget>>;
+	/** GET one route. */
+	get(path: string): Promise<NotionResult<unknown>>;
+	/**
+	 * Send one write, once. Throws, with nothing sent, when `signal` is aborted by then. One already sent isn't called
+	 * back: its answer is still read.
+	 */
+	send(
+		method: "POST" | "PATCH",
+		path: string,
+		body: Record<string, unknown>,
+		signal?: AbortSignal,
+	): Promise<NotionWritten>;
+}
+
+/** Whether a write that failed so may have been done all the same. */
+const mayHaveRun = (failure: NotionFailure) =>
+	failure.kind === "unreachable" ||
+	failure.kind === "unexpected_shape" ||
+	failure.kind === "notion_unavailable" ||
+	(failure.kind === "notion_error" && (failure.status < 300 || failure.status === 408));
 
 export type NotionClientOptions = {
 	/** The host's `fetch`. */
@@ -361,8 +417,8 @@ export type NotionClientOptions = {
 export function notionClient(options: NotionClientOptions): NotionReads {
 	const token = options.token ?? "";
 	const timeoutMs = options.timeoutMs ?? NOTION_TIMEOUT_MS;
-	/** Whether `users/me` said this token is an internal integration's. Kept for the client's life; a 401 forgets it. */
-	let internal = false;
+	/** Set once `users/me` said this token is an internal integration's. Kept for the client's life; a 401 forgets it. */
+	let internal: { readonly bot: string | undefined } | undefined;
 
 	/** Why no request may be made, or the origin to make it to. */
 	const guard = (): { ok: true; origin: string } | { ok: false; failure: NotionFailure } => {
@@ -374,14 +430,19 @@ export function notionClient(options: NotionClientOptions): NotionReads {
 
 	/**
 	 * One request to a fixed route on `origin`, with the token, following no redirect, within the timeout: a GET, or a POST
-	 * with a body built by the caller from fixed fields.
+	 * (or `method`) with a body built by the caller from fixed fields.
 	 */
-	async function request(origin: string, path: string, body?: Record<string, unknown>): Promise<NotionResult<unknown>> {
+	async function request(
+		origin: string,
+		path: string,
+		body?: Record<string, unknown>,
+		method: "GET" | "POST" | "PATCH" = body === undefined ? "GET" : "POST",
+	): Promise<NotionResult<unknown>> {
 		const controller = new AbortController();
 		const timer = setTimeout(() => controller.abort(), timeoutMs);
 		try {
 			const response = await options.fetch(`${origin}${path}`, {
-				method: body === undefined ? "GET" : "POST",
+				method,
 				headers: {
 					Authorization: `Bearer ${token}`,
 					"Notion-Version": NOTION_VERSION,
@@ -399,7 +460,7 @@ export function notionClient(options: NotionClientOptions): NotionReads {
 				return { ok: false, failure: { kind: "redirected", status } };
 			}
 			if (status === 401) {
-				internal = false;
+				internal = undefined;
 				return { ok: false, failure: { kind: "unauthorized" } };
 			}
 			if (status === 403) return { ok: false, failure: { kind: "forbidden" } };
@@ -414,6 +475,12 @@ export function notionClient(options: NotionClientOptions): NotionReads {
 					ok: false,
 					failure: { kind: "notion_unavailable", status, ...(retryAt === undefined ? {} : { retryAt }) },
 				};
+			}
+			if (status === 400) {
+				// A refusal all the same when its reason can't be read.
+				const error = scrubDeep(await response.json().catch(() => undefined), token);
+				const reason = isRecord(error) && typeof error.message === "string" ? cut(error.message, REASON_LIMIT) : "";
+				return { ok: false, failure: { kind: "notion_error", status, ...(reason === "" ? {} : { reason }) } };
 			}
 			if (status !== 200) return { ok: false, failure: { kind: "notion_error", status } };
 			try {
@@ -430,16 +497,17 @@ export function notionClient(options: NotionClientOptions): NotionReads {
 	}
 
 	/** Whether the token is an internal integration's: its bot is owned by the workspace, not by a user. */
-	async function checkConnection(origin: string): Promise<NotionResult<true>> {
-		if (internal) return { ok: true, data: true };
+	async function checkConnection(origin: string): Promise<NotionResult<{ readonly bot: string | undefined }>> {
+		if (internal !== undefined) return { ok: true, data: internal };
 		const me = await request(origin, "/v1/users/me");
 		if (!me.ok) return me;
 		if (!selfShape.check(me.data)) return { ok: false, failure: { kind: "unexpected_shape" } };
 		if (me.data.type !== "bot" || me.data.bot?.owner?.type !== "workspace") {
 			return { ok: false, failure: { kind: "refused_connection" } };
 		}
-		internal = true;
-		return { ok: true, data: true };
+		const checked = { bot: me.data.id };
+		internal = checked;
+		return { ok: true, data: checked };
 	}
 
 	/** The guards, then the connection check: the origin to read from, or why not. */
@@ -511,8 +579,52 @@ export function notionClient(options: NotionClientOptions): NotionReads {
 		};
 	}
 
+	const writes: NotionWrites = {
+		async target(ref) {
+			const checked = guard();
+			if (!checked.ok) return checked;
+			const id = parseNotionId(ref);
+			if (id === undefined) return { ok: false, failure: { kind: "refused_id" } };
+			const connection = await checkConnection(checked.origin);
+			if (!connection.ok) return connection;
+			const { bot } = connection.data;
+			const read = await request(checked.origin, `/v1/pages/${id}`);
+			if (!read.ok) return read;
+			// A partial page doesn't say whether it is in the trash.
+			if (bot === undefined || !pageShape.check(read.data) || read.data.in_trash === undefined) {
+				return { ok: false, failure: { kind: "unexpected_shape" } };
+			}
+			if (read.data.in_trash) return { ok: false, failure: { kind: "in_trash" } };
+			const { url } = read.data;
+			return {
+				ok: true,
+				data: {
+					id,
+					title: titleOf(read.data, token) ?? "",
+					url: isLink(url) ? url : `https://www.notion.so/${id.replaceAll("-", "")}`,
+					bot,
+					page: read.data,
+				},
+			};
+		},
+		async get(path) {
+			const checked = guard();
+			return checked.ok ? request(checked.origin, path) : checked;
+		},
+		async send(method, path, body, signal) {
+			const checked = guard();
+			if (!checked.ok) return { kind: "refused", sent: false, failure: checked.failure };
+			signal?.throwIfAborted();
+			const answer = await request(checked.origin, path, body, method);
+			if (answer.ok) return { kind: "answered", data: answer.data };
+			const { failure } = answer;
+			return mayHaveRun(failure) ? { kind: "ambiguous", failure } : { kind: "refused", sent: true, failure };
+		},
+	};
+
 	return {
 		secret: token,
+		...(token === "" ? {} : { writes }),
 		async search(text) {
 			const query = [...text.trim()].slice(0, SEARCH_QUERY_LIMIT).join("");
 			const origin = await ready();
@@ -660,7 +772,7 @@ const isProperty = (value: unknown): value is Record<string, unknown> & { type: 
  * A listed page's title (its title property) or a data source's (its `title`), cut to its bound; undefined when Notion
  * gave neither (a partial result).
  */
-function titleOf(item: { title?: unknown; properties?: unknown }, secret: string): string | undefined {
+export function titleOf(item: { title?: unknown; properties?: unknown }, secret: string): string | undefined {
 	const props = isRecord(item.properties) ? Object.values(item.properties) : [];
 	const property = props.find((p) => isProperty(p) && p.type === "title") as Record<string, unknown> | undefined;
 	const text = plainText(item.title, secret) ?? (property && plainText(property.title, secret));
@@ -700,7 +812,7 @@ function listedText(item: {
  * is cut: Notion may split one visible value into spans (a change of formatting), so a token across spans is whole only
  * here.
  */
-function plainText(value: unknown, secret: string): string | undefined {
+export function plainText(value: unknown, secret: string): string | undefined {
 	if (!Array.isArray(value)) return undefined;
 	const text = value
 		.map((part) => (isRecord(part) && typeof part.plain_text === "string" ? part.plain_text : ""))
@@ -777,7 +889,12 @@ function propertyValue(type: string, value: Record<string, unknown>, secret: str
 	}
 }
 
-function property(name: string, value: Record<string, unknown> & { type: string }, secret: string): PropertyData {
+/** One property of a page, with its plain value. */
+export function property(
+	name: string,
+	value: Record<string, unknown> & { type: string },
+	secret: string,
+): PropertyData {
 	const plain = propertyValue(value.type, value, secret);
 	return { name: cut(name, NAME_LIMIT), type: value.type, ...(plain === undefined ? {} : { value: plain }) };
 }

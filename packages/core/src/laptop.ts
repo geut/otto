@@ -3,7 +3,7 @@
 // as a `LaptopPort`. The daemon starts on the first call and stops shortly after Otto goes idle; long commands stay with
 // `laptop_run` (`parked.ts`).
 import type { JsonValue } from "@earendil-works/chord/json";
-import { defineExtension, defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
+import { defineExtension, defineTool, type ToolExecutionApi, type ToolRegistration } from "@earendil-works/pi-durable";
 import { type ExecutionEnv, getOrThrow } from "@earendil-works/pi-durable/env";
 import { createBashTool, createEditTool, createReadTool, createWriteTool } from "@earendil-works/pi-durable/tools";
 import {
@@ -16,6 +16,7 @@ import {
 import { num, obj, opt, str } from "@earendil-works/pi-schema";
 import { literal } from "./conversation.ts";
 import type { Gate } from "./gate.ts";
+import type { GitHubReads } from "./github.ts";
 import { HardLimitBroken, NotStarted, type Touches } from "./hard-limits.ts";
 
 /** How long a `bash` command runs before it is stopped, unless the model asks for less or more; and the most it may. */
@@ -167,11 +168,63 @@ const visible = (chunk: string) =>
 	// biome-ignore lint/suspicious/noControlCharactersInRegex: matching control characters is the point.
 	chunk.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, literal);
 
+/** No credential is longer: this much of the end of a text has the whole of one it may end in. */
+const CREDENTIAL_MAX = 4_096;
+/** The most text held back at once. */
+const HELD_MAX = 64 * 1024;
+
+/**
+ * A running command's output on its way to the Harness, without credentials: the Harness stores it while the command
+ * runs, and a call cut off too often ends with what it stored, through no hook. A token has no space in it, so the text
+ * after the last one is held back until more of it comes: it may be the start of one. (The GitHub App's key has line
+ * breaks, and is found line by line.) `end` passes on what is left.
+ */
+export function scrubbedOutput(
+	output: ToolExecutionApi["output"],
+	{ scrub, scrubPartial }: Pick<GitHubReads, "scrub" | "scrubPartial">,
+) {
+	let held = "";
+	return {
+		push(chunk: string, skipped?: Parameters<ToolExecutionApi["output"]>[1]) {
+			let text = chunk;
+			if (skipped !== undefined) {
+				// What follows may start inside a credential, and what is held is followed by the gap: both join the gap.
+				const space = text.search(/\s/);
+				const cut = Math.min(space === -1 ? text.length : space, CREDENTIAL_MAX);
+				const lost = held + text.slice(0, cut);
+				const newlines = lost.split("\n").length - 1;
+				output("", {
+					bytes: skipped.bytes + Buffer.byteLength(lost),
+					newlines: skipped.newlines + newlines,
+					endsWithNewline: cut === 0 && skipped.endsWithNewline,
+				});
+				held = "";
+				text = text.slice(cut);
+			}
+			// The Harness drops these, which would join the parts of a credential around one.
+			held = scrub(held + text.replace(/[\r\ufff9-\ufffb]/g, ""));
+			const space = held.search(/\s\S*$/);
+			const ready = held.length - space - 1 > HELD_MAX ? held.length - CREDENTIAL_MAX : space + 1;
+			if (ready > 0) output(held.slice(0, ready));
+			held = held.slice(ready);
+		},
+		end() {
+			const rest = scrubPartial(held);
+			held = "";
+			if (rest !== "") output(rest);
+		},
+	};
+}
+
 /**
  * The laptop tools, each call through `laptop` (`LaptopEnv.call`). Those that write go through `gate` first, so a call the
- * port would hold is judged before it waits.
+ * port would hold is judged before it waits. What `bash` prints has the credentials `scrubber` knows taken out.
  */
-export function laptopExtension(laptop: Pick<LaptopEnv, "call">, gate: Gate) {
+export function laptopExtension(
+	laptop: Pick<LaptopEnv, "call">,
+	gate: Gate,
+	scrubber: Pick<GitHubReads, "scrub" | "scrubPartial">,
+) {
 	type Args<P extends object, D extends JsonValue> = Parameters<ToolRegistration<P, D>["execute"]>[0];
 	/**
 	 * `tool`, started when the port lets it, on the environment as of then: the one the Harness made may be stale. The
@@ -219,9 +272,21 @@ export function laptopExtension(laptop: Pick<LaptopEnv, "call">, gate: Gate) {
 				);
 			}
 			if (!(timeout > 0)) throw new NotStarted("bash needs a timeout above 0 seconds, so this one didn't run.");
+			const printed = scrubbedOutput(api.output, scrubber);
+			const decoder = new TextDecoder();
 			const output: typeof api.output = (chunk, skipped) =>
-				api.output(typeof chunk === "string" ? visible(chunk) : chunk, skipped);
-			const result = await piBash.execute({ command, timeout }, { ...api, output }, context);
+				printed.push(visible(typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true })), skipped);
+			const retainedOutput = () => {
+				printed.end();
+				return api.retainedOutput();
+			};
+			const result = await piBash
+				.execute({ command, timeout }, { ...api, output, retainedOutput }, context)
+				.catch((error: unknown) => {
+					// Stopped, or timed out: what it printed until then is kept too. A call that was stopped takes no more.
+					if (!context.abortSignal?.aborted) printed.end();
+					throw error;
+				});
 			// pi's bash tells the model only a nonzero exit code; 0 stays in the structured output, which it never sees.
 			if (!result.isError)
 				api.diagnostic({ severity: "info", code: "exit_code", message: "Command exited with code 0" });

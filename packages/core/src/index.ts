@@ -74,6 +74,7 @@ export {
 	notionClient,
 	notionExtension,
 } from "./notion.ts";
+export { notionWritesExtension } from "./notion-writes.ts";
 export { Otto, type OttoOptions } from "./otto.ts";
 export {
 	ACTION_DEADLINE_MS,

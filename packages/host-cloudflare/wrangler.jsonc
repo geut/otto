@@ -37,8 +37,8 @@
 	// sensitive, but so they stay out of this file and survive `npm run setup`. With any of the App's three set,
 	// OTTO_GITHUB_TOKEN isn't used. The README's "A GitHub App" has every step, and how to rotate and revoke the key.
 	// With the token, set OTTO_GITHUB_REPOS alone (the same way) to let Otto search those repositories.
-	// Notion: the secret OTTO_NOTION_TOKEN, an internal integration's API token with only the Read content capability
-	// (see the README's Notion section), put with
+	// Notion: the secret OTTO_NOTION_TOKEN, an internal integration's API token, with the Read content capability, and to
+	// write too, Update content, Insert comments and Read comments (see the README's Notion section), put with
 	// `npx wrangler secret put OTTO_NOTION_TOKEN -c packages/host-cloudflare/wrangler.jsonc`, or in `.dev.vars` for
 	// `wrangler dev`. Never a var here. OTTO_NOTION_API_URL (default https://api.notion.com) is for tests.
 	// Linear: the secrets OTTO_LINEAR_CLIENT_ID and OTTO_LINEAR_CLIENT_SECRET, of an OAuth app with client credentials

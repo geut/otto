@@ -35,6 +35,20 @@ export function scrub(text: string, secret: string): string {
 	return secret === "" ? text : text.split(secret).join("[redacted]");
 }
 
+/** This much of a secret at the end of a text is taken for its start; less is little more than its public prefix. */
+export const SECRET_START = 8;
+
+/** Where an end of `text` that may be the start of `secret` begins; the text's length when it has none. */
+export function secretTail(text: string, secret: string): number {
+	for (let n = Math.min(secret.length - 1, text.length); n >= SECRET_START; n--) {
+		if (text.endsWith(secret.slice(0, n))) return text.length - n;
+	}
+	return text.length;
+}
+
+/** Whether the owner can open it: a whole web address. */
+export const isLink = (url: string) => /^https?:\/\/\S+$/i.test(url) && URL.canParse(url);
+
 /**
  * `value` with the token replaced in every string, keys included, before any of it is cut or quoted: a cut through the
  * token would leave a part the scrub on the tool's output can't recognize.
