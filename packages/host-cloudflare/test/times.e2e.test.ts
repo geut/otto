@@ -373,9 +373,11 @@ describe("the times of the Conversation's lines in the phone app", () => {
 
 	it("shows each line's time beside it while a finger swipes left on a phone, and hides it as the finger lifts", async () => {
 		const page = await open(PHONE);
-		// A line of several rows, taller than a short one, and one taller than the view.
+		// Lines of several rows, then short ones, so that more than the three it needs are in view.
 		await send(page, `rows\n${"and more\n".repeat(4)}end`);
 		await said(page, 'heard "rows');
+		await send(page, "short");
+		await said(page, 'heard "short"');
 		const before = await column(page);
 		expect(before.times).toEqual([]);
 		const touch = await finger(page);
@@ -402,6 +404,16 @@ describe("the times of the Conversation's lines in the phone app", () => {
 		expect(during.scroll).toBe(before.scroll);
 		await touch.up();
 		expect((await settled(page, before)).scroll).toBe(before.scroll);
+		// As many in wider letters, as CI's system font has: they wrap the header, which leaves the lines less room.
+		await page.evaluate(() => {
+			document.body.style.letterSpacing = "0.1em";
+			const main = document.querySelector("main");
+			main?.scrollTo({ top: main.scrollHeight });
+		});
+		await touch.down({ x: 300, y: 300 });
+		await touch.move(-200, 0);
+		expect((await column(page)).times.length).toBeGreaterThanOrEqual(3);
+		await touch.up();
 		await page.context().close();
 	});
 
