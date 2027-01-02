@@ -195,6 +195,27 @@ describe("the times of the Conversation's lines in the phone app", () => {
 				scroll: document.querySelector("main")?.scrollTop ?? -1,
 			};
 		});
+	/**
+	 * The page once all it shows as it opens is there, with the Conversation at its end. Otto's state comes in parts after
+	 * `reach` is `up`, and the page is at its end after each, so being there isn't enough: later parts add the
+	 * model's replies, then the factory's banner, then how each Needs you closed, which can take a second row.
+	 */
+	const opened = (page: Page) =>
+		eventually(async () => {
+			const now = await page.evaluate(async () => {
+				// The app asked for it first, so it has fitted the lines to it by now.
+				await document.fonts.load('1rem "Geist Markdown"');
+				const main = document.querySelector("main");
+				if (main === null) throw new Error("no Conversation");
+				return {
+					replies: document.querySelector("#log")?.textContent.includes('heard "'),
+					banner: document.querySelector("#factory")?.checkVisibility(),
+					unexplained: document.querySelectorAll('#log .controls[data-state="closed"]').length,
+					atEnd: Math.abs(main.scrollHeight - main.clientHeight - main.scrollTop) < 1,
+				};
+			});
+			expect(now).toEqual({ replies: true, banner: true, unexplained: 0, atEnd: true });
+		});
 	/** The page once the lines are back in their place, with no time shown. */
 	const settled = (page: Page, before: { lefts: number[] }) =>
 		eventually(async () => {
@@ -509,6 +530,7 @@ describe("the times of the Conversation's lines in the phone app", () => {
 
 	it("shows and hides the times at once, with no slide back, when the owner asked for less motion", async () => {
 		const page = await open({ ...PHONE, reducedMotion: "reduce" });
+		await opened(page);
 		const before = await column(page);
 		const touch = await finger(page);
 		await touch.down({ x: 300, y: 300 });
@@ -551,6 +573,7 @@ describe("the times of the Conversation's lines in the phone app", () => {
 
 	it("doesn't move the lines when a mouse drags them", async () => {
 		const page = await open(DESKTOP);
+		await opened(page);
 		const before = await column(page);
 		await page.mouse.move(700, 300);
 		await page.mouse.down();
